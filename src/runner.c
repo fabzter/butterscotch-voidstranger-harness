@@ -1925,7 +1925,14 @@ static void initRoom(Runner* runner, int32_t roomIndex) {
 
     // In GMS2, instances get their depth from their room layer, not the object definition.
     // This must happen before firing Create events so scripts like scr_depth() read the layer depth.
-    if (DataWin_isVersionAtLeast(runner->dataWin, 2, 0, 0, 0) && DataWin_isVersionOlder(runner->dataWin, 2024, 14, 0, 0)) {
+    // NOTE: commit 04425ce ("Supposed depth fix", upstream PR #562) additionally gated this
+    // whole block off for >=2024.14 blobs. The gate is removed: it was a guess-fix for a
+    // Pizza Tower visual glitch whose real defect the upstream maintainer identified as
+    // draw-order semantics, not depth seeding; the manual's layer-derived initial-depth
+    // semantics are generation-independent; and the 2024.14 release notes contain no
+    // intentional depth behavior change. The gate also suppressed layer MEMBERSHIP
+    // assignment, leaving every instance unswept onto dynamic depth-0 layers.
+    if (DataWin_isVersionAtLeast(runner->dataWin, 2, 0, 0, 0)) {
         repeat(room->layerCount, li) {
             RoomLayer* layer = &room->layers[li];
             if (layer->type != RoomLayerType_Instances || layer->instancesData == nullptr) continue;
