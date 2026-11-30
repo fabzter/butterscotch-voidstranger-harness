@@ -47,3 +47,29 @@ DEBUG/WARNING/ERROR->stderr, and the verification driver redirects stderr into
 stdout's file — two independently locked/buffered streams interleave even when
 each individual write is atomic. `platformLog` now directs ALL types to stdout.
 Both halves of this change are required together; keep them as one unit.
+
+## PIXEL VERIFICATION NOTES (2026-11-30): framebuffer capture provenance
+
+Phase-2 pixel verification in VoidStrangerRecomp (`tools/verify/playback_diff.py`)
+captures the rendered framebuffer during playback using **upstream's own**
+`--screenshot <pattern>` / `--screenshot-at-frame <N>` mechanism — NO local
+fork modification was needed. The capture hook (src/loop.c, inside
+`#ifdef ENABLE_SCREENSHOTS`) sits after `Runner_drawGUI` and the debug overlay,
+before `platformSwapBuffers()` — i.e. completed-frame content of the default
+framebuffer, read back with `glReadPixels` RGBA, written as PNG with `flipY`
+and alpha forced opaque. `--screenshot-at-frame` keys on `runner->frameCount`,
+which is frame-exact under input playback.
+
+Rebase requirements beyond the contract above:
+
+1. The capture hook's position (post-drawGUI, pre-present) must survive —
+   capturing pre-drawGUI would drop HUD/text overlays from verification.
+2. Headless rendering must stay active (loop.c "headless mode keeps rendering
+   active") — captures are pure black otherwise.
+3. `stb_image_write` availability in cli builds (stb_impl.c) must survive.
+
+Calibration fact (2026-11-30): same-binary, same-input back-to-back full-suite
+captures are BYTE-IDENTICAL at all 30 probe frames (8.7M pixels, zero
+self-noise) on this host/GPU. The comparison tolerance in playback_diff.py is
+insurance only. If a rebase touches the GL pipeline (batching order, matrix
+flips, renderer state), re-run the calibration pair before trusting a PASS.
