@@ -24,3 +24,26 @@ masks, byte-identical end-of-suite dumps, regression-clean on pre-2024.14 blobs
 After any rebase, re-run the differential gate in VoidStrangerRecomp
 (`tools/verify/differential.sh`) — harness masks counting nonzero is the
 tripwire.
+
+## SECOND LOCAL MODIFICATION (2026-11-30): atomic log lines in cli/main.c
+
+`platformLog` in `src/cli/main.c` now emits each logical line as ONE fprintf
+(vsnprintf into an 8KB buffer, single write) instead of the upstream 3-4-call
+colour/prefix/body sequence. Upstream's multi-call shape interleaves with
+concurrent writers (the runner's own frame-timing output), producing fused or
+prefix-chewed lines — observed: `Room changed: rm_0037 (room Debug: Going to
+previous room...` — which makes room-transition sequences nondeterministically
+unparseable and breaks the verification gate's room-sequence comparison.
+glibc/musl lock stdio per-call, so single-call lines cannot interleave.
+
+If you rebase onto upstream: keep this change. The downstream tolerant parser
+(tools/tests/test_compile_feasibility.py garbled_room_re causal repair) is a
+safety net for historical logs; new runs must not garble at all.
+
+### refinement (same day): single-stream logging
+
+The atomic-line fix alone was insufficient: upstream splits NORMAL->stdout,
+DEBUG/WARNING/ERROR->stderr, and the verification driver redirects stderr into
+stdout's file — two independently locked/buffered streams interleave even when
+each individual write is atomic. `platformLog` now directs ALL types to stdout.
+Both halves of this change are required together; keep them as one unit.

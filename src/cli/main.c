@@ -97,7 +97,16 @@ static bool launchMenuInTerminal(const char* executablePath) {
 #endif
 
 void platformLog(const logType type, const char *format, va_list va) {
-    FILE *out = stderr;
+    // Verification-harness fix (vs-harness, 2026-11-30): ALL log types go to
+    // stdout. Upstream splits NORMAL->stdout, DEBUG/WARNING/ERROR->stderr —
+    // two independently locked/buffered FILE streams. The verification driver
+    // redirects both into one file (stderr=STDOUT), where inter-stream writes
+    // interleave arbitrarily (stdout block-buffered, stderr unbuffered),
+    // fusing log lines nondeterministically ('Room changed: rm_0037 (room
+    // 3Debug: Going to...'). The game itself never reads these streams; the
+    // single ordered stream is the correct verification artifact. Combined
+    // with the single-fprintf body assembly below, every line is atomic.
+    FILE *out = stdout;
     const char* colourPrefix = ANSI_COLOUR_CODE_RESET;
     const char* textPrefix = "";
     switch (type) {
@@ -118,10 +127,21 @@ void platformLog(const logType type, const char *format, va_list va) {
             break;
     }
 
-    if (logColour) fputs(colourPrefix, out);
-    fputs(textPrefix, out);
-    if (logColour) fputs(ANSI_COLOUR_CODE_RESET, out);
-    vfprintf(out, format, va);
+    // Verification-harness fix (vs-harness, 2026-11-30): emit each logical log
+    // line as ONE stdio call. The original 3-4-call sequence (colour, prefix,
+    // reset, vfprintf) interleaves with concurrent writers — including this
+    // process's own frame-timing/statistics output — producing fused or
+    // prefix-chewed lines that made room-transition sequences unparseable
+    // nondeterministically (observed: 'Room changed: rm_0037 (room Debug:
+    // Going to...'). glibc/musl lock stdio per-call, so single-call lines
+    // cannot interleave. 8KB is far beyond any line this runner emits.
+    char body[8192];
+    vsnprintf(body, sizeof(body), format, va);
+    if (logColour) {
+        fprintf(out, "%s%s%s%s", colourPrefix, textPrefix, ANSI_COLOUR_CODE_RESET, body);
+    } else {
+        fprintf(out, "%s%s", textPrefix, body);
+    }
 }
 
 int main(int argc, char* argv[]) {
