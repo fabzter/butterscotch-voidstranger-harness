@@ -205,6 +205,14 @@ int main(void) {
 
     AudioSystem audio = {0};
     audio.vtable = &fakeAudioVtable;
+    static Sound fakeSounds[9] = {0};
+    fakeSounds[7].audioGroup = 1;
+    fakeSounds[8].audioGroup = 2;
+    static DataWin fakeDataWin = {0};
+    fakeDataWin.sond.count = 9;
+    fakeDataWin.sond.sounds = fakeSounds;
+    audio.dw = &fakeDataWin;
+    arrput(audio.audioGroups, &fakeDataWin);
 
     Runner source;
     initTimeSourceRunner(&source, &audio);
@@ -260,6 +268,21 @@ int main(void) {
             Runner_noteRandomizeSeed(&source, 333);
         }
         TimeRecording_finishFrame(recorder, &source);
+        if (frame == 0) {
+            // Paused/non-stepped iterations do not create a new time frame.
+            // Finalizing them must not erase the entropy already recorded for
+            // the preceding stepped frame.
+            TimeRecording_finishFrame(recorder, &source);
+            TimeRecording_finishFrame(recorder, &source);
+            CHECK_TRUE(arrlen(recorder->recordedFrames) == 1, "paused regression setup still has one recorded frame");
+            if (arrlen(recorder->recordedFrames) == 1) {
+                CHECK_TRUE(arrlen(recorder->recordedFrames[0].randomizeSeeds) == 1,
+                    "paused/non-stepped iterations preserve prior frame entropy");
+                if (arrlen(recorder->recordedFrames[0].randomizeSeeds) == 1) {
+                    CHECK_INT64(111, recorder->recordedFrames[0].randomizeSeeds[0], "paused iterations preserve the exact prior seed");
+                }
+            }
+        }
     }
     CHECK_TRUE(TimeRecording_save(recorder), "TimeRecording_save succeeds");
     TimeRecording_free(recorder);
@@ -279,6 +302,7 @@ int main(void) {
     CHECK_TRUE(TimeRecording_isPlaybackActive(playback), "time playback starts active");
     Runner dest;
     memset(&dest, 0, sizeof(dest));
+    dest.audioSystem = &audio;
 
     // Game Start regression: before frame zero, the init environment is already
     // virtualized and its entropy event is authoritative.
@@ -298,6 +322,43 @@ int main(void) {
             expectSeeds(&dest, seeds, 1, "frame-zero randomize seed is available");
         } else if (frame == 1) {
             expectSeeds(&dest, nullptr, 0, "frame without randomize has no entropy events");
+
+            // Multi-voice sound-asset lifecycle: the first voice of sound 7 is
+            // paused in frame one, but a later playing voice of the same asset
+            // must make audio_is_playing(sound) true, matching backend OR
+            // semantics. Exact instance-handle checks (the backing semantics
+            // for audio_exists(instance_handle)) remain per-voice.
+            AudioTrackPosition laterVoice = {
+                .instanceId = 100002,
+                .soundIndex = 7,
+                .positionSeconds = 0.25f,
+                .playing = true,
+            };
+            arrput(dest.virtualAudioPositions, laterVoice);
+            bool lifecycle = false;
+            CHECK_TRUE(Runner_virtualAudioIsPlaying(&dest, 7, &lifecycle), "sound-asset lifecycle query is virtualized");
+            CHECK_TRUE(lifecycle, "sound-asset lifecycle ORs across multiple voices");
+            CHECK_TRUE(!Runner_audioExists(&dest, 100000), "audio_exists virtualizes a paused instance handle as false");
+            CHECK_TRUE(Runner_audioExists(&dest, 100002), "audio_exists virtualizes a playing instance handle as true");
+            CHECK_TRUE(!Runner_audioExists(&dest, 100099), "audio_exists virtualizes an absent instance handle as false");
+            CHECK_TRUE(Runner_audioExists(&dest, 7), "audio_exists still treats a valid sound asset as existing");
+
+            // Group stop virtualization: group 1 owns sound 7, group 2 owns
+            // sound 8. Stopping group 1 must remove only group-1 virtual voices.
+            AudioTrackPosition otherGroupVoice = {
+                .instanceId = 100003,
+                .soundIndex = 8,
+                .positionSeconds = 2.0f,
+                .playing = true,
+            };
+            arrput(dest.virtualAudioPositions, otherGroupVoice);
+            Runner_virtualAudioStopGroup(&dest, 1);
+            lifecycle = true;
+            CHECK_TRUE(Runner_virtualAudioIsPlaying(&dest, 7, &lifecycle), "group-stopped sound lifecycle remains virtualized");
+            CHECK_TRUE(!lifecycle, "audio_group_stop_all removes same-group virtual voices immediately");
+            lifecycle = false;
+            CHECK_TRUE(Runner_virtualAudioIsPlaying(&dest, 8, &lifecycle), "other-group sound lifecycle remains virtualized");
+            CHECK_TRUE(lifecycle, "audio_group_stop_all leaves other-group virtual voices intact");
         } else {
             static const uint32_t seeds[] = { 222, 333 };
             expectSeeds(&dest, seeds, 2, "multiple randomize seeds preserve ordering");

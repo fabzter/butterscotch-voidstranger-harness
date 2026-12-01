@@ -1071,6 +1071,8 @@ void Runner_virtualAudioSetPlaying(Runner* runner, int32_t soundOrInstance, bool
 void Runner_virtualAudioSetAllPlaying(Runner* runner, bool playing);
 void Runner_virtualAudioStop(Runner* runner, int32_t soundOrInstance);
 void Runner_virtualAudioStopAll(Runner* runner);
+void Runner_virtualAudioStopGroup(Runner* runner, int32_t groupIndex);
+bool Runner_audioExists(const Runner* runner, int32_t soundOrInstance);
 bool Runner_consumeVirtualRandomizeSeed(Runner* runner, uint32_t* outSeed);
 void Runner_noteRandomizeSeed(Runner* runner, uint32_t seed);
 void Runner_clearObservedRandomizeSeeds(Runner* runner);

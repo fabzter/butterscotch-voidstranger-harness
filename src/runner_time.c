@@ -129,12 +129,31 @@ bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInsta
 bool Runner_virtualAudioIsPlaying(const Runner* runner, int32_t soundOrInstance, bool* outPlaying) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive) return false;
 
+    // Instance-handle queries are exact and must not be masked by unrelated
+    // voices of a numerically equal sound asset.
     repeat(arrlen(runner->virtualAudioPositions), i) {
         const AudioTrackPosition* position = &runner->virtualAudioPositions[i];
-        if (position->instanceId == soundOrInstance || position->soundIndex == soundOrInstance) {
+        if (position->instanceId == soundOrInstance) {
             if (outPlaying != nullptr) *outPlaying = position->playing;
             return true;
         }
+    }
+
+    // Sound-asset queries mirror backend semantics: any playing voice of the
+    // asset makes the asset playing. A paused/ended first voice must not mask
+    // a later playing voice.
+    bool foundSound = false;
+    bool anyPlaying = false;
+    repeat(arrlen(runner->virtualAudioPositions), i) {
+        const AudioTrackPosition* position = &runner->virtualAudioPositions[i];
+        if (position->soundIndex == soundOrInstance) {
+            foundSound = true;
+            anyPlaying = anyPlaying || position->playing;
+        }
+    }
+    if (foundSound) {
+        if (outPlaying != nullptr) *outPlaying = anyPlaying;
+        return true;
     }
 
     // Presence is authoritative lifecycle state at this frame boundary. A voice
@@ -219,6 +238,44 @@ void Runner_virtualAudioStop(Runner* runner, int32_t soundOrInstance) {
 void Runner_virtualAudioStopAll(Runner* runner) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive) return;
     arrsetlen(runner->virtualAudioPositions, 0);
+}
+
+void Runner_virtualAudioStopGroup(Runner* runner, int32_t groupIndex) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive || groupIndex < 0) return;
+    AudioSystem* audio = runner->audioSystem;
+    DataWin* dw = audio != nullptr ? audio->dw : nullptr;
+    if (dw == nullptr || dw->sond.count == 0) return;
+    // Match backend stopGroup exactly: only real sound entries whose stored
+    // audioGroup equals the requested group are stopped. Encoded/negative and
+    // out-of-data.win sound indexes are not implicitly assigned to group zero.
+    for (int32_t i = (int32_t) arrlen(runner->virtualAudioPositions) - 1; i >= 0; i--) {
+        AudioTrackPosition* position = &runner->virtualAudioPositions[i];
+        if (position->soundIndex >= 0 && (uint32_t) position->soundIndex < dw->sond.count &&
+            dw->sond.sounds[position->soundIndex].audioGroup == groupIndex) {
+            arrdel(runner->virtualAudioPositions, i);
+        }
+    }
+}
+
+bool Runner_audioExists(const Runner* runner, int32_t soundOrInstance) {
+    if (runner == nullptr || soundOrInstance < 0) return false;
+    AudioSystem* audio = runner->audioSystem;
+    if (audio == nullptr || audio->vtable == nullptr) return false;
+    DataWin* dw = arrlen(audio->audioGroups) > 0 ? audio->audioGroups[0] : audio->dw;
+    if (dw == nullptr) return false;
+
+    // Valid sound assets exist whether or not any voice is currently playing.
+    if (dw->sond.count > (uint32_t) soundOrInstance) return true;
+
+    // Instance-handle existence is playing-state based in GameMaker. During
+    // time replay, the virtual voice table is authoritative because physical
+    // playback is best-effort and unpinned.
+    bool virtualPlaying = false;
+    if (Runner_virtualAudioIsPlaying(runner, soundOrInstance, &virtualPlaying)) {
+        return virtualPlaying;
+    }
+    return audio->vtable != nullptr && audio->vtable->isPlaying != nullptr &&
+        audio->vtable->isPlaying(audio, soundOrInstance);
 }
 
 bool Runner_consumeVirtualRandomizeSeed(Runner* runner, uint32_t* outSeed) {

@@ -7868,6 +7868,7 @@ static RValue builtin_audio_group_stop_all(VMContext* ctx, RValue* args, MAYBE_U
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     int32_t groupIndex = RValue_toInt32(args[0]);
+    Runner_virtualAudioStopGroup(ctx->runner, groupIndex);
     audio->vtable->stopGroup(audio, groupIndex);
     return RValue_makeUndefined();
 }
@@ -8681,26 +8682,10 @@ static RValue builtin_audio_system_is_available(MAYBE_UNUSED VMContext* ctx, MAY
 }
 
 static RValue builtin_audio_exists(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    AudioSystem* audio = ctx->runner->audioSystem;
     REQUIRE_ARGC_AT_LEAST("audio_exists", 1, RValue_makeBool(false));
-    if (audio == nullptr || audio->vtable == nullptr) return RValue_makeBool(false);
     if (args[0].type == RVALUE_UNDEFINED) return RValue_makeBool(false);
-
-    // Invalid sound index!
     int32_t soundIndex = RValue_toInt32(args[0]);
-    if (0 > soundIndex) return RValue_makeBool(false);
-
-    // Check if it is a valid soundIndex
-    DataWin* dw = audio->audioGroups[0];
-    if (dw->sond.count > (uint32_t) soundIndex)
-        return RValue_makeBool(true);
-
-    // If it isn't a valid soundIndex, then this is a sound instance handle
-    // So let's check if the audio system is playing it!
-    if (audio->vtable != nullptr && audio->vtable->isPlaying != nullptr && audio->vtable->isPlaying(audio, soundIndex))
-        return RValue_makeBool(true);
-
-    return RValue_makeBool(false);
+    return RValue_makeBool(Runner_audioExists(ctx->runner, soundIndex));
 }
 
 static RValue builtin_audio_channel_num(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {

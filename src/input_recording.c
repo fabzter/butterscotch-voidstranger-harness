@@ -1539,15 +1539,22 @@ void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int fr
     if (recording->isRecording) {
         TimeFrame timeFrame = TimeFrame_capture(runner);
         arrput(recording->recordedFrames, timeFrame);
+        recording->frameEntropyPendingFinalize = true;
     }
 }
 
 void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner) {
     if (recording == nullptr || runner == nullptr) return;
+    // Non-stepped/paused loop iterations do not create a new time frame. They
+    // must neither overwrite the previous frame's finalized entropy nor clear
+    // entropy accumulated while waiting; that entropy is carried forward into
+    // the next stepped frame. Only a newly captured frame may be finalized.
+    if (!recording->frameEntropyPendingFinalize) return;
     if (recording->isRecording && arrlen(recording->recordedFrames) > 0) {
         int32_t last = (int32_t) arrlen(recording->recordedFrames) - 1;
         TimeFrame_replaceRandomizeSeeds(&recording->recordedFrames[last], runner);
     }
+    recording->frameEntropyPendingFinalize = false;
     Runner_clearObservedRandomizeSeeds(runner);
 }
 

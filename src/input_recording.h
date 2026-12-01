@@ -153,6 +153,7 @@ typedef struct TimeRecording {
     TimeFrame playbackInitFrame;
     bool hasPlaybackInitFrame;
     TimeFrame* recordedFrames; // stb_ds array
+    bool frameEntropyPendingFinalize;
     TimeFrame* playbackFrames; // calloc'd dense array
     int32_t playbackFrameCount;
 } TimeRecording;
