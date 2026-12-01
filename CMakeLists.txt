@@ -1008,3 +1008,29 @@ elseif(PLATFORM STREQUAL "vita")
 else()
     message(FATAL_ERROR "Unknown platform! ${PLATFORM}")
 endif()
+
+# Host-side unit tests. These intentionally link only the input-recording
+# implementation and its small state/JSON dependencies, not the full runner.
+if(PLATFORM STREQUAL "cli")
+    enable_testing()
+    add_executable(test_input_recording
+        tests/test_input_recording.c
+        src/input_recording.c
+        src/json_reader.c
+        src/json_writer.c
+        src/log.c
+        src/runner_gamepad.c
+        src/runner_keyboard.c
+        src/runner_mouse.c
+        src/string_builder.c
+        src/stb_ds.c
+    )
+    target_include_directories(test_input_recording PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_input_recording PRIVATE m)
+    endif()
+    add_test(NAME input_recording COMMAND test_input_recording)
+endif()

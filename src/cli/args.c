@@ -72,7 +72,7 @@ static void printUsage(const char *argv0) {
         "    --seed <seed>                          - Seed for the random number generator\n"
         "    --debug                                - Enable debug mode\n"
         "    --disassemble <script>                 - Disassemble the specified script and print to console (* disassembles all)\n"
-        "    --record-inputs <file>                 - Record all keyboard inputs to a file\n"
+        "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --renderer <renderer>                  - Set the rendering API\n"
         "    --lazy-rooms                           - Lazily load rooms, increases load times but reduces memory usage\n"

@@ -1119,7 +1119,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
 
                 // Process input recording/playback (must happen after platformHandleEvents, before Runner_step)
-                InputRecording_processFrame(globalInputRecording, runner->keyboard, inputFrameCount++);
+                InputRecording_processFrame(globalInputRecording, runner, inputFrameCount++);
             }
 
             // Go to next room
@@ -1374,9 +1374,26 @@ int loop(CommandLineArgs args, const char *argv0) {
 
                 Runner_beginFrame(runner, gameW, gameH, winW, winH, fbWidth, fbHeight);
 
-                double mx, my;
-                platformGetMousePos(&mx, &my);
-                Runner_updateMousePosition(runner, winW, winH, mx, my);
+                // v2 input playback owns the mouse position channel: the frame
+                // applied before Runner_step already carries FBO-space cursor
+                // coordinates. Feeding the live cursor here would overwrite them.
+                // v1 keyboard-only logs have no mouse channel, so preserve their
+                // legacy live-cursor behavior.
+                bool useRecordedMouse = InputRecording_isPlaybackActive(globalInputRecording)
+                    && InputRecording_playbackHasMouse(globalInputRecording);
+                if (!useRecordedMouse) {
+                    double mx, my;
+                    platformGetMousePos(&mx, &my);
+                    Runner_updateMousePosition(runner, winW, winH, mx, my);
+                    if (globalInputRecording != nullptr && globalInputRecording->isRecording) {
+                        // Runner_getMouseRoomPosition side-effects the roomX/roomY
+                        // cache recorded by the input layer. Refresh it immediately
+                        // after the cursor mapping so the next frame's recording has
+                        // screen- and room-space coordinates for the same cursor input.
+                        GMLReal recordedRoomX, recordedRoomY;
+                        Runner_getMouseRoomPosition(runner, &recordedRoomX, &recordedRoomY);
+                    }
+                }
 
                 Runner_drawViews(runner, gameW, gameH, debugShowCollisionMasks);
                 renderer->vtable->endFrameInit(renderer);

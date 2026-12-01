@@ -38,6 +38,11 @@ typedef struct RunnerMouseState {
     // Cursor cached in app-surface (FBO) pixel space
     double screenX, screenY;
     double normalizedX, normalizedY;
+    // Last room-space coordinates computed by Runner_getMouseRoomPosition.
+    // Input recording snapshots these as the semantic mouse_x/mouse_y channel;
+    // playback primarily re-applies screenX/screenY so live view transforms
+    // keep the same dynamics as unrecorded play.
+    double roomX, roomY;
     bool buttonDown[GML_MOUSE_BUTTON_COUNT];
     bool buttonPressed[GML_MOUSE_BUTTON_COUNT];
     bool buttonReleased[GML_MOUSE_BUTTON_COUNT];

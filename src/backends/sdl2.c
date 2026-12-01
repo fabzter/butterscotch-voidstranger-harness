@@ -516,6 +516,11 @@ bool platformHandleEvents(void) {
                 if (InputRecording_isPlaybackActive(globalInputRecording)) continue;
             case SDL_WINDOWEVENT:
             case SDL_QUIT:
+            // Hotplug bookkeeping is not input state: keep it live during
+            // playback so controllers attached while replaying can be polled
+            // normally once playback hands control back.
+            case SDL_CONTROLLERDEVICEADDED:
+            case SDL_CONTROLLERDEVICEREMOVED:
                 break;
         }
         switch(e.type) {
@@ -581,54 +586,60 @@ bool platformHandleEvents(void) {
         }
     }
 
-    g_runner->gamepads->connectedCount = 0;
-    for (int slotIdx = 0; slotIdx < MAX_GAMEPADS; slotIdx++) {
-        GamepadSlot* slot = g_runner->gamepads->slots + slotIdx;
-        SDL_GameController* gc = openControllers[slotIdx];
+    // During input playback the recorded gamepad channel (or the deterministic
+    // empty state of a v1 keyboard-only log) owns RunnerGamepadState. Polling
+    // live controllers here would overwrite/reinject physical input before the
+    // recording layer applies the frame.
+    if (!InputRecording_isPlaybackActive(globalInputRecording)) {
+        g_runner->gamepads->connectedCount = 0;
+        for (int slotIdx = 0; slotIdx < MAX_GAMEPADS; slotIdx++) {
+            GamepadSlot* slot = g_runner->gamepads->slots + slotIdx;
+            SDL_GameController* gc = openControllers[slotIdx];
 
-        memcpy(slot->buttonDownPrev, slot->buttonDown, sizeof(slot->buttonDown));
-        memset(slot->buttonDown, 0, sizeof(slot->buttonDown));
-        memset(slot->buttonPressed, 0, sizeof(slot->buttonPressed));
-        memset(slot->buttonReleased, 0, sizeof(slot->buttonReleased));
-        memset(slot->buttonValue, 0, sizeof(slot->buttonValue));
-        memset(slot->axisValue, 0, sizeof(slot->axisValue));
+            memcpy(slot->buttonDownPrev, slot->buttonDown, sizeof(slot->buttonDown));
+            memset(slot->buttonDown, 0, sizeof(slot->buttonDown));
+            memset(slot->buttonPressed, 0, sizeof(slot->buttonPressed));
+            memset(slot->buttonReleased, 0, sizeof(slot->buttonReleased));
+            memset(slot->buttonValue, 0, sizeof(slot->buttonValue));
+            memset(slot->axisValue, 0, sizeof(slot->axisValue));
 
-        if (gc && SDL_GameControllerGetAttached(gc)) {
-            slot->connected = true;
-            slot->jid = slotIdx;
+            if (gc && SDL_GameControllerGetAttached(gc)) {
+                slot->connected = true;
+                slot->jid = slotIdx;
 
-            const char* name = SDL_GameControllerName(gc);
-            if (name != NULL) {
-                strncpy(slot->description, name, sizeof(slot->description) - 1);
-                slot->description[sizeof(slot->description) - 1] = '\0';
+                const char* name = SDL_GameControllerName(gc);
+                if (name != NULL) {
+                    strncpy(slot->description, name, sizeof(slot->description) - 1);
+                    slot->description[sizeof(slot->description) - 1] = '\0';
+                } else {
+                    slot->description[0] = '\0';
+                }
+
+                char guidStr[64] = {0};
+                SDL_Joystick* joy = SDL_GameControllerGetJoystick(gc);
+                if (joy) {
+                    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joy), guidStr, sizeof(guidStr));
+                }
+                strncpy(slot->guid, guidStr, sizeof(slot->guid) - 1);
+                slot->guid[sizeof(slot->guid) - 1] = '\0';
+
+                mapSdl2ToGml(gc, slot);
+
+                for (int btn = 0; GP_BUTTON_COUNT > btn; btn++) {
+                    bool wasDown = slot->buttonDownPrev[btn];
+                    if (slot->buttonDown[btn] && !wasDown) slot->buttonPressed[btn] = true;
+                    if (!slot->buttonDown[btn] && wasDown) slot->buttonReleased[btn] = true;
+                }
+                g_runner->gamepads->connectedCount++;
             } else {
-                slot->description[0] = '\0';
+                if (gc) {
+                    SDL_GameControllerClose(gc);
+                    openControllers[slotIdx] = NULL;
+                }
+                slot->connected = false;
+                slot->guid[0] = '\0';
             }
-
-            char guidStr[64] = {0};
-            SDL_Joystick* joy = SDL_GameControllerGetJoystick(gc);
-            if (joy) {
-                SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joy), guidStr, sizeof(guidStr));
-            }
-            strncpy(slot->guid, guidStr, sizeof(slot->guid) - 1);
-            slot->guid[sizeof(slot->guid) - 1] = '\0';
-
-            mapSdl2ToGml(gc, slot);
-
-            for (int btn = 0; GP_BUTTON_COUNT > btn; btn++) {
-                bool wasDown = slot->buttonDownPrev[btn];
-                if (slot->buttonDown[btn] && !wasDown) slot->buttonPressed[btn] = true;
-                if (!slot->buttonDown[btn] && wasDown) slot->buttonReleased[btn] = true;
-            }
-            g_runner->gamepads->connectedCount++;
-        } else {
-            if (gc) {
-                SDL_GameControllerClose(gc);
-                openControllers[slotIdx] = NULL;
-            }
-            slot->connected = false;
-            slot->guid[0] = '\0';
-        }
+    }
     }
 
     return false;

@@ -4,11 +4,54 @@
 #include "common.h"
 #include <stdint.h>
 
+#include "runner_gamepad.h"
 #include "runner_keyboard.h"
+#include "runner_mouse.h"
+#include "stdio_compat.h"
 
+#ifndef RUNNER_DEFINED
+#define RUNNER_DEFINED
+typedef struct Runner Runner;
+#endif
+
+#define INPUT_RECORDING_FORMAT_V1 1
+#define INPUT_RECORDING_FORMAT_V2 2
+#define INPUT_RECORDING_FORMAT_CURRENT INPUT_RECORDING_FORMAT_V2
+
+// One stepped-frame input snapshot. Keyboard data is transition-based for
+// compatibility with the original recording format; mouse and gamepad data
+// are absolute per-frame state so playback can reconstruct edge transitions
+// even when a log starts mid-hold.
 typedef struct InputFrame {
-    int32_t* keysPressed;
-    int32_t* keysReleased;
+    int32_t* keysPressed;   // stb_ds array of GML key codes
+    int32_t* keysReleased;  // stb_ds array of GML key codes
+
+    bool hasMouse;
+    // Room coordinates are recorded as the semantically relevant mouse_x/y
+    // observation. screen/normalized coordinates are what playback re-applies;
+    // room coordinates then flow through the live view transform as usual.
+    double mouseX;
+    double mouseY;
+    double mouseScreenX;
+    double mouseScreenY;
+    double mouseNormalizedX;
+    double mouseNormalizedY;
+    uint32_t mouseButtonMask; // bit i = RunnerMouseState.buttonDown[i]
+    // Edge masks are recorded separately because event-driven mouse input can
+    // press and release the same button within one stepped frame (down=false,
+    // pressed=true, released=true), which an absolute down-mask cannot represent.
+    uint32_t mouseButtonPressedMask;
+    uint32_t mouseButtonReleasedMask;
+    bool hasMouseButtonEdges;
+    bool mouseWheelUp;
+    bool mouseWheelDown;
+    int32_t mouseCurrentButton;
+    int32_t mouseLastButton;
+
+    bool hasGamepads;
+    uint32_t gamepadConnectedMask;                 // bit slot = connected
+    uint32_t gamepadButtonMask[MAX_GAMEPADS];      // bit button-index = down
+    float gamepadAxisValues[MAX_GAMEPADS][GP_AXIS_COUNT]; // raw axes, before deadzone
 } InputFrame;
 
 typedef struct InputRecording {
@@ -17,16 +60,19 @@ typedef struct InputRecording {
     bool filterDebugKeys;
     const char* recordFilePath;
 
-    // Recording: stb_ds array of stb_ds InputFrame arrays (one per frame)
+    // Recording: stb_ds array of InputFrame (one per stepped frame)
     InputFrame* recordedFrames;
 
     // Playback: same structure, loaded from JSON
     InputFrame* playbackFrames;
     int32_t playbackFrameCount;
     bool playbackEnded;
+    int32_t playbackFormatVersion;
+    bool playbackHasMouse;
+    bool playbackHasGamepads;
 } InputRecording;
 
-// Create a recorder that snapshots keyboard state each frame
+// Create a recorder that snapshots input state each frame
 InputRecording* InputRecording_createRecorder(const char* filePath);
 
 // Create a player that loads recorded input from a JSON file.
@@ -36,13 +82,24 @@ InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const 
 // Free all resources
 void InputRecording_free(InputRecording* recording);
 
-// Called each frame: plays back recorded input (if active), then snapshots keyboard state (if recording)
-void InputRecording_processFrame(InputRecording* recording, RunnerKeyboardState* kb, int frameNumber);
+// Called each frame: plays back recorded input (if active), then snapshots input state (if recording)
+void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber);
+
+// Write/read one extended input frame as a self-contained JSON object.
+// These are the frame serialization primitives used by the v2 log format and
+// by replay/save-state tooling. Both return false on I/O or parse failure.
+bool InputRecording_writeFrame(FILE* file, const Runner* runner);
+bool InputRecording_readFrame(FILE* file, Runner* runner);
 
 // Write recorded frames to the JSON file (returns true on success)
 bool InputRecording_save(InputRecording* recording);
 
 // Null-safe check: returns true if recording is non-null and playback hasn't ended yet
 bool InputRecording_isPlaybackActive(InputRecording* recording);
+
+// True when the loaded playback log carries the corresponding v2 device channels.
+// v1 keyboard-only logs return false, letting the backend keep its legacy mouse behavior.
+bool InputRecording_playbackHasMouse(InputRecording* recording);
+bool InputRecording_playbackHasGamepads(InputRecording* recording);
 
 #endif /* _BS_INPUT_RECORDING_H_ */

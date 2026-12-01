@@ -79,7 +79,7 @@ static const LauncherOption launcherOptions[] = {
     {"--seed", "Seed the random number generator", "seed"},
     {"--debug", "Enable debug mode", NULL},
     {"--disassemble", "Disassemble the specified script (* for all)", "script"},
-    {"--record-inputs", "Record keyboard inputs to a file", "file"},
+    {"--record-inputs", "Record keyboard, mouse, and gamepad inputs to a file", "file"},
     {"--playback-inputs", "Playback input from a file", "file"},
     {"--renderer", "Set the rendering API", "renderer"},
     {"--lazy-rooms", "Lazily load rooms", NULL},

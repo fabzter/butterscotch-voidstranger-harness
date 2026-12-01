@@ -3417,13 +3417,21 @@ void Runner_updateMousePosition(Runner* runner, int32_t windowWidth, int32_t win
     runner->mouse->normalizedY = gameH > 0 ? fboY / gameH : (double) 0.0;
 }
 
+
+static void setMouseRoomPositionOutput(Runner* runner, GMLReal* outX, GMLReal* outY, GMLReal x, GMLReal y) {
+    runner->mouse->roomX = (double) x;
+    runner->mouse->roomY = (double) y;
+    *outX = x;
+    *outY = y;
+}
+
 void Runner_getMouseRoomPosition(Runner* runner, GMLReal* outX, GMLReal* outY) {
     double fboX = runner->mouse->screenX;
     double fboY = runner->mouse->screenY;
 
     if (runner->currentRoom == nullptr) {
-        *outX = (GMLReal) fboX;
-        *outY = (GMLReal) fboY;
+        setMouseRoomPositionOutput(runner, outX, outY,
+            (GMLReal) fboX, (GMLReal) fboY);
         return;
     }
 
@@ -3489,16 +3497,16 @@ void Runner_getMouseRoomPosition(Runner* runner, GMLReal* outX, GMLReal* outY) {
         float ndcY = 1.0f - (float) ((fboY - portY) / portH) * 2.0f;
         float worldX, worldY;
         Matrix4f_transformPoint(&clipToWorld, ndcX, ndcY, &worldX, &worldY);
-        *outX = (GMLReal) worldX;
-        *outY = (GMLReal) worldY;
+        setMouseRoomPositionOutput(runner, outX, outY,
+            (GMLReal) worldX, (GMLReal) worldY);
     } else if (viewsEnabled && screenViewCount == 0) {
         // No enabled view renders to screen (all redirect to surfaces). Mouse is in room space.
-        *outX = (GMLReal) (runner->mouse->normalizedX * runner->currentRoom->width);
-        *outY = (GMLReal) (runner->mouse->normalizedY * runner->currentRoom->height);
+        setMouseRoomPositionOutput(runner, outX, outY,
+            (GMLReal) (runner->mouse->normalizedX * runner->currentRoom->width), (GMLReal) (runner->mouse->normalizedY * runner->currentRoom->height));
     } else {
         // No views enabled: the renderer maps the FBO directly to world, shifted by the widescreen origin offset (matches the fullscreen path in Runner_drawViews).
-        *outX = (GMLReal) (fboX - runner->widescreenExtraWidth / 2);
-        *outY = (GMLReal) (fboY - runner->widescreenExtraHeight / 2);
+        setMouseRoomPositionOutput(runner, outX, outY,
+            (GMLReal) (fboX - runner->widescreenExtraWidth / 2), (GMLReal) (fboY - runner->widescreenExtraHeight / 2));
     }
 }
 
