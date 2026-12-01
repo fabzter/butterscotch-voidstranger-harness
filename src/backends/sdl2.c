@@ -420,6 +420,65 @@ static int32_t SDLKeyToGml(int sdlkey) {
     }
 }
 
+static int32_t GmlKeyToSDL(int32_t gmlKey) {
+    // Letters and digits use the same identity mapping as SDLKeyToGml, with
+    // SDL expecting lowercase letter keysyms.
+    if (gmlKey >= 'A' && gmlKey <= 'Z') return tolower(gmlKey);
+    if (gmlKey >= '0' && gmlKey <= '9') return gmlKey;
+    switch (gmlKey) {
+        case VK_ESCAPE:    return SDLK_ESCAPE;
+        case VK_ENTER:     return SDLK_RETURN;
+        case VK_TAB:       return SDLK_TAB;
+        case VK_BACKSPACE: return SDLK_BACKSPACE;
+        case VK_SPACE:     return SDLK_SPACE;
+        case VK_SHIFT:     return SDLK_LSHIFT;
+        case VK_CONTROL:   return SDLK_LCTRL;
+        case VK_ALT:       return SDLK_LALT;
+        case VK_UP:        return SDLK_UP;
+        case VK_DOWN:      return SDLK_DOWN;
+        case VK_LEFT:      return SDLK_LEFT;
+        case VK_RIGHT:     return SDLK_RIGHT;
+        case VK_F1:        return SDLK_F1;
+        case VK_F2:        return SDLK_F2;
+        case VK_F3:        return SDLK_F3;
+        case VK_F4:        return SDLK_F4;
+        case VK_F5:        return SDLK_F5;
+        case VK_F6:        return SDLK_F6;
+        case VK_F7:        return SDLK_F7;
+        case VK_F8:        return SDLK_F8;
+        case VK_F9:        return SDLK_F9;
+        case VK_F10:       return SDLK_F10;
+        case VK_F11:       return SDLK_F11;
+        case VK_F12:       return SDLK_F12;
+        case VK_INSERT:    return SDLK_INSERT;
+        case VK_DELETE:    return SDLK_DELETE;
+        case VK_HOME:      return SDLK_HOME;
+        case VK_END:       return SDLK_END;
+        case VK_PAGEUP:    return SDLK_PAGEUP;
+        case VK_PAGEDOWN:  return SDLK_PAGEDOWN;
+        default:           return -1;
+    }
+}
+
+bool platformTestPushKeyEvent(int32_t gmlKeyCode, bool keyDown) {
+    int32_t sdlKey = GmlKeyToSDL(gmlKeyCode);
+    if (sdlKey < 0) return false;
+
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = keyDown ? SDL_KEYDOWN : SDL_KEYUP;
+    event.key.type = event.type;
+    event.key.timestamp = SDL_GetTicks();
+    event.key.windowID = window != NULL ? SDL_GetWindowID(window) : 0;
+    event.key.state = keyDown ? SDL_PRESSED : SDL_RELEASED;
+    event.key.repeat = 0;
+    event.key.keysym.scancode = SDL_GetScancodeFromKey((SDL_Keycode)sdlKey);
+    event.key.keysym.sym = (SDL_Keycode)sdlKey;
+    event.key.keysym.mod = KMOD_NONE;
+
+    return SDL_PushEvent(&event) == 1;
+}
+
 static uint32_t utf8_to_codepoint(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
 

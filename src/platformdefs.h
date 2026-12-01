@@ -174,6 +174,13 @@ void platformExit(void);
 void platformSwapBuffers(void);
 void *platformGetProcAddress(const char *name);
 bool platformHandleEvents(void);
+#if defined(USE_SDL2) && !defined(PLATFORM_SWITCH)
+// Test-only hook used by restore integration coverage. It queues a key event
+// in the real SDL event queue so the ordinary platformHandleEvents pump must
+// perform SDL keysym translation and RunnerKeyboard delivery. Returns false
+// when the GML key has no SDL keysym mapping or SDL rejects the event.
+bool platformTestPushKeyEvent(int32_t gmlKeyCode, bool keyDown);
+#endif
 void platformGetMousePos(double *xPos, double *yPos);
 bool platformGetWindowSize(int32_t* outW, int32_t* outH);
 bool platformGetScaledWindowSize(int32_t* outW, int32_t* outH);

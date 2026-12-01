@@ -722,6 +722,12 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         logError("--test-post-handback-input-key requires --restore-slot\n");
         exit(1);
     }
+#if !defined(USE_SDL2) || defined(PLATFORM_SWITCH)
+    if (inputProbeComplete) {
+        logError("--test-post-handback-input-key requires the desktop SDL2 backend\n");
+        exit(1);
+    }
+#endif
 
 #ifdef ENABLE_SCREENSHOTS
     if (hmlen(args->screenshotFrames) > 0 && args->screenshotPattern == nullptr) {

@@ -1400,17 +1400,30 @@ int loop(CommandLineArgs args, const char *argv0) {
 
                 if (restoreHandbackRecordingFrame >= 0 && args.testPostHandbackInputKey >= 0) {
                     int32_t elapsedSinceHandback = recordingFrameNumber - restoreHandbackRecordingFrame;
+#if defined(USE_SDL2) && !defined(PLATFORM_SWITCH)
                     if (elapsedSinceHandback == args.testPostHandbackInputStartFrame) {
-                        RunnerKeyboard_simulatePress(runner->keyboard, args.testPostHandbackInputKey);
-                        logInfo("Restore test input probe: pressed key %d at frame %d\n",
+                        // Queue at the SDL event layer rather than writing runner
+                        // keyboard arrays. The next platformHandleEvents() pump must
+                        // translate the event through the real SDL backend keymap.
+                        if (!platformTestPushKeyEvent(args.testPostHandbackInputKey, true)) {
+                            logError("Restore test input probe: failed to queue SDL keydown for key %d\n",
+                                args.testPostHandbackInputKey);
+                            exit(1);
+                        }
+                        logInfo("Restore test input probe: queued SDL keydown for key %d at frame %d\n",
                             args.testPostHandbackInputKey, runner->frameCount);
                     }
                     int64_t releaseFrameOffset = (int64_t) args.testPostHandbackInputStartFrame + args.testPostHandbackInputHoldFrames;
                     if ((int64_t) elapsedSinceHandback == releaseFrameOffset) {
-                        RunnerKeyboard_simulateRelease(runner->keyboard, args.testPostHandbackInputKey);
-                        logInfo("Restore test input probe: released key %d at frame %d\n",
+                        if (!platformTestPushKeyEvent(args.testPostHandbackInputKey, false)) {
+                            logError("Restore test input probe: failed to queue SDL keyup for key %d\n",
+                                args.testPostHandbackInputKey);
+                            exit(1);
+                        }
+                        logInfo("Restore test input probe: queued SDL keyup for key %d at frame %d\n",
                             args.testPostHandbackInputKey, runner->frameCount);
                     }
+#endif
                 }
             }
 
