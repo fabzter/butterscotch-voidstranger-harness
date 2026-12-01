@@ -316,6 +316,67 @@ int main(void) {
     InputRecording_free(v2Playback);
     freeRunner(&containerDest);
 
+    // Save-state meta-key provenance: a legacy/hand-edited artifact can carry
+    // F9-F11, and replaying it with the save-state surface OFF preserves the
+    // legacy bytes exactly. With the surface ON, application of those recorded
+    // keys is suppressed before the keyboard state can expose or re-record a
+    // meta press. Separately, capture filtering prevents live meta presses from
+    // entering new artifacts at all.
+    const char* metaPath = "test_input_recording_meta.json";
+    Runner metaSource;
+    initRunner(&metaSource);
+    RunnerKeyboard_onKeyDown(metaSource.keyboard, VK_F9);
+    InputRecording* metaRecorder = InputRecording_createRecorder(metaPath);
+    InputRecording_processFrame(metaRecorder, &metaSource, 0);
+    CHECK_TRUE(InputRecording_save(metaRecorder), "meta-key input recording saves");
+    InputRecording_free(metaRecorder);
+    freeRunner(&metaSource);
+
+    InputRecording* unfilteredMetaPlayback = InputRecording_createPlayer(metaPath, nullptr);
+    Runner unfilteredMetaDest;
+    initRunner(&unfilteredMetaDest);
+    InputRecording_processFrame(unfilteredMetaPlayback, &unfilteredMetaDest, 0);
+    CHECK_TRUE(unfilteredMetaDest.keyboard->keyPressed[VK_F9],
+        "save-state-off playback preserves legacy recorded F9 bytes");
+    InputRecording_free(unfilteredMetaPlayback);
+    freeRunner(&unfilteredMetaDest);
+
+    InputRecording* filteredMetaPlayback = InputRecording_createPlayer(metaPath, nullptr);
+    filteredMetaPlayback->filterSaveStateKeys = true;
+    Runner filteredMetaDest;
+    initRunner(&filteredMetaDest);
+    InputRecording_processFrame(filteredMetaPlayback, &filteredMetaDest, 0);
+    CHECK_TRUE(!filteredMetaDest.keyboard->keyPressed[VK_F9],
+        "save-state playback drops recorded F9 press provenance");
+    CHECK_TRUE(!filteredMetaDest.keyboard->keyDown[VK_F9],
+        "save-state playback does not hold recorded F9");
+    CHECK_TRUE(filteredMetaDest.keyboard->lastKey != VK_F9,
+        "save-state playback does not expose recorded F9 as keyboard lastKey");
+    InputRecording_free(filteredMetaPlayback);
+    freeRunner(&filteredMetaDest);
+    remove(metaPath);
+
+    const char* metaCapturePath = "test_input_recording_meta_capture.json";
+    Runner metaCaptureSource;
+    initRunner(&metaCaptureSource);
+    RunnerKeyboard_onKeyDown(metaCaptureSource.keyboard, VK_F10);
+    InputRecording* metaCaptureRecorder = InputRecording_createRecorder(metaCapturePath);
+    metaCaptureRecorder->filterSaveStateKeys = true;
+    InputRecording_processFrame(metaCaptureRecorder, &metaCaptureSource, 0);
+    CHECK_TRUE(InputRecording_save(metaCaptureRecorder), "filtered meta-key capture saves");
+    InputRecording_free(metaCaptureRecorder);
+    freeRunner(&metaCaptureSource);
+
+    InputRecording* metaCapturePlayback = InputRecording_createPlayer(metaCapturePath, nullptr);
+    Runner metaCaptureDest;
+    initRunner(&metaCaptureDest);
+    InputRecording_processFrame(metaCapturePlayback, &metaCaptureDest, 0);
+    CHECK_TRUE(!metaCaptureDest.keyboard->keyPressed[VK_F10],
+        "save-state recording capture never writes live F10");
+    InputRecording_free(metaCapturePlayback);
+    freeRunner(&metaCaptureDest);
+    remove(metaCapturePath);
+
     // Strict v2 validation: corrupted/partial logs must be rejected rather
     // than silently zero-filled into plausible replay input.
     char* validV2 = readTextFile(v2Path);

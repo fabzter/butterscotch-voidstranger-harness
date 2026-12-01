@@ -11,6 +11,7 @@ static bool isValidKey(int32_t key) {
 RunnerKeyboardState* RunnerKeyboard_create(void) {
     RunnerKeyboardState* kb = (RunnerKeyboardState *)safeCalloc(1, sizeof(RunnerKeyboardState));
     kb->lastKey = VK_NOKEY;
+    kb->lastNonSaveStateKey = VK_NOKEY;
     kb->lastChar[0] = 0;
     kb->lastChar[1] = 0;
     kb->string[0] = 0;
@@ -41,6 +42,9 @@ void RunnerKeyboard_onKeyDown(RunnerKeyboardState* kb, int32_t gmlKeyCode) {
     kb->keyDown[gmlKeyCode] = true;
     kb->keyPressed[gmlKeyCode] = true;
     kb->lastKey = gmlKeyCode;
+    if (gmlKeyCode != VK_F9 && gmlKeyCode != VK_F10 && gmlKeyCode != VK_F11) {
+        kb->lastNonSaveStateKey = gmlKeyCode;
+    }
 }
 
 void RunnerKeyboard_onKeyUp(RunnerKeyboardState* kb, int32_t gmlKeyCode) {
@@ -113,6 +117,9 @@ void RunnerKeyboard_simulatePress(RunnerKeyboardState* kb, int32_t gmlKeyCode) {
     kb->keyDown[gmlKeyCode] = true;
     kb->keyPressed[gmlKeyCode] = true;
     kb->lastKey = gmlKeyCode;
+    if (gmlKeyCode != VK_F9 && gmlKeyCode != VK_F10 && gmlKeyCode != VK_F11) {
+        kb->lastNonSaveStateKey = gmlKeyCode;
+    }
 }
 
 void RunnerKeyboard_simulateRelease(RunnerKeyboardState* kb, int32_t gmlKeyCode) {
@@ -127,6 +134,7 @@ void RunnerKeyboard_clear(RunnerKeyboardState* kb, int32_t gmlKeyCode) {
         memset(kb->keyPressed, 0, sizeof(kb->keyPressed));
         memset(kb->keyReleased, 0, sizeof(kb->keyReleased));
         kb->lastKey = VK_NOKEY;
+        kb->lastNonSaveStateKey = VK_NOKEY;
         return;
     }
     if (!isValidKey(gmlKeyCode)) return;

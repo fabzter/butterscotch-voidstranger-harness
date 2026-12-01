@@ -149,6 +149,11 @@ typedef struct {
     int32_t testPostHandbackInputKey;
     int32_t testPostHandbackInputStartFrame;
     int32_t testPostHandbackInputHoldFrames;
+    // Test-only deterministic control-plane requests, as an stb_ds array of
+    // owned "operation@input_frame_count" strings. They exercise the exact same
+    // flush/request/wait path as a live hotkey without putting meta keys into
+    // playback artifacts. Empty means off.
+    char** testSaveStateControlRequests;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

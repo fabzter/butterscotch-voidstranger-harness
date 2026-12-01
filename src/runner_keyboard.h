@@ -58,6 +58,9 @@ typedef struct RunnerKeyboardState {
     bool keyReleased[GML_KEY_COUNT]; // Just released this frame
     int32_t keyMap[GML_KEY_COUNT];   // keyboard_set_map: incoming key -> reported key (identity by default)
     int32_t lastKey;                 // Last key pressed (for keyboard_key variable)
+    // Engine-internal event-order aid for save-state meta filtering. Not a
+    // GML-visible channel: it is the most recent non-F9/F10/F11 key press.
+    int32_t lastNonSaveStateKey;
     char lastChar[2];                // Last character pressed (for keyboard_char variable)
     char string[1024];               // Accumulated string from keyboard_string variable
     int32_t stringLen;

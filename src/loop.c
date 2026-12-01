@@ -36,6 +36,7 @@
 #include "ini.h"
 #include "runner.h"
 #include "input_recording.h"
+#include "json_reader.h"
 #include "restore_file_state.h"
 #include "debug_overlay.h"
 #include "default_font/default_font.h"
@@ -487,7 +488,7 @@ static void saveStateWriteJsonString(FILE* file, const char* value) {
     fputc('"', file);
 }
 
-static bool saveStateWriteRequest(const CommandLineArgs* args, const char* operation, int32_t frameCount, Runner* runner) {
+static bool saveStateWriteRequest(const CommandLineArgs* args, const char* operation, const char* requestId, int32_t frameCount, Runner* runner) {
     double virtualTimeBaseMs = Runner_osTimeMs(runner);
     if (!isfinite(virtualTimeBaseMs)) {
         logError("SaveState: refusing to write %s request with non-finite time base\n", operation);
@@ -505,8 +506,10 @@ static bool saveStateWriteRequest(const CommandLineArgs* args, const char* opera
     if (ok) {
         fputs("{\"version\":1,\"operation\":", file);
         saveStateWriteJsonString(file, operation);
-        fprintf(file, ",\"request_id\":%d,\"frame_count\":%d,\"runner_frame\":%d,\"virtual_time_base_ms\":%.17g,\"input_log\":",
-            saveStateRequestSequence, (int) frameCount, (int) runner->frameCount, virtualTimeBaseMs);
+        fputs(",\"request_id\":", file);
+        saveStateWriteJsonString(file, requestId);
+        fprintf(file, ",\"frame_count\":%d,\"runner_frame\":%d,\"virtual_time_base_ms\":%.17g,\"input_log\":",
+            (int) frameCount, (int) runner->frameCount, virtualTimeBaseMs);
         saveStateWriteJsonString(file, args->recordInputsPath != nullptr ? args->recordInputsPath : "");
         fputs(",\"time_log\":", file);
         saveStateWriteJsonString(file, args->timeLogPath != nullptr ? args->timeLogPath : "");
@@ -551,24 +554,81 @@ static void saveStateRemoveControlFile(const char* controlDir, const char* leaf)
     free(path);
 }
 
-static bool saveStateControlFileExists(const char* controlDir, const char* leaf) {
-    char* path = saveStateJoinPath(controlDir, leaf);
-    bool exists = restoreFileExists(path);
-    free(path);
-    return exists;
+static char* saveStateReadSmallFile(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) return nullptr;
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return nullptr;
+    }
+    long size = ftell(file);
+    if (size < 0 || size > 16384 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return nullptr;
+    }
+    char* contents = (char*) safeMalloc((size_t) size + 1);
+    size_t bytesRead = fread(contents, 1, (size_t) size, file);
+    fclose(file);
+    if (bytesRead != (size_t) size) {
+        free(contents);
+        return nullptr;
+    }
+    contents[size] = '\0';
+    return contents;
 }
 
-static SaveStateResponseResult saveStateWaitForResponse(Runner* runner, const char* controlDir, int32_t timeoutMs) {
+// Read one correlated response/heartbeat. Any malformed or mismatched file is
+// stale control-plane debris from an earlier request/process and is deleted so
+// it cannot be consumed by this or a later unrelated request.
+static bool saveStateControlMessageMatches(const char* controlDir, const char* leaf,
+    const char* requestId, const char* operation) {
+    char* path = saveStateJoinPath(controlDir, leaf);
+    if (!restoreFileExists(path)) {
+        free(path);
+        return false;
+    }
+    char* contents = saveStateReadSmallFile(path);
+    bool matches = false;
+    if (contents != nullptr) {
+        JsonValue* root = JsonReader_parse(contents);
+        if (root != nullptr && JsonReader_isObject(root)) {
+            JsonValue* version = JsonReader_getJsonValueByKey(root, "version");
+            JsonValue* responseRequestId = JsonReader_getJsonValueByKey(root, "request_id");
+            JsonValue* responseOperation = JsonReader_getJsonValueByKey(root, "operation");
+            matches = version != nullptr && JsonReader_isNumber(version) && JsonReader_getInt(version) == 1 &&
+                responseRequestId != nullptr && JsonReader_isString(responseRequestId) &&
+                strcmp(JsonReader_getString(responseRequestId), requestId) == 0 &&
+                responseOperation != nullptr && JsonReader_isString(responseOperation) &&
+                strcmp(JsonReader_getString(responseOperation), operation) == 0;
+        }
+        if (root != nullptr) JsonReader_free(root);
+        free(contents);
+    }
+    if (!matches) remove(path);
+    free(path);
+    return matches;
+}
+
+static SaveStateResponseResult saveStateWaitForResponse(Runner* runner, const char* controlDir,
+    int32_t timeoutMs, const char* requestId, const char* operation) {
     uint64_t timeoutNs = (uint64_t) timeoutMs * 1000000ULL;
     uint64_t deadline = nowNanos() + timeoutNs;
     while (nowNanos() < deadline) {
-        if (saveStateControlFileExists(controlDir, "response.ok")) {
+        if (saveStateControlMessageMatches(controlDir, "response.ok", requestId, operation)) {
             saveStateRemoveControlFile(controlDir, "response.ok");
             return SAVE_STATE_RESPONSE_OK;
         }
-        if (saveStateControlFileExists(controlDir, "response.error")) {
+        if (saveStateControlMessageMatches(controlDir, "response.error", requestId, operation)) {
             saveStateRemoveControlFile(controlDir, "response.error");
             return SAVE_STATE_RESPONSE_ERROR;
+        }
+        if (saveStateControlMessageMatches(controlDir, "response.heartbeat", requestId, operation)) {
+            // Long Stage-1 restores legitimately exceed one fixed replay-budget
+            // timeout. The controller heartbeats through both handshake waits;
+            // each correlated heartbeat proves progress/cancellation ownership
+            // and extends the engine-side liveness deadline.
+            saveStateRemoveControlFile(controlDir, "response.heartbeat");
+            deadline = nowNanos() + timeoutNs;
         }
 
         // Keep the OS window responsive without letting keys, text, mouse, or
@@ -593,17 +653,37 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
         : "rewind";
     if (!saveStateFlushRecordings()) return true;
 
-    saveStateRequestSequence++;
-    if (!saveStateWriteRequest(args, operationName, recordingFrameCount, runner)) return true;
-
     char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
+    // A response can only apply to the request it explicitly correlates with.
+    // Remove debris before publishing so a late response from a previous
+    // process/request cannot be consumed as this request's result.
+    saveStateRemoveControlFile(controlDir, "response.ok");
+    saveStateRemoveControlFile(controlDir, "response.error");
+    saveStateRemoveControlFile(controlDir, "response.heartbeat");
+
+    saveStateRequestSequence++;
+    // Request IDs must be unique across replacement-engine generations, not
+    // merely within this process: a late error/heartbeat for an old restore
+    // must never satisfy a same-operation request from its successor. Wall and
+    // monotonic nanoseconds plus the per-process sequence make collisions
+    // practically impossible while keeping the id plain JSON data.
+    char requestId[96];
+    snprintf(requestId, sizeof(requestId), "%llu-%llu-%d",
+        (unsigned long long) nowRealtimeNanos(),
+        (unsigned long long) nowNanos(),
+        saveStateRequestSequence);
+    if (!saveStateWriteRequest(args, operationName, requestId, recordingFrameCount, runner)) {
+        free(controlDir);
+        return true;
+    }
+
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
         runner->audioSystem->vtable->suspend != nullptr) {
         runner->audioSystem->vtable->suspend(runner->audioSystem);
     }
 
     uint64_t waitStart = nowNanos();
-    SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS);
+    SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName);
     uint64_t waitEnd = nowNanos();
 
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
@@ -942,6 +1022,28 @@ static void PreProcessedStuff_free(void) {
 #ifdef PLATFORM_VITA
     VitaTextures_Free();
 #endif
+}
+
+static bool saveStateParseTestControlRequest(const char* request, SaveStateOperation* outOperation, int32_t* outBoundary) {
+    const char* at = request != nullptr ? strchr(request, '@') : nullptr;
+    if (at == nullptr) return false;
+    size_t operationLength = (size_t) (at - request);
+    SaveStateOperation operation = SAVE_STATE_OPERATION_NONE;
+    if (operationLength == strlen("quicksave") && strncmp(request, "quicksave", operationLength) == 0) {
+        operation = SAVE_STATE_OPERATION_QUICKSAVE;
+    } else if (operationLength == strlen("quickload") && strncmp(request, "quickload", operationLength) == 0) {
+        operation = SAVE_STATE_OPERATION_QUICKLOAD;
+    } else if (operationLength == strlen("rewind") && strncmp(request, "rewind", operationLength) == 0) {
+        operation = SAVE_STATE_OPERATION_REWIND;
+    } else {
+        return false;
+    }
+    char* endPtr = nullptr;
+    long boundary = strtol(at + 1, &endPtr, 10);
+    if (endPtr == at + 1 || *endPtr != '\0' || boundary <= 0 || boundary > INT32_MAX) return false;
+    *outOperation = operation;
+    *outBoundary = (int32_t) boundary;
+    return true;
 }
 
 // ===[ MAIN ]===
@@ -1560,6 +1662,20 @@ int loop(CommandLineArgs args, const char *argv0) {
         bool shouldWindowClose = false;
         int32_t restoreHandbackRecordingFrame = -1;
         uint64_t restoreOverlayLastPresentNanos = 0;
+        int32_t testControlRequestCount = (int32_t) arrlen(args.testSaveStateControlRequests);
+        SaveStateOperation* testControlOperations = nullptr;
+        int32_t* testControlBoundaries = nullptr;
+        if (testControlRequestCount > 0) {
+            testControlOperations = (SaveStateOperation*) safeCalloc((size_t) testControlRequestCount, sizeof(SaveStateOperation));
+            testControlBoundaries = (int32_t*) safeCalloc((size_t) testControlRequestCount, sizeof(int32_t));
+            repeat(testControlRequestCount, requestIndex) {
+                if (!saveStateParseTestControlRequest(args.testSaveStateControlRequests[requestIndex],
+                        &testControlOperations[requestIndex], &testControlBoundaries[requestIndex])) {
+                    logError("invalid test save-state control request '%s'\n", args.testSaveStateControlRequests[requestIndex]);
+                    exit(1);
+                }
+            }
+        }
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
                 // GameMaker fires the "End of Game" event (Other_3) when the game ends,
@@ -1602,7 +1718,55 @@ int loop(CommandLineArgs args, const char *argv0) {
                 continue;
             }
             if (shieldLiveInput) InputLiveStateSnapshot_restore(&liveInputSnapshot, runner);
-            
+
+            SaveStateOperation pendingSaveStateOperation = SAVE_STATE_OPERATION_NONE;
+            if (args.saveStateDir != nullptr) {
+                // Reserve F9-F11 whenever the save-state surface is active, not
+                // only on stepped frames. Otherwise a paused press would fall
+                // through to F10/F11's legacy debug handlers. Playback never
+                // owns these controls: restore fast-forward is input-shielded
+                // and InputFrame_apply drops meta keys from recorded frames.
+                bool saveStateInputLive = !restoreFastForwardActive;
+                bool f9Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F9);
+                bool f10Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F10);
+                bool f11Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F11);
+                if (f9Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKSAVE;
+                else if (f10Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKLOAD;
+                else if (f11Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_REWIND;
+
+                bool saveStateKeyActive = false;
+                repeat(3, keyIndex) {
+                    int32_t key = VK_F9 + keyIndex;
+                    saveStateKeyActive = saveStateKeyActive || runner->keyboard->keyDown[key]
+                        || runner->keyboard->keyPressed[key] || runner->keyboard->keyReleased[key];
+                }
+                if (saveStateKeyActive) {
+                    repeat(3, keyIndex) {
+                        RunnerKeyboard_clear(runner->keyboard, VK_F9 + keyIndex);
+                    }
+                    // Do not roll back lastKey unconditionally: a gameplay key
+                    // pressed in the same pump as F9-F11 is still game input.
+                    // Only erase the meta key itself, then reconstruct the
+                    // latest non-meta press in actual platform-event order.
+                    if (runner->keyboard->lastKey == VK_F9 || runner->keyboard->lastKey == VK_F10 ||
+                        runner->keyboard->lastKey == VK_F11) {
+                        int32_t reconstructedLastKey = keyboardLastKeyBeforePlatformEvents;
+                        bool nonMetaPressedThisFrame = false;
+                        repeat(GML_KEY_COUNT, key) {
+                            if (key == VK_F9 || key == VK_F10 || key == VK_F11) continue;
+                            if (runner->keyboard->keyPressed[key]) nonMetaPressedThisFrame = true;
+                        }
+                        if (nonMetaPressedThisFrame) {
+                            // RunnerKeyboard_onKeyDown updates this in actual
+                            // platform-event order, unlike a post-hoc scan of
+                            // the pressed array (which has no ordering data).
+                            reconstructedLastKey = runner->keyboard->lastNonSaveStateKey;
+                        }
+                        runner->keyboard->lastKey = reconstructedLastKey;
+                    }
+                }
+            }
+
             if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
                 bool isPaused = Runner_isPaused(runner);
                 Runner_setPaused(runner, !isPaused);
@@ -1619,7 +1783,6 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
             }
 
-            SaveStateOperation pendingSaveStateOperation = SAVE_STATE_OPERATION_NONE;
             uint64_t frameStartTime = 0;
 
             if (shouldStep) {
@@ -1690,33 +1853,6 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
                 }
 
-                if (args.saveStateDir != nullptr) {
-                    bool f9Pressed = RunnerKeyboard_checkPressed(runner->keyboard, VK_F9);
-                    bool f10Pressed = RunnerKeyboard_checkPressed(runner->keyboard, VK_F10);
-                    bool f11Pressed = RunnerKeyboard_checkPressed(runner->keyboard, VK_F11);
-                    if (f9Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKSAVE;
-                    else if (f10Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKLOAD;
-                    else if (f11Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_REWIND;
-
-                    bool saveStateKeyActive = false;
-                    repeat(3, keyIndex) {
-                        int32_t key = VK_F9 + keyIndex;
-                        saveStateKeyActive = saveStateKeyActive || runner->keyboard->keyDown[key]
-                            || runner->keyboard->keyPressed[key] || runner->keyboard->keyReleased[key];
-                    }
-                    if (saveStateKeyActive) {
-                        // F10/F11 have legacy debug meanings. Once the explicit
-                        // save-state surface is enabled the slots own all three
-                        // keys completely: they neither reach GML/vk_anykey nor
-                        // fall through to those debug handlers. Filtering the
-                        // recorder alone is insufficient because keyboard_key
-                        // would otherwise observe the meta press.
-                        repeat(3, keyIndex) {
-                            RunnerKeyboard_clear(runner->keyboard, VK_F9 + keyIndex);
-                        }
-                        runner->keyboard->lastKey = keyboardLastKeyBeforePlatformEvents;
-                    }
-                }
             }
 
             // Go to next room
@@ -1911,6 +2047,10 @@ int loop(CommandLineArgs args, const char *argv0) {
             int32_t fbWidth, fbHeight;
             platformGetWindowSize(&fbWidth, &fbHeight);
 
+            bool restoreOverlayWillPresent = runner->pendingRoom == -1 && shouldRender &&
+                restoreFastForwardActive && !args.headless &&
+                (restoreOverlayLastPresentNanos == 0 || frameStartNow - restoreOverlayLastPresentNanos >= 250000000U);
+
             if (shouldRender) {
                 // Clear the default framebuffer (window background) to black
 #ifdef ENABLE_SW_RENDERER
@@ -1990,7 +2130,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 renderer->vtable->endFrameEnd(renderer);
                 Runner_drawGUI(runner, fbWidth, fbHeight, gameW, gameH);
 
-                if (restoreFastForwardActive && !args.headless) {
+                if (restoreOverlayWillPresent) {
                     restoreDrawProgressOverlay(renderer, fbWidth, fbHeight, args.restoreSlot,
                         restoreProgressFraction(inputFrameCount));
                 }
@@ -2093,13 +2233,11 @@ int loop(CommandLineArgs args, const char *argv0) {
             // lifecycle and image state are sim-visible in Void Stranger) but throttles host presentation to a
             // low-frequency progress overlay. That overlay is presentation chrome only; the sim still never sees it.
             if (runner->pendingRoom == -1 && shouldRender) {
-                bool presentFrame = !restoreFastForwardActive;
-                if (restoreFastForwardActive && !args.headless &&
-                    (restoreOverlayLastPresentNanos == 0 || frameStartNow - restoreOverlayLastPresentNanos >= 250000000U)) {
-                    presentFrame = true;
-                    restoreOverlayLastPresentNanos = frameStartNow;
+                bool presentFrame = !restoreFastForwardActive || restoreOverlayWillPresent;
+                if (presentFrame) {
+                    if (restoreOverlayWillPresent) restoreOverlayLastPresentNanos = frameStartNow;
+                    platformSwapBuffers();
                 }
-                if (presentFrame) platformSwapBuffers();
             }
             if (shouldStep) {
                 Runner_handlePendingRoomChange(runner);
@@ -2136,6 +2274,18 @@ int loop(CommandLineArgs args, const char *argv0) {
             // Attribute all entropy through the end of the iteration to the
             // frame that the sim just executed, rather than only to Runner_step.
             TimeRecording_finishFrame(globalTimeRecording, runner);
+            if (shouldStep && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
+                repeat(testControlRequestCount, requestIndex) {
+                    if (testControlBoundaries[requestIndex] == inputFrameCount) {
+                        // This is deliberately a direct control-plane trigger,
+                        // not a keyboard/playback injection. It uses the same
+                        // exact-frame flush/request/wait path as F9-F11 while
+                        // keeping meta keys out of recorded provenance.
+                        pendingSaveStateOperation = testControlOperations[requestIndex];
+                        break;
+                    }
+                }
+            }
             if (pendingSaveStateOperation != SAVE_STATE_OPERATION_NONE) {
                 if (!saveStateHandlePendingOperation(
                         runner, &args, pendingSaveStateOperation, inputFrameCount,
@@ -2144,6 +2294,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
             }
         }
+
+        free(testControlOperations);
+        free(testControlBoundaries);
 
         saveInputRecording();
 
@@ -2301,6 +2454,8 @@ void freeCommandLineArgs(CommandLineArgs* args) {
     shfree(args->tilesToBeTraced);
 #endif
     shfree(args->disassemble);
+    repeat(arrlen(args->testSaveStateControlRequests), i) free(args->testSaveStateControlRequests[i]);
+    arrfree(args->testSaveStateControlRequests);
     repeat(arrlen(args->gameArgs), i) free(args->gameArgs[i]);
     arrfree(args->gameArgs);
 }

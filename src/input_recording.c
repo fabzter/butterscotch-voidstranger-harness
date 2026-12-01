@@ -117,16 +117,23 @@ static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys,
     return frame;
 }
 
-static void InputFrame_apply(const InputFrame* frame, Runner* runner) {
+static void InputFrame_apply(const InputFrame* frame, Runner* runner, bool filterSaveStateKeys) {
     if (frame == nullptr || runner == nullptr) return;
 
     RunnerKeyboardState* kb = runner->keyboard;
     if (kb != nullptr) {
         repeat(arrlen(frame->keysPressed), i) {
-            RunnerKeyboard_onKeyDown(kb, frame->keysPressed[i]);
+            int32_t key = frame->keysPressed[i];
+            // F9-F11 are engine-meta save-state controls. A playback frame is
+            // recorded provenance, never a live user request; even a legacy or
+            // hand-edited artifact must not be able to trigger nested restores.
+            if (filterSaveStateKeys && (key == VK_F9 || key == VK_F10 || key == VK_F11)) continue;
+            RunnerKeyboard_onKeyDown(kb, key);
         }
         repeat(arrlen(frame->keysReleased), i) {
-            RunnerKeyboard_onKeyUp(kb, frame->keysReleased[i]);
+            int32_t key = frame->keysReleased[i];
+            if (filterSaveStateKeys && (key == VK_F9 || key == VK_F10 || key == VK_F11)) continue;
+            RunnerKeyboard_onKeyUp(kb, key);
         }
     }
 
@@ -670,7 +677,7 @@ bool InputRecording_readFrame(FILE* file, Runner* runner) {
         return false;
     }
 
-    InputFrame_apply(&frame, runner);
+    InputFrame_apply(&frame, runner, false);
     InputFrame_destroy(&frame);
     return true;
 }
@@ -963,7 +970,7 @@ void InputRecording_processFrame(InputRecording* recording, Runner* runner, int 
     // Playback: apply the recorded input state for this stepped frame.
     if (recording->isPlayback) {
         if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
-            InputFrame_apply(&recording->playbackFrames[frameNumber], runner);
+            InputFrame_apply(&recording->playbackFrames[frameNumber], runner, recording->filterSaveStateKeys);
         } else {
             if (!recording->playbackEnded) {
                 logInfo("InputRecording: Playback ended at frame %d (recorded %d frames)\n", frameNumber, recording->playbackFrameCount);
@@ -1004,23 +1011,46 @@ bool InputRecording_save(InputRecording* recording) {
     JsonWriter_endObject(&w);
     JsonWriter_endObject(&w);
 
-    FILE* file = fopen(recording->recordFilePath, "wb");
+    // Write beside the destination and atomically rename into place. Quicksave
+    // control flushes this artifact while the parent may already be reading it;
+    // direct truncation would make a crash or write failure look like a valid
+    // but corrupt branch tip. Keep this in lockstep with TimeRecording_save.
+    char tempPath[4096];
+    int tempPathLen = snprintf(tempPath, sizeof(tempPath), "%s.tmp", recording->recordFilePath);
+    if (tempPathLen < 0 || tempPathLen >= (int) sizeof(tempPath)) {
+        logWarn("Error: Input recording path too long for atomic temporary file\n");
+        JsonWriter_free(&w);
+        return false;
+    }
+    FILE* file = fopen(tempPath, "wb");
     if (file == nullptr) {
-        logWarn("Error: Could not write input recording to '%s'\n", recording->recordFilePath);
+        logWarn("Error: Could not write temporary input recording to '%s'\n", tempPath);
         JsonWriter_free(&w);
         return false;
     }
 
     const char* output = JsonWriter_getOutput(&w);
     size_t len = JsonWriter_getLength(&w);
-    if (fwrite(output, 1, len, file) != len) {
+    bool writeOk = fwrite(output, 1, len, file) == len && fputc('\n', file) != EOF;
+    if (fclose(file) != 0) writeOk = false;
+    if (!writeOk) {
         logWarn("Error: Could not write input recording to '%s'\n", recording->recordFilePath);
+        remove(tempPath);
         JsonWriter_free(&w);
-        fclose(file);
         return false;
     }
-    fputc('\n', file);
-    fclose(file);
+
+    if (rename(tempPath, recording->recordFilePath) != 0) {
+        // Windows does not replace an existing destination with rename(); POSIX
+        // rename is atomic and normally takes the first branch on macOS/Linux.
+        remove(recording->recordFilePath);
+        if (rename(tempPath, recording->recordFilePath) != 0) {
+            logWarn("Error: Could not replace input recording '%s'\n", recording->recordFilePath);
+            remove(tempPath);
+            JsonWriter_free(&w);
+            return false;
+        }
+    }
 
     logInfo("InputRecording: Saved %d frames (format v%d) to '%s'\n", frameCount, INPUT_RECORDING_FORMAT_CURRENT, recording->recordFilePath);
     JsonWriter_free(&w);

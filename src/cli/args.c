@@ -165,6 +165,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-post-handback-input-start-frame", required_argument, nullptr, 1014},
         {"test-post-handback-input-hold-frames", required_argument, nullptr, 1015},
         {"save-state-dir", required_argument, nullptr, 1016},
+        {"test-save-state-control-request", required_argument, nullptr, 1017},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -544,6 +545,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1016:
                 args->saveStateDir = optarg;
                 break;
+            case 1017:
+                arrput(args->testSaveStateControlRequests, safeStrdup(optarg));
+                break;
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -741,6 +745,27 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         }
         if (args->recordInputsPath == nullptr || args->timeLogPath == nullptr) {
             logError("--save-state-dir requires --record-inputs and --time-log so slots have replayable tails\n");
+            exit(1);
+        }
+    }
+    repeat(arrlen(args->testSaveStateControlRequests), requestIndex) {
+        const char* request = args->testSaveStateControlRequests[requestIndex];
+        const char* at = strchr(request, '@');
+        bool operationValid = false;
+        if (at != nullptr && strchr(at + 1, '@') == nullptr) {
+            size_t operationLength = (size_t) (at - request);
+            operationValid = (operationLength == strlen("quicksave") && strncmp(request, "quicksave", operationLength) == 0) ||
+                (operationLength == strlen("quickload") && strncmp(request, "quickload", operationLength) == 0) ||
+                (operationLength == strlen("rewind") && strncmp(request, "rewind", operationLength) == 0);
+        }
+        char* endPtr = nullptr;
+        long boundary = at != nullptr ? strtol(at + 1, &endPtr, 10) : -1;
+        if (!operationValid || endPtr == at + 1 || *endPtr != '\0' || boundary <= 0 || boundary > 1000000L) {
+            logError("Invalid test save-state control request '%s' (expected quicksave|quickload|rewind@input-frame-count 1..1000000)\n", request);
+            exit(1);
+        }
+        if (args->saveStateDir == nullptr) {
+            logError("--test-save-state-control-request requires --save-state-dir\n");
             exit(1);
         }
     }
