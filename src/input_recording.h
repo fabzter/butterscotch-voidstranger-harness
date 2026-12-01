@@ -166,6 +166,9 @@ typedef struct TimeRecording {
     bool isRecording;
     bool isPlayback;
     bool playbackEnded;
+    // Test-only oracle mode: after playback exhaustion, synthesize each
+    // continuation frame's virtual time instead of free-running wall time.
+    bool deterministicContinuation;
     const char* recordFilePath;
 
     TimeFrame recordedInitFrame;

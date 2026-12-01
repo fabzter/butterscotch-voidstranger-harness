@@ -154,6 +154,12 @@ typedef struct {
     // flush/request/wait path as a live hotkey without putting meta keys into
     // playback artifacts. Empty means off.
     char** testSaveStateControlRequests;
+    // Test-only oracle controls. Deterministic continuation keeps time
+    // virtualized after a time log exhausts by repeating its terminal frame
+    // delta; the freeze frame parks the process after that frame's artifacts
+    // without stepping again. Neither is valid in user-facing interactive runs.
+    bool testDeterministicContinuationTime;
+    int32_t testOracleFreezeAtFrame;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

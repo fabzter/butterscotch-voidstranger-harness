@@ -1582,6 +1582,51 @@ void TimeRecording_finishInit(TimeRecording* recording, Runner* runner) {
     Runner_clearObservedRandomizeSeeds(runner);
 }
 
+static void TimeRecording_applyDeterministicContinuation(TimeRecording* recording, Runner* runner) {
+    if (recording == nullptr || runner == nullptr || recording->playbackFrameCount <= 0) return;
+
+    // The oracle continuation has no recorded per-frame authority. Repeating
+    // the terminal frame delta is the least-inventive deterministic policy:
+    // canonical oracle logs are constant-rate, and interactive behavior is
+    // unchanged because this path requires the explicit test-only CLI mode.
+    const TimeFrame* terminal = &recording->playbackFrames[recording->playbackFrameCount - 1];
+    double deltaTimeUs = terminal->deltaTimeUs;
+    TimeFrame frame = {0};
+    frame.deltaTimeUs = deltaTimeUs;
+
+    double osBase = runner->virtualTimeEnabled ? runner->virtualOsTimeMs : terminal->osTimeMs;
+    double sessionBase = runner->virtualTimeEnabled ? runner->virtualSessionNanos : (double) terminal->sessionTimeNs;
+    frame.osTimeMs = osBase + deltaTimeUs / 1000.0;
+    frame.sessionTimeNs = (uint64_t) llround(sessionBase + deltaTimeUs * 1000.0);
+
+    // Audio mutations made by GML during prior continuation frames live in the
+    // runner's virtual table. Carry that table forward and advance audible
+    // cursors by the same deterministic delta; absent voices remain absent.
+    if (runner->virtualAudioPositionsActive) {
+        repeat(arrlen(runner->virtualAudioPositions), i) {
+            AudioTrackPosition position = runner->virtualAudioPositions[i];
+            if (position.playing) {
+                position.positionSeconds += (float) (deltaTimeUs / 1000000.0);
+            }
+            arrput(frame.audioTrackPositions, position);
+        }
+    } else {
+        repeat(arrlen(terminal->audioTrackPositions), i) {
+            AudioTrackPosition position = terminal->audioTrackPositions[i];
+            if (position.playing) {
+                position.positionSeconds += (float) (deltaTimeUs / 1000000.0);
+            }
+            arrput(frame.audioTrackPositions, position);
+        }
+    }
+
+    // Do not reuse terminal randomize seeds: they were consumed by their own
+    // recorded frame. An empty table makes any continuation randomize fall back
+    // to the now-deterministic virtual session clock.
+    TimeFrame_apply(&frame, runner);
+    arrfree(frame.audioTrackPositions);
+}
+
 void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber) {
     if (recording == nullptr || runner == nullptr) return;
     runner->timeEventRecordingEnabled = recording->isRecording;
@@ -1591,10 +1636,19 @@ void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int fr
     if (recording->isPlayback) {
         if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
             TimeFrame_apply(&recording->playbackFrames[frameNumber], runner);
-        } else if (!recording->playbackEnded) {
-            logInfo("TimeRecording: Playback ended at frame %d (recorded %d frames)\n", frameNumber, recording->playbackFrameCount);
-            recording->playbackEnded = true;
-            Runner_releaseVirtualTimeFrame(runner);
+        } else {
+            if (!recording->playbackEnded) {
+                logInfo("TimeRecording: Playback ended at frame %d (recorded %d frames)%s\n",
+                    frameNumber, recording->playbackFrameCount,
+                    recording->deterministicContinuation ? "; deterministic continuation time enabled" : "");
+                recording->playbackEnded = true;
+                if (!recording->deterministicContinuation) {
+                    Runner_releaseVirtualTimeFrame(runner);
+                }
+            }
+            if (recording->deterministicContinuation) {
+                TimeRecording_applyDeterministicContinuation(recording, runner);
+            }
         }
     }
 

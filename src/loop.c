@@ -890,7 +890,9 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
     // starts only after acknowledgement/re-enable, so the parent handshake
     // pause is explicitly outside its domain rather than being hidden in a
     // multi-second first delta.
-    runner->deltaTime = (int64_t)(interactiveStart - interactiveBaseTime) / 1000.0;
+    if (!args->testDeterministicContinuationTime) {
+        runner->deltaTime = (int64_t)(interactiveStart - interactiveBaseTime) / 1000.0;
+    }
     if (lastFrameStartTime != nullptr) *lastFrameStartTime = interactiveStart;
 
     if (args->restoreHandshakePath != nullptr) {
@@ -1573,6 +1575,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // falling back to wall time on later runs.
                 globalTimeRecording = TimeRecording_createRecorder(args.timeLogPath);
             }
+        }
+        if (globalTimeRecording != nullptr) {
+            globalTimeRecording->deterministicContinuation = args.testDeterministicContinuationTime;
         }
         if (globalInputRecording != nullptr && globalTimeRecording != nullptr &&
             globalInputRecording->isPlayback && globalTimeRecording->isPlayback &&
@@ -2291,6 +2296,13 @@ int loop(CommandLineArgs args, const char *argv0) {
                         runner, &args, pendingSaveStateOperation, inputFrameCount,
                         &lastFrameStartTime, &lastFrameTime)) {
                     shouldWindowClose = true;
+                }
+            }
+
+            if (args.testOracleFreezeAtFrame > 0 && runner->frameCount >= args.testOracleFreezeAtFrame) {
+                logInfo("Oracle freeze at frame %d; process is parked without further game steps\n", runner->frameCount);
+                while (true) {
+                    platformSleepUntil(nowNanos() + 1000000ULL);
                 }
             }
         }

@@ -166,6 +166,8 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-post-handback-input-hold-frames", required_argument, nullptr, 1015},
         {"save-state-dir", required_argument, nullptr, 1016},
         {"test-save-state-control-request", required_argument, nullptr, 1017},
+        {"test-deterministic-continuation-time", no_argument, nullptr, 1018},
+        {"test-oracle-freeze-at-frame", required_argument, nullptr, 1019},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -548,6 +550,19 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1017:
                 arrput(args->testSaveStateControlRequests, safeStrdup(optarg));
                 break;
+            case 1018:
+                args->testDeterministicContinuationTime = true;
+                break;
+            case 1019: {
+                char* endPtr;
+                long frame = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || frame <= 0 || frame > INT32_MAX) {
+                    logError("Invalid frame '%s' for --test-oracle-freeze-at-frame (expected 1..%d)\n", optarg, INT32_MAX);
+                    exit(1);
+                }
+                args->testOracleFreezeAtFrame = (int32_t) frame;
+                break;
+            }
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -738,6 +753,15 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     }
 #endif
 
+    if (args->testDeterministicContinuationTime &&
+        (args->playbackInputsPath == nullptr || args->timeLogPath == nullptr)) {
+        logError("--test-deterministic-continuation-time requires --playback-inputs and --time-log\n");
+        exit(1);
+    }
+    if (args->testOracleFreezeAtFrame > 0 && args->playbackInputsPath == nullptr) {
+        logError("--test-oracle-freeze-at-frame requires --playback-inputs\n");
+        exit(1);
+    }
     if (args->saveStateDir != nullptr) {
         if (args->saveStateDir[0] == '\0') {
             logError("--save-state-dir requires a nonempty directory\n");
