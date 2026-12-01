@@ -798,7 +798,17 @@ struct Runner {
     Instance** structInstances;
     int32_t forcedDepth;
     // The time between the last frame and the current frame, stored in microseconds.
+    // During time-log playback this is virtualized data from the recording; it
+    // is never a fixed/pinned substitute for wall-clock frame pacing.
     GMLReal deltaTime;
+    bool virtualTimeEnabled;
+    bool virtualTimeFrameLocked;
+    double virtualOsTimeMs; // epoch milliseconds at the locked virtual frame
+    double virtualSessionNanos; // session elapsed time reconstructed by accumulating recorded deltas
+    uint64_t virtualTimeReleaseRealtimeNanos;
+    uint64_t virtualTimeReleaseMonotonicNanos;
+    AudioTrackPosition* virtualAudioPositions; // stb_ds array, owned
+    bool virtualAudioPositionsActive;
     // Runtime override for the active game speed. 0 means "unset" and the loop falls back to the room/default FPS.
     GMLReal gameSpeedOverride;
     // Current frame rate (capped at room speed)
@@ -1031,6 +1041,24 @@ static inline void Runner_setActiveState(Runner* runner, Instance* instance, boo
 
     instance->active = active;
 }
+
+// Effective wall-clock epoch in milliseconds as observable by os/date builtins.
+// Uses the virtual time channel while time playback owns the runner.
+double Runner_osTimeMs(const Runner* runner);
+// Milliseconds/microseconds since game start for current_time/get_timer. During
+// time playback this is reconstructed from recorded per-frame deltas.
+uint64_t Runner_sessionTimeNanos(const Runner* runner);
+// Snapshot epoch-millisecond time base for save/restore resume. NAN when no
+// virtual time channel is active.
+double Runner_virtualTimeBase(const Runner* runner);
+// Playback-side virtual-time mutation helpers. These are engine-internal but
+// non-static so the recording layer and builtins share one coherent model.
+void Runner_setVirtualTimeEnvironment(Runner* runner, double deltaTimeUs, double osTimeMs,
+    const AudioTrackPosition* positions, size_t positionCount);
+void Runner_releaseVirtualTimeFrame(Runner* runner);
+bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds);
+void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float positionSeconds);
+void Runner_clearVirtualTimeState(Runner* runner);
 
 static inline GMLReal Runner_getEffectiveGameSpeed(Runner* runner) {
     if (runner == nullptr) return 0.0;

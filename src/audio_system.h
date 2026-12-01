@@ -22,6 +22,15 @@ typedef struct {
 typedef struct AudioSystem AudioSystem;
 struct FmodSystem;
 
+// One observable playing-audio position. instanceId is the dynamic id returned
+// to GML; soundIndex identifies the SOND resource or audio stream that owns the
+// voice. Positions are seconds at the owning frame boundary.
+typedef struct {
+    int32_t instanceId;
+    int32_t soundIndex;
+    float positionSeconds;
+} AudioTrackPosition;
+
 typedef struct {
     void (*init)(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem);
     void (*destroy)(AudioSystem* audio);
@@ -59,6 +68,12 @@ typedef struct {
     // encoded data stays alive until the voice ends or is stopped.
     // returns a voice id, -1 on failure, or -2 for the headless sink.
     int32_t (*playEncoded)(AudioSystem* audio, const uint8_t* data, size_t bytes, bool loop);
+    // Optional observational enumeration hook used by deterministic-time
+    // recording. Returns the number of active track positions. When
+    // outPositions is non-null, fills at most maxPositions entries. Backends
+    // that do not implement this hook simply expose no positions to the time
+    // recorder; the hook must not mutate playback state.
+    int32_t (*getTrackPositions)(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions);
 } AudioSystemVtable;
 
 // ===[ AudioSystem Base Struct ]===

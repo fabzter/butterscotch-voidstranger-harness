@@ -1,5 +1,10 @@
 #include "gettime.h"
 
+#include <time.h>
+#if !defined(_WIN32) && !defined(PLATFORM_PS2) && !defined(PLATFORM_PS3)
+#include <sys/time.h>
+#endif
+
 #if defined(PLATFORM_PS2)
 #include <timer.h>
 #elif defined(PLATFORM_PS3)
@@ -66,5 +71,28 @@ uint64_t nowNanos(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t) tv.tv_sec * 1000000000 + (uint64_t) tv.tv_usec * 1000;
+#endif
+}
+
+uint64_t nowRealtimeNanos(void) {
+#if defined(_WIN32)
+    // FILETIME is 100ns ticks since 1601-01-01 UTC.
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t) ft.dwHighDateTime << 32) | (uint64_t) ft.dwLowDateTime;
+    const uint64_t epochOffsetTicks = 116444736000000000ull;
+    return (ticks - epochOffsetTicks) * 100ull;
+#elif defined(PLATFORM_PS2) || defined(PLATFORM_PS3)
+    // Console clock support is second-granularity here; keep the epoch clock
+    // rather than pretending the monotonic timer is wall time.
+    return (uint64_t) time(NULL) * 1000000000ull;
+#elif defined(CLOCK_REALTIME)
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t) tv.tv_sec * 1000000000ull + (uint64_t) tv.tv_usec * 1000ull;
 #endif
 }

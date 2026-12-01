@@ -1469,6 +1469,22 @@ static bool maDestroyStream(AudioSystem* audio, int32_t streamIndex) {
     return true;
 }
 
+static int32_t alGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions) {
+    AlAudioSystem* ma = (AlAudioSystem*) audio;
+    int32_t count = 0;
+    repeat(MAX_SOUND_INSTANCES, i) {
+        SoundInstance* inst = &ma->instances[i];
+        if (!inst->active) continue;
+        if (outPositions != nullptr && count < maxPositions) {
+            outPositions[count].instanceId = inst->instanceId;
+            outPositions[count].soundIndex = inst->soundIndex;
+            outPositions[count].positionSeconds = maGetTrackPosition(audio, inst->instanceId);
+        }
+        count++;
+    }
+    return count;
+}
+
 // ===[ Vtable ]===
 
 static AudioSystemVtable AlAudioSystemVtable;
@@ -1509,6 +1525,7 @@ AlAudioSystem* AlAudioSystem_create(void) {
     AlAudioSystemVtable.createStream = maCreateStream;
     AlAudioSystemVtable.destroyStream = maDestroyStream;
     AlAudioSystemVtable.playEncoded = alPlayEncoded;
+    AlAudioSystemVtable.getTrackPositions = alGetTrackPositions;
     ma->base.vtable = &AlAudioSystemVtable;
     return ma;
 }

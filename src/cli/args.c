@@ -74,6 +74,7 @@ static void printUsage(const char *argv0) {
         "    --disassemble <script>                 - Disassemble the specified script and print to console (* disassembles all)\n"
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
+        "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
         "    --renderer <renderer>                  - Set the rendering API\n"
         "    --lazy-rooms                           - Lazily load rooms, increases load times but reduces memory usage\n"
         "    --fullscreen                           - Launch in fullscreen mode\n"
@@ -149,6 +150,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"disassemble", required_argument, nullptr, 'A'},
         {"record-inputs", required_argument, nullptr, 'I'},
         {"playback-inputs", required_argument, nullptr, 'P'},
+        {"time-log", required_argument, nullptr, 1005},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -441,6 +443,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 break;
             case 'P':
                 args->playbackInputsPath = optarg;
+                break;
+            case 1005:
+                args->timeLogPath = optarg;
                 break;
             case 'q': {
                 char* endPtr;

@@ -2,6 +2,7 @@
 #define _BS_INPUT_RECORDING_H_
 
 #include "common.h"
+#include "audio_system.h"
 #include <stdint.h>
 
 #include "runner_gamepad.h"
@@ -17,6 +18,9 @@ typedef struct Runner Runner;
 #define INPUT_RECORDING_FORMAT_V1 1
 #define INPUT_RECORDING_FORMAT_V2 2
 #define INPUT_RECORDING_FORMAT_CURRENT INPUT_RECORDING_FORMAT_V2
+
+#define TIME_RECORDING_FORMAT_V1 1
+#define TIME_RECORDING_FORMAT_CURRENT TIME_RECORDING_FORMAT_V1
 
 // One stepped-frame input snapshot. Keyboard data is transition-based for
 // compatibility with the original recording format; mouse and gamepad data
@@ -121,5 +125,42 @@ bool InputRecording_isPlaybackActive(InputRecording* recording);
 // v1 keyboard-only logs return false, letting the backend keep its legacy mouse behavior.
 bool InputRecording_playbackHasMouse(InputRecording* recording);
 bool InputRecording_playbackHasGamepads(InputRecording* recording);
+
+// ===[ Time-environment recording ]===
+
+// One stepped-frame time snapshot. deltaTime_us is the exact frame delta the
+// sim observed; os_time_ms is the wall-clock epoch in milliseconds at that
+// frame boundary; audio_track_positions is the set of audible track positions
+// observable at the same boundary. Playback treats all three as data: it does
+// not pin or otherwise alter host frame pacing.
+typedef struct TimeFrame {
+    double deltaTimeUs;
+    double osTimeMs;
+    AudioTrackPosition* audioTrackPositions; // stb_ds array
+} TimeFrame;
+
+typedef struct TimeRecording {
+    bool isRecording;
+    bool isPlayback;
+    bool playbackEnded;
+    const char* recordFilePath;
+
+    TimeFrame* recordedFrames; // stb_ds array
+    TimeFrame* playbackFrames; // calloc'd dense array
+    int32_t playbackFrameCount;
+} TimeRecording;
+
+TimeRecording* TimeRecording_createRecorder(const char* filePath);
+TimeRecording* TimeRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath);
+TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath);
+void TimeRecording_free(TimeRecording* recording);
+void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber);
+bool TimeRecording_save(TimeRecording* recording);
+bool TimeRecording_isPlaybackActive(TimeRecording* recording);
+
+// Compact newline-delimited frame stream counterparts, used by save-state
+// tooling. Both strict-validate and return false on malformed data.
+bool TimeRecording_writeFrame(FILE* file, const Runner* runner);
+bool TimeRecording_readFrame(FILE* file, Runner* runner);
 
 #endif /* _BS_INPUT_RECORDING_H_ */

@@ -406,6 +406,7 @@ static void dumpAllSurfaces(GLRenderer* gl, const char* filenamePattern, int fra
 // ===[ KEYBOARD INPUT ]===
 
 InputRecording* globalInputRecording = nullptr;
+TimeRecording* globalTimeRecording = nullptr;
 
 #ifndef __wasi__
 
@@ -429,6 +430,9 @@ static void saveRecordingOnCrash(void) {
     crashSaveInProgress = 1;
     if (globalInputRecording != nullptr && globalInputRecording->isRecording) {
         InputRecording_save(globalInputRecording);
+    }
+    if (globalTimeRecording != nullptr && globalTimeRecording->isRecording) {
+        TimeRecording_save(globalTimeRecording);
     }
 }
 
@@ -454,13 +458,20 @@ static void installCrashHandlers(void) {
 #endif
 
 void saveInputRecording() {
-    // Save input recording if active, then free
+    // Save input/time recordings if active, then free them as a pair.
     if (globalInputRecording != nullptr) {
         if (globalInputRecording->isRecording) {
             InputRecording_save(globalInputRecording);
         }
         InputRecording_free(globalInputRecording);
         globalInputRecording = nullptr;
+    }
+    if (globalTimeRecording != nullptr) {
+        if (globalTimeRecording->isRecording) {
+            TimeRecording_save(globalTimeRecording);
+        }
+        TimeRecording_free(globalTimeRecording);
+        globalTimeRecording = nullptr;
     }
 }
 
@@ -1008,8 +1019,41 @@ int loop(CommandLineArgs args, const char *argv0) {
         } else if (args.recordInputsPath != nullptr) {
             globalInputRecording = InputRecording_createRecorder(args.recordInputsPath);
         }
+        if (args.timeLogPath != nullptr) {
+            bool canPlaybackInputs = args.playbackInputsPath != nullptr;
+            bool timeLogExists = false;
+            if (canPlaybackInputs) {
+                FILE* probe = fopen(args.timeLogPath, "rb");
+                if (probe != nullptr) {
+                    timeLogExists = true;
+                    fclose(probe);
+                }
+            }
+
+            if (canPlaybackInputs && timeLogExists) {
+                // The single time-log flag names the paired artifact. Playback
+                // consumes it; when input playback+record is requested, the
+                // in-memory playback log can safely be rewritten at shutdown
+                // with the observed continuation because loading is complete.
+                globalTimeRecording = TimeRecording_createPlayer(
+                    args.timeLogPath,
+                    args.recordInputsPath != nullptr ? args.timeLogPath : nullptr
+                );
+            } else if (canPlaybackInputs && args.recordInputsPath == nullptr) {
+                logError("Time log '%s' does not exist for input playback\n", args.timeLogPath);
+                exit(1);
+            } else {
+                // Playback+record is also the bootstrap path for converting a
+                // legacy/scripted input log into a paired time log: absent time
+                // data means record the live environment rather than silently
+                // falling back to wall time on later runs.
+                globalTimeRecording = TimeRecording_createRecorder(args.timeLogPath);
+            }
+        }
         if (globalInputRecording != nullptr) {
             globalInputRecording->filterDebugKeys = args.debug;
+        }
+        if (globalInputRecording != nullptr || globalTimeRecording != nullptr) {
 #ifndef __wasi__
             installCrashHandlers();
 #endif
@@ -1118,8 +1162,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                     logInfo("Frame %d (Start)\n", runner->frameCount);
                 }
 
-                // Process input recording/playback (must happen after platformHandleEvents, before Runner_step)
-                InputRecording_processFrame(globalInputRecording, runner, inputFrameCount++);
+                // Process input/time recording/playback after platform events and
+                // before Runner_step. Time playback runs after input playback and
+                // replaces the wall-derived delta with the recorded frame's data.
+                int32_t recordingFrameNumber = inputFrameCount++;
+                InputRecording_processFrame(globalInputRecording, runner, recordingFrameNumber);
+                TimeRecording_processFrame(globalTimeRecording, runner, recordingFrameNumber);
             }
 
             // Go to next room

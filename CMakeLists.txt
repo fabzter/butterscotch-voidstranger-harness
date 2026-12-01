@@ -1019,6 +1019,8 @@ if(PLATFORM STREQUAL "cli")
         src/json_reader.c
         src/json_writer.c
         src/log.c
+        src/gettime.c
+        src/runner_time.c
         src/runner_gamepad.c
         src/runner_keyboard.c
         src/runner_mouse.c
@@ -1033,4 +1035,27 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_input_recording PRIVATE m)
     endif()
     add_test(NAME input_recording COMMAND test_input_recording)
+
+    add_executable(test_time_replay
+        tests/test_time_replay.c
+        src/input_recording.c
+        src/json_reader.c
+        src/json_writer.c
+        src/log.c
+        src/gettime.c
+        src/runner_time.c
+        src/runner_gamepad.c
+        src/runner_keyboard.c
+        src/runner_mouse.c
+        src/string_builder.c
+        src/stb_ds.c
+    )
+    target_include_directories(test_time_replay PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_time_replay PRIVATE m)
+    endif()
+    add_test(NAME time_replay COMMAND test_time_replay)
 endif()

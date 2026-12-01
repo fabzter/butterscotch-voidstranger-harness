@@ -1431,6 +1431,32 @@ static bool ps2DestroyStream(AudioSystem* audio, int32_t streamIndex) {
     return true;
 }
 
+static int32_t ps2GetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions) {
+    Ps2AudioSystem* ps2 = (Ps2AudioSystem*) audio;
+    int32_t count = 0;
+    repeat(MAX_PS2_SOUND_INSTANCES, i) {
+        Ps2SoundInstance* inst = &ps2->instances[i];
+        if (!inst->active) continue;
+        if (outPositions != nullptr && count < maxPositions) {
+            outPositions[count].instanceId = inst->instanceId;
+            outPositions[count].soundIndex = inst->soundIndex;
+            outPositions[count].positionSeconds = ps2GetTrackPosition(audio, inst->instanceId);
+        }
+        count++;
+    }
+    repeat(MAX_MUSIC_STREAMS, i) {
+        Ps2MusicStream* stream = &ps2->musicStreams[i];
+        if (!stream->active) continue;
+        if (outPositions != nullptr && count < maxPositions) {
+            outPositions[count].instanceId = stream->instanceId;
+            outPositions[count].soundIndex = stream->soundIndex;
+            outPositions[count].positionSeconds = ps2GetTrackPosition(audio, stream->instanceId);
+        }
+        count++;
+    }
+    return count;
+}
+
 // ===[ Vtable ]===
 
 static AudioSystemVtable ps2AudioSystemVtable;
@@ -1470,6 +1496,7 @@ Ps2AudioSystem* Ps2AudioSystem_create(void) {
     ps2AudioSystemVtable.stopGroup = ps2StopGroup;
     ps2AudioSystemVtable.createStream = ps2CreateStream;
     ps2AudioSystemVtable.destroyStream = ps2DestroyStream;
+    ps2AudioSystemVtable.getTrackPositions = ps2GetTrackPositions;
     ps2->base.vtable = &ps2AudioSystemVtable;
     ps2->masterGain = 1.0f;
     return ps2;

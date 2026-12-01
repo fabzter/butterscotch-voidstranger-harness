@@ -930,7 +930,7 @@ void InputRecording_processFrame(InputRecording* recording, Runner* runner, int 
 
     // Playback: apply the recorded input state for this stepped frame.
     if (recording->isPlayback) {
-        if (recording->playbackFrameCount > frameNumber) {
+        if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
             InputFrame_apply(&recording->playbackFrames[frameNumber], runner);
         } else {
             if (!recording->playbackEnded) {
@@ -993,6 +993,484 @@ bool InputRecording_save(InputRecording* recording) {
     logInfo("InputRecording: Saved %d frames (format v%d) to '%s'\n", frameCount, INPUT_RECORDING_FORMAT_CURRENT, recording->recordFilePath);
     JsonWriter_free(&w);
     return true;
+}
+
+
+// ===[ TimeFrame helpers ]===
+
+static void TimeFrame_destroy(TimeFrame* frame) {
+    if (frame == nullptr) return;
+    arrfree(frame->audioTrackPositions);
+    frame->audioTrackPositions = nullptr;
+}
+
+static TimeFrame TimeFrame_capture(const Runner* runner) {
+    TimeFrame frame = {0};
+    if (runner == nullptr) return frame;
+
+    // runner->deltaTime is a GML real in microseconds. The loop's division is
+    // floating-point, so integral truncation here would falsify the observed
+    // environment; preserve the exact fractional microsecond value.
+    frame.deltaTimeUs = (double) runner->deltaTime;
+    frame.osTimeMs = Runner_osTimeMs(runner);
+
+    if (runner->virtualAudioPositionsActive) {
+        // Playback+record must copy the authoritative virtual channel, not the
+        // best-effort physical backend cursor. The backend is only an output
+        // approximation and may legally drift within the frame.
+        repeat(arrlen(runner->virtualAudioPositions), i) {
+            arrput(frame.audioTrackPositions, runner->virtualAudioPositions[i]);
+        }
+    } else {
+        AudioSystem* audio = runner->audioSystem;
+        if (audio != nullptr && audio->vtable != nullptr && audio->vtable->getTrackPositions != nullptr) {
+            int32_t count = audio->vtable->getTrackPositions(audio, nullptr, 0);
+            if (count > 0) {
+                AudioTrackPosition* positions = (AudioTrackPosition*) safeCalloc((size_t) count, sizeof(AudioTrackPosition));
+                int32_t written = audio->vtable->getTrackPositions(audio, positions, count);
+                if (written < 0) written = 0;
+                if (written > count) written = count;
+                repeat(written, i) {
+                    arrput(frame.audioTrackPositions, positions[i]);
+                }
+                free(positions);
+            }
+        }
+    }
+
+    return frame;
+}
+
+static void TimeFrame_apply(const TimeFrame* frame, Runner* runner) {
+    if (frame == nullptr || runner == nullptr) return;
+    Runner_setVirtualTimeEnvironment(
+        runner,
+        frame->deltaTimeUs,
+        frame->osTimeMs,
+        frame->audioTrackPositions,
+        (size_t) arrlen(frame->audioTrackPositions)
+    );
+}
+
+static void TimeFrame_writeJson(const TimeFrame* frame, JsonWriter* writer) {
+    JsonWriter_beginObject(writer);
+    JsonWriter_propertyDouble(writer, "deltaTime_us", frame->deltaTimeUs);
+    JsonWriter_propertyDouble(writer, "os_time_ms", frame->osTimeMs);
+
+    JsonWriter_key(writer, "audio_track_positions");
+    JsonWriter_beginArray(writer);
+    repeat(arrlen(frame->audioTrackPositions), i) {
+        const AudioTrackPosition* position = &frame->audioTrackPositions[i];
+        JsonWriter_beginObject(writer);
+        JsonWriter_propertyInt(writer, "instanceId", position->instanceId);
+        JsonWriter_propertyInt(writer, "soundIndex", position->soundIndex);
+        JsonWriter_propertyDouble(writer, "position", (double) position->positionSeconds);
+        JsonWriter_endObject(writer);
+    }
+    JsonWriter_endArray(writer);
+    JsonWriter_endObject(writer);
+}
+
+static bool timeSchemaFail(const char* field, const char* problem) {
+    logError("TimeRecording: invalid time frame schema at %s: %s\n", field, problem);
+    return false;
+}
+
+static bool timeValidateObjectKeys(JsonValue* object, const char* const* allowedKeys, int allowedCount, const char* objectName) {
+    int count = JsonReader_objectLength(object);
+    repeat(count, i) {
+        const char* key = JsonReader_getJsonKeyByIndex(object, (int) i);
+        bool allowed = false;
+        repeat(allowedCount, allowedIndex) {
+            if (strcmp(key, allowedKeys[allowedIndex]) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return timeSchemaFail(objectName, "unknown object key");
+
+        repeat(i, prior) {
+            if (strcmp(key, JsonReader_getJsonKeyByIndex(object, (int) prior)) == 0) {
+                return timeSchemaFail(objectName, "duplicate object key");
+            }
+        }
+    }
+    return true;
+}
+
+static JsonValue* timeRequiredField(JsonValue* object, const char* key, const char* objectName) {
+    JsonValue* value = JsonReader_getJsonValueByKey(object, key);
+    if (value == nullptr) {
+        timeSchemaFail(objectName, "missing required field");
+        return nullptr;
+    }
+    return value;
+}
+
+static bool strictTimeNumberField(JsonValue* object, const char* key, const char* objectName, double* out) {
+    JsonValue* value = timeRequiredField(object, key, objectName);
+    if (value == nullptr) return false;
+    if (!JsonReader_isNumber(value) || !isfinite(JsonReader_getDouble(value))) {
+        return timeSchemaFail(key, "expected finite number");
+    }
+    *out = JsonReader_getDouble(value);
+    return true;
+}
+
+static bool strictTimeIntegerField(JsonValue* object, const char* key, const char* objectName, int64_t min, int64_t max, int64_t* out) {
+    double number = 0.0;
+    if (!strictTimeNumberField(object, key, objectName, &number)) return false;
+    if (number < (double) min || number > (double) max || (double) (int64_t) number != number) {
+        return timeSchemaFail(key, "expected integer in range");
+    }
+    *out = (int64_t) number;
+    return true;
+}
+
+static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* out) {
+    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position"};
+    JsonValue* positions = timeRequiredField(frameObject, "audio_track_positions", "time frame");
+    if (positions == nullptr) return false;
+    if (!JsonReader_isArray(positions)) return timeSchemaFail("audio_track_positions", "expected array");
+
+    int count = JsonReader_arrayLength(positions);
+    if (count < 0 || count > 4096) return timeSchemaFail("audio_track_positions", "array length out of range");
+
+    repeat(count, entryIndex) {
+        JsonValue* entry = JsonReader_getArrayElement(positions, entryIndex);
+        if (!JsonReader_isObject(entry)) return timeSchemaFail("audio_track_positions entry", "expected object");
+        if (!timeValidateObjectKeys(entry, entryKeys, 3, "audio_track_positions entry")) return false;
+
+        int64_t instanceId = 0;
+        int64_t soundIndex = 0;
+        double positionSeconds = 0.0;
+        if (!strictTimeIntegerField(entry, "instanceId", "audio position", 1, INT32_MAX, &instanceId)) return false;
+        if (!strictTimeIntegerField(entry, "soundIndex", "audio position", INT32_MIN, INT32_MAX, &soundIndex)) return false;
+        if (!strictTimeNumberField(entry, "position", "audio position", &positionSeconds)) return false;
+        if (positionSeconds < 0.0 || positionSeconds > 1000000000.0) {
+            return timeSchemaFail("position", "number out of range");
+        }
+
+        repeat(arrlen(out->audioTrackPositions), prior) {
+            if (out->audioTrackPositions[prior].instanceId == (int32_t) instanceId) {
+                return timeSchemaFail("instanceId", "duplicate audio instance id");
+            }
+        }
+
+        AudioTrackPosition position = {
+            .instanceId = (int32_t) instanceId,
+            .soundIndex = (int32_t) soundIndex,
+            .positionSeconds = (float) positionSeconds,
+        };
+        arrput(out->audioTrackPositions, position);
+    }
+    return true;
+}
+
+static bool TimeFrame_parseJson(JsonValue* value, TimeFrame* out) {
+    if (!JsonReader_isObject(value) || out == nullptr) return false;
+    memset(out, 0, sizeof(*out));
+
+    static const char* const frameKeys[] = {"deltaTime_us", "os_time_ms", "audio_track_positions"};
+    if (!timeValidateObjectKeys(value, frameKeys, 3, "time frame")) return false;
+
+    // Permit up to one day in a single frame. That is far beyond any real
+    // debugger pause while still rejecting corrupt huge deltas that would
+    // overflow virtual session accumulation or downstream timing arithmetic.
+    if (!strictTimeNumberField(value, "deltaTime_us", "time frame", &out->deltaTimeUs)) return false;
+    if (out->deltaTimeUs < 0.0 || out->deltaTimeUs > 86400000000.0) {
+        return timeSchemaFail("deltaTime_us", "number out of range");
+    }
+    if (!strictTimeNumberField(value, "os_time_ms", "time frame", &out->osTimeMs)) return false;
+    if (out->osTimeMs < 0.0 || out->osTimeMs > 1000000000000000.0) {
+        return timeSchemaFail("os_time_ms", "number out of range");
+    }
+    if (!parseAudioTrackPositionsStrict(value, out)) return false;
+    return true;
+}
+
+// ===[ Public time frame stream API ]===
+
+bool TimeRecording_writeFrame(FILE* file, const Runner* runner) {
+    if (file == nullptr || runner == nullptr) return false;
+
+    TimeFrame frame = TimeFrame_capture(runner);
+    JsonWriter writer = JsonWriter_create();
+    TimeFrame_writeJson(&frame, &writer);
+
+    const char* output = JsonWriter_getOutput(&writer);
+    size_t length = JsonWriter_getLength(&writer);
+    bool success = fwrite(output, 1, length, file) == length && fputc('\n', file) != EOF;
+
+    JsonWriter_free(&writer);
+    TimeFrame_destroy(&frame);
+    return success;
+}
+
+bool TimeRecording_readFrame(FILE* file, Runner* runner) {
+    if (file == nullptr || runner == nullptr) return false;
+
+    char* contents = readFrameLine(file);
+    if (contents == nullptr) return false;
+
+    JsonValue* root = JsonReader_parse(contents);
+    free(contents);
+    if (!JsonReader_isObject(root)) {
+        if (root != nullptr) JsonReader_free(root);
+        return false;
+    }
+
+    TimeFrame frame = {0};
+    bool parsed = TimeFrame_parseJson(root, &frame);
+    JsonReader_free(root);
+    if (!parsed) {
+        TimeFrame_destroy(&frame);
+        return false;
+    }
+
+    TimeFrame_apply(&frame, runner);
+    TimeFrame_destroy(&frame);
+    return true;
+}
+
+// ===[ Time recording / playback container ]===
+
+TimeRecording* TimeRecording_createRecorder(const char* filePath) {
+    TimeRecording* rec = (TimeRecording*) safeCalloc(1, sizeof(TimeRecording));
+    rec->isRecording = true;
+    rec->recordFilePath = filePath;
+    return rec;
+}
+
+TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath) {
+    JsonValue* root = nullptr;
+    TimeRecording* rec = nullptr;
+    bool* seenFrames = nullptr;
+
+    FILE* f = fopen(playbackFilePath, "rb");
+    if (f == nullptr) {
+        logError("Could not open time recording file '%s'\n", playbackFilePath);
+        return nullptr;
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        logError("Could not seek time recording file '%s'\n", playbackFilePath);
+        fclose(f);
+        return nullptr;
+    }
+    long fileSize = ftell(f);
+    if (fileSize < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        logError("Could not measure time recording file '%s'\n", playbackFilePath);
+        fclose(f);
+        return nullptr;
+    }
+
+    char* contents = (char*) safeMalloc((size_t) fileSize + 1);
+    size_t bytesRead = fread(contents, 1, (size_t) fileSize, f);
+    fclose(f);
+    if (bytesRead != (size_t) fileSize) {
+        logError("Could not read time recording file '%s'\n", playbackFilePath);
+        free(contents);
+        return nullptr;
+    }
+    contents[fileSize] = '\0';
+
+    root = JsonReader_parse(contents);
+    free(contents);
+    if (root == nullptr || !JsonReader_isObject(root)) {
+        logError("Invalid JSON in time recording file '%s'\n", playbackFilePath);
+        goto fail;
+    }
+
+    static const char* const containerKeys[] = {"version", "frames"};
+    if (!timeValidateObjectKeys(root, containerKeys, 2, "time recording container")) goto fail;
+
+    JsonValue* versionValue = timeRequiredField(root, "version", "time recording container");
+    if (versionValue == nullptr) goto fail;
+    if (!JsonReader_isNumber(versionValue) || JsonReader_getDouble(versionValue) != (double) TIME_RECORDING_FORMAT_V1) {
+        logError("Unsupported time recording format version in '%s'\n", playbackFilePath);
+        goto fail;
+    }
+
+    JsonValue* framesRoot = timeRequiredField(root, "frames", "time recording container");
+    if (framesRoot == nullptr) goto fail;
+    if (!JsonReader_isObject(framesRoot)) {
+        logError("Invalid frames object in time recording file '%s'\n", playbackFilePath);
+        goto fail;
+    }
+
+    int objectLen = JsonReader_objectLength(framesRoot);
+    int32_t maxFrame = -1;
+    const char** canonicalKeys = nullptr;
+    if (objectLen > 0) canonicalKeys = (const char**) safeMalloc((size_t) objectLen * sizeof(const char*));
+    repeat(objectLen, i) {
+        const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
+        int32_t frameNum = 0;
+        if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNum)) {
+            logError("Invalid non-canonical frame key '%s' in time recording file '%s'\n", key != nullptr ? key : "(null)", playbackFilePath);
+            free(canonicalKeys);
+            goto fail;
+        }
+        canonicalKeys[i] = key;
+        if (frameNum > maxFrame) maxFrame = frameNum;
+    }
+
+    if (objectLen > 1) {
+        qsort(canonicalKeys, (size_t) objectLen, sizeof(const char*), compareCanonicalKeys);
+        for (int i = 1; i < objectLen; i++) {
+            if (strcmp(canonicalKeys[i - 1], canonicalKeys[i]) == 0) {
+                logError("Duplicate frame key '%s' in time recording file '%s'\n", canonicalKeys[i], playbackFilePath);
+                free(canonicalKeys);
+                goto fail;
+            }
+        }
+    }
+    free(canonicalKeys);
+
+    // Time logs are dense by construction. Besides matching the writer, this
+    // prevents a hostile sparse high key from allocating an enormous array.
+    if (objectLen != maxFrame + 1) {
+        logError("Invalid sparse frame map in time recording file '%s' (%d keys, highest frame %d)\n", playbackFilePath, objectLen, maxFrame);
+        goto fail;
+    }
+
+    rec = (TimeRecording*) safeCalloc(1, sizeof(TimeRecording));
+    rec->isPlayback = true;
+    rec->playbackFrameCount = maxFrame + 1;
+    if (recordFilePath != nullptr) {
+        rec->isRecording = true;
+        rec->recordFilePath = recordFilePath;
+    }
+
+    if (rec->playbackFrameCount > 0) {
+        rec->playbackFrames = (TimeFrame*) safeCalloc((size_t) rec->playbackFrameCount, sizeof(TimeFrame));
+        seenFrames = (bool*) safeCalloc((size_t) rec->playbackFrameCount, sizeof(bool));
+    }
+
+    repeat(objectLen, i) {
+        const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
+        JsonValue* val = JsonReader_getJsonValueByIndex(framesRoot, (int) i);
+        int32_t frameNum = 0;
+        if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNum)) goto fail;
+        if (seenFrames[frameNum]) {
+            logError("Duplicate frame key '%s' in time recording file '%s'\n", key, playbackFilePath);
+            goto fail;
+        }
+        seenFrames[frameNum] = true;
+
+        TimeFrame timeFrame = {0};
+        if (!TimeFrame_parseJson(val, &timeFrame)) {
+            logError("Invalid time object for frame %d in time recording file '%s'\n", frameNum, playbackFilePath);
+            TimeFrame_destroy(&timeFrame);
+            goto fail;
+        }
+        rec->playbackFrames[frameNum] = timeFrame;
+    }
+
+    free(seenFrames);
+    JsonReader_free(root);
+    logInfo("TimeRecording: Loaded %d frames (format v%d) from '%s'\n", rec->playbackFrameCount, TIME_RECORDING_FORMAT_V1, playbackFilePath);
+    return rec;
+
+fail:
+    free(seenFrames);
+    if (root != nullptr) JsonReader_free(root);
+    TimeRecording_free(rec);
+    return nullptr;
+}
+
+TimeRecording* TimeRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath) {
+    TimeRecording* rec = TimeRecording_tryCreatePlayer(playbackFilePath, recordFilePath);
+    if (rec == nullptr) exit(1);
+    return rec;
+}
+
+void TimeRecording_free(TimeRecording* recording) {
+    if (recording == nullptr) return;
+
+    if (recording->recordedFrames != nullptr) {
+        repeat(arrlen(recording->recordedFrames), i) {
+            TimeFrame_destroy(&recording->recordedFrames[i]);
+        }
+        arrfree(recording->recordedFrames);
+    }
+
+    if (recording->playbackFrames != nullptr) {
+        repeat(recording->playbackFrameCount, i) {
+            TimeFrame_destroy(&recording->playbackFrames[i]);
+        }
+        free(recording->playbackFrames);
+    }
+
+    free(recording);
+}
+
+void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber) {
+    if (recording == nullptr || runner == nullptr) return;
+
+    // Virtualize first: recording below then observes exactly what the sim can
+    // observe this frame, which makes playback+record continuation logs valid.
+    if (recording->isPlayback) {
+        if (recording->playbackFrameCount > frameNumber) {
+            TimeFrame_apply(&recording->playbackFrames[frameNumber], runner);
+        } else if (!recording->playbackEnded) {
+            logInfo("TimeRecording: Playback ended at frame %d (recorded %d frames)\n", frameNumber, recording->playbackFrameCount);
+            recording->playbackEnded = true;
+            Runner_releaseVirtualTimeFrame(runner);
+        }
+    }
+
+    if (recording->isRecording) {
+        TimeFrame timeFrame = TimeFrame_capture(runner);
+        arrput(recording->recordedFrames, timeFrame);
+    }
+}
+
+bool TimeRecording_save(TimeRecording* recording) {
+    if (recording == nullptr || !recording->isRecording || recording->recordFilePath == nullptr) return false;
+
+    int32_t frameCount = (int32_t) arrlen(recording->recordedFrames);
+    JsonWriter w = JsonWriter_create();
+    JsonWriter_beginObject(&w);
+    JsonWriter_propertyInt(&w, "version", TIME_RECORDING_FORMAT_CURRENT);
+    JsonWriter_key(&w, "frames");
+    JsonWriter_beginObject(&w);
+
+    repeat(frameCount, f) {
+        char frameKey[16];
+        snprintf(frameKey, sizeof(frameKey), "%d", (int) f);
+        JsonWriter_key(&w, frameKey);
+        TimeFrame_writeJson(&recording->recordedFrames[f], &w);
+    }
+
+    JsonWriter_endObject(&w);
+    JsonWriter_endObject(&w);
+
+    FILE* file = fopen(recording->recordFilePath, "wb");
+    if (file == nullptr) {
+        logWarn("Error: Could not write time recording to '%s'\n", recording->recordFilePath);
+        JsonWriter_free(&w);
+        return false;
+    }
+
+    const char* output = JsonWriter_getOutput(&w);
+    size_t len = JsonWriter_getLength(&w);
+    if (fwrite(output, 1, len, file) != len) {
+        logWarn("Error: Could not write time recording to '%s'\n", recording->recordFilePath);
+        JsonWriter_free(&w);
+        fclose(file);
+        return false;
+    }
+    fputc('\n', file);
+    fclose(file);
+
+    logInfo("TimeRecording: Saved %d frames (format v%d) to '%s'\n", frameCount, TIME_RECORDING_FORMAT_CURRENT, recording->recordFilePath);
+    JsonWriter_free(&w);
+    return true;
+}
+
+bool TimeRecording_isPlaybackActive(TimeRecording* recording) {
+    return recording != nullptr && recording->isPlayback && !recording->playbackEnded;
 }
 
 bool InputRecording_isPlaybackActive(InputRecording* recording) {

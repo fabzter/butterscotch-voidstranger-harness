@@ -98,6 +98,11 @@ static bool noopDestroyStream(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED int3
     return false;
 }
 
+
+static int32_t noopGetTrackPositions(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED AudioTrackPosition* outPositions, MAYBE_UNUSED int32_t maxPositions) {
+    return 0;
+}
+
 static AudioSystemVtable noopVtable;
 
 NoopAudioSystem* NoopAudioSystem_create(void) {
@@ -134,6 +139,7 @@ NoopAudioSystem* NoopAudioSystem_create(void) {
     noopVtable.createStream = noopCreateStream,
     noopVtable.destroyStream = noopDestroyStream,
     noopVtable.playEncoded = noopPlayEncoded,
+    noopVtable.getTrackPositions = noopGetTrackPositions,
     audio->base.vtable = &noopVtable;
     return audio;
 }

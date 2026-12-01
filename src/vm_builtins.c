@@ -40,6 +40,15 @@
 #include "gettime.h"
 #include "miniz.h"
 
+// Host time is intentionally funneled through Runner's time channel. With no
+// time playback this is the ordinary epoch clock; during replay it is the
+// recorded per-frame environment rather than the machine's current wall time.
+static time_t runnerObservedTimeT(Runner* runner) {
+    double ms = Runner_osTimeMs(runner);
+    if (!isfinite(ms) || ms < 0.0) return time(NULL);
+    return (time_t) (ms / 1000.0);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #endif
@@ -1088,7 +1097,7 @@ RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVar
         case BUILTIN_VAR_CURRENT_SECOND:
         case BUILTIN_VAR_CURRENT_WEEKDAY:
         case BUILTIN_VAR_CURRENT_YEAR: {
-            time_t now = time(NULL);
+            time_t now = runnerObservedTimeT(runner);
             struct tm *t = localtime(&now);
             switch (builtinVarId) {
                 case BUILTIN_VAR_CURRENT_DAY:     return RValue_makeReal(t->tm_mday);
@@ -1102,7 +1111,7 @@ RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVar
             }
         }
         case BUILTIN_VAR_CURRENT_TIME:
-            return RValue_makeReal((int64_t)(nowNanos() - runner->gameStartTime) / 1000000.0);
+            return RValue_makeReal((int64_t) Runner_sessionTimeNanos(runner) / 1000000.0);
 
         // Arguments
         case BUILTIN_VAR_ARGUMENT_COUNT:
@@ -3615,7 +3624,10 @@ static RValue builtin_randomize(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE
      * is used as the source. we divide by 1000 to improve entropy on such systems.
      * 2654435761u = Knuth's multiplier.
      */
-    uint32_t seed = (uint32_t)(nowNanos() / 1000) * 2654435761u;
+    uint64_t seedTimeNanos = ctx->runner->virtualTimeEnabled
+        ? Runner_sessionTimeNanos(ctx->runner)
+        : nowNanos();
+    uint32_t seed = (uint32_t)(seedTimeNanos / 1000) * 2654435761u;
     Random_setSeed(&ctx->runner->random, seed);
     return RValue_makeReal((GMLReal) seed);
 }
@@ -9188,18 +9200,26 @@ static RValue builtin_audio_resume_all(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED
 }
 
 static RValue builtin_audio_sound_get_track_position(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    int32_t soundOrInstance = RValue_toInt32(args[0]);
+    float virtualPos = 0.0f;
+    if (Runner_virtualAudioTrackPosition(ctx->runner, soundOrInstance, &virtualPos)) {
+        return RValue_makeReal((GMLReal) virtualPos);
+    }
+
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeReal(0.0);
-    int32_t soundOrInstance = RValue_toInt32(args[0]);
     float pos = audio->vtable->getTrackPosition(audio, soundOrInstance);
     return RValue_makeReal((GMLReal) pos);
 }
 
 static RValue builtin_audio_sound_set_track_position(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    AudioSystem* audio = ctx->runner->audioSystem;
-    if (audio == nullptr) return RValue_makeUndefined();
     int32_t soundOrInstance = RValue_toInt32(args[0]);
     float pos = (float) RValue_toReal(args[1]);
+    // The virtual channel is authoritative even when a headless/test runner has
+    // no physical backend to seek.
+    Runner_virtualAudioSeek(ctx->runner, soundOrInstance, pos);
+    AudioSystem* audio = ctx->runner->audioSystem;
+    if (audio == nullptr) return RValue_makeUndefined();
     audio->vtable->setTrackPosition(audio, soundOrInstance, pos);
     return RValue_makeUndefined();
 }
@@ -15702,7 +15722,7 @@ static RValue builtin_position_meeting(VMContext* ctx, RValue* args, int32_t arg
 
 // Misc stubs
 static RValue builtin_get_timer(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    return RValue_makeReal((int64_t)(nowNanos() - ctx->runner->gameStartTime) / 1000.0);
+    return RValue_makeReal((int64_t) Runner_sessionTimeNanos(ctx->runner) / 1000.0);
 }
 
 static bool dateGetParts(VMContext* ctx, RValue datetime, struct tm* parts) {
@@ -15745,8 +15765,8 @@ static RValue builtin_date_create_datetime(MAYBE_UNUSED VMContext* ctx, MAYBE_UN
     return RValue_makeReal((double) timestamp / (double) 86400 + (double) 25569);
 }
 
-static RValue builtin_date_current_datetime(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    return RValue_makeReal((double) time(NULL) / (double) 86400 + (double) 25569);
+static RValue builtin_date_current_datetime(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal((double) runnerObservedTimeT(ctx->runner) / (double) 86400 + (double) 25569);
 }
 
 static RValue builtin_date_get_year(VMContext* ctx, RValue* args, int32_t argCount) {

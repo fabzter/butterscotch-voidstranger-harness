@@ -117,6 +117,10 @@ typedef struct {
     bool traceEventInherited;
     const char* recordInputsPath;
     const char* playbackInputsPath;
+    // Companion time-environment log. In input-record mode this is written;
+    // in input-playback mode it is read and virtualized. Playback+record loads
+    // it first and may rewrite it with the observed continuation at shutdown.
+    const char* timeLogPath;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

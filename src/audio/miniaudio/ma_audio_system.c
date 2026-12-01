@@ -1009,6 +1009,25 @@ static bool maDestroyStream(AudioSystem* audio, int32_t streamIndex) {
     return true;
 }
 
+// Enumerate every active voice for observational time capture. The returned
+// order is stable within a frame (slot order); callers size the destination
+// with a null first query, so no truncation occurs in normal use.
+static int32_t maGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    int32_t count = 0;
+    repeat(MAX_SOUND_INSTANCES, i) {
+        SoundInstance* inst = &ma->instances[i];
+        if (!inst->active) continue;
+        if (outPositions != nullptr && count < maxPositions) {
+            outPositions[count].instanceId = inst->instanceId;
+            outPositions[count].soundIndex = inst->soundIndex;
+            outPositions[count].positionSeconds = maSoundTrackPosition(ma, inst);
+        }
+        count++;
+    }
+    return count;
+}
+
 // ===[ Vtable ]===
 
 static AudioSystemVtable maAudioSystemVtable;
@@ -1050,6 +1069,7 @@ MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     maAudioSystemVtable.createStream = maCreateStream;
     maAudioSystemVtable.destroyStream = maDestroyStream;
     maAudioSystemVtable.playEncoded = maPlayEncoded;
+    maAudioSystemVtable.getTrackPositions = maGetTrackPositions;
     ma->base.vtable = &maAudioSystemVtable;
     return ma;
 }
