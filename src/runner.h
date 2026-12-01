@@ -940,6 +940,9 @@ struct Runner {
 
     // Offset between game start time and nowNanos()
     uint64_t gameStartTime;
+    // Host epoch nanoseconds spent in engine-meta control pauses. These are
+    // subtracted only from the ordinary non-virtual epoch channel.
+    uint64_t metaPauseRealtimeNanos;
 
     Random random;
 };
@@ -1063,6 +1066,8 @@ uint64_t Runner_sessionTimeNanos(const Runner* runner);
 // Snapshot epoch-millisecond time base for save/restore resume. NAN when no
 // virtual time channel is active.
 double Runner_virtualTimeBase(const Runner* runner);
+// Exclude an engine-meta control pause (save-state IPC) from game-visible time.
+void Runner_noteMetaPause(Runner* runner, uint64_t pauseNanos);
 // Playback-side virtual-time mutation helpers. These are engine-internal but
 // non-static so the recording layer and builtins share one coherent model.
 void Runner_setVirtualTimeEnvironment(Runner* runner, double deltaTimeUs, double osTimeMs,

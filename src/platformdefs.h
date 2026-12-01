@@ -126,6 +126,9 @@ typedef struct {
     // in input-playback mode it is read and virtualized. Playback+record loads
     // it first and may rewrite it with the observed continuation at shutdown.
     const char* timeLogPath;
+    // Opt-in save-state control root. The engine uses <dir>/control as a
+    // file-based IPC plane and reserves F9/F10/F11 for slot operations.
+    const char* saveStateDir;
     // Opt-in stage-1 save-state restore. restoreSlot is metadata for the
     // orchestrating session layer; -1 means the vanilla interactive path.
     int restoreSlot;

@@ -78,6 +78,7 @@ typedef struct InputRecording {
     bool isRecording;
     bool isPlayback;
     bool filterDebugKeys;
+    bool filterSaveStateKeys;
     const char* recordFilePath;
 
     // Recording: stb_ds array of InputFrame (one per stepped frame)

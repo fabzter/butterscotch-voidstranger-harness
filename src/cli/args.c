@@ -75,6 +75,7 @@ static void printUsage(const char *argv0) {
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
+        "    --save-state-dir <directory>           - Enable save-state slots/control plane (F9 save, F10 load, F11 rewind)\n"
         "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
         "    --meta-visibility <mode>               - Restore lineage visibility: invisible or authentic\n"
         "    --renderer <renderer>                  - Set the rendering API\n"
@@ -163,6 +164,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-post-handback-input-key", required_argument, nullptr, 1013},
         {"test-post-handback-input-start-frame", required_argument, nullptr, 1014},
         {"test-post-handback-input-hold-frames", required_argument, nullptr, 1015},
+        {"save-state-dir", required_argument, nullptr, 1016},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -539,6 +541,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 args->testPostHandbackInputHoldFrames = (int32_t) frames;
                 break;
             }
+            case 1016:
+                args->saveStateDir = optarg;
+                break;
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -728,6 +733,17 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         exit(1);
     }
 #endif
+
+    if (args->saveStateDir != nullptr) {
+        if (args->saveStateDir[0] == '\0') {
+            logError("--save-state-dir requires a nonempty directory\n");
+            exit(1);
+        }
+        if (args->recordInputsPath == nullptr || args->timeLogPath == nullptr) {
+            logError("--save-state-dir requires --record-inputs and --time-log so slots have replayable tails\n");
+            exit(1);
+        }
+    }
 
 #ifdef ENABLE_SCREENSHOTS
     if (hmlen(args->screenshotFrames) > 0 && args->screenshotPattern == nullptr) {

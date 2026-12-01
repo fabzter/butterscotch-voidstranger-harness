@@ -27,7 +27,7 @@ static void InputFrame_destroy(InputFrame* frame) {
     frame->gamepadMetadata = nullptr;
 }
 
-static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys, const InputFrame* previousFrame, bool recordingStart) {
+static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys, bool filterSaveStateKeys, const InputFrame* previousFrame, bool recordingStart) {
     InputFrame frame = {0};
     if (runner == nullptr) return frame;
 
@@ -35,6 +35,7 @@ static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys,
     if (kb != nullptr) {
         repeat(GML_KEY_COUNT, key) {
             if (filterDebugKeys && (key == 'P' || key == 'O')) continue;
+            if (filterSaveStateKeys && (key == VK_F9 || key == VK_F10 || key == VK_F11)) continue;
             if (kb->keyPressed[key]) {
                 arrput(frame.keysPressed, (int32_t) key);
             }
@@ -608,7 +609,7 @@ static bool InputFrame_parseJson(JsonValue* value, InputFrame* out, bool extende
 bool InputRecording_writeFrame(FILE* file, const Runner* runner) {
     if (file == nullptr || runner == nullptr) return false;
 
-    InputFrame frame = InputFrame_capture(runner, false, nullptr, false);
+    InputFrame frame = InputFrame_capture(runner, false, false, nullptr, false);
     JsonWriter writer = JsonWriter_create();
     InputFrame_writeJson(&frame, &writer);
 
@@ -975,7 +976,7 @@ void InputRecording_processFrame(InputRecording* recording, Runner* runner, int 
     if (recording->isRecording) {
         size_t recordedCount = (size_t) arrlen(recording->recordedFrames);
         const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1] : nullptr;
-        InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, previousFrame, recordedCount == 0);
+        InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordedCount == 0);
         arrput(recording->recordedFrames, inputFrame);
     }
 }

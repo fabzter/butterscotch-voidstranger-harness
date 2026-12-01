@@ -21,6 +21,13 @@ double Runner_osTimeMs(const Runner* runner) {
             : 0;
         return runner->virtualOsTimeMs + (double) elapsed / 1000000.0;
     }
+    if (runner != nullptr) {
+        uint64_t now = nowRealtimeNanos();
+        uint64_t effective = now >= runner->metaPauseRealtimeNanos
+            ? now - runner->metaPauseRealtimeNanos
+            : now;
+        return (double) effective / 1000000.0;
+    }
     return (double) nowRealtimeNanos() / 1000000.0;
 }
 
@@ -111,6 +118,16 @@ void Runner_rebaseVirtualTimeRelease(Runner* runner) {
     if (runner == nullptr || !runner->virtualTimeEnabled || runner->virtualTimeFrameLocked) return;
     runner->virtualTimeReleaseRealtimeNanos = nowRealtimeNanos();
     runner->virtualTimeReleaseMonotonicNanos = nowNanos();
+}
+
+void Runner_noteMetaPause(Runner* runner, uint64_t pauseNanos) {
+    if (runner == nullptr || pauseNanos == 0) return;
+    runner->gameStartTime += pauseNanos;
+    runner->metaPauseRealtimeNanos += pauseNanos;
+    if (runner->virtualTimeEnabled && !runner->virtualTimeFrameLocked) {
+        runner->virtualTimeReleaseRealtimeNanos += pauseNanos;
+        runner->virtualTimeReleaseMonotonicNanos += pauseNanos;
+    }
 }
 
 bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds) {
