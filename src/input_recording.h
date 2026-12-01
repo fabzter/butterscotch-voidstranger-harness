@@ -22,6 +22,12 @@ typedef struct Runner Runner;
 // compatibility with the original recording format; mouse and gamepad data
 // are absolute per-frame state so playback can reconstruct edge transitions
 // even when a log starts mid-hold.
+typedef struct InputGamepadMetadata {
+    int32_t slot;
+    char description[256];
+    char guid[64];
+} InputGamepadMetadata;
+
 typedef struct InputFrame {
     int32_t* keysPressed;   // stb_ds array of GML key codes
     int32_t* keysReleased;  // stb_ds array of GML key codes
@@ -52,6 +58,15 @@ typedef struct InputFrame {
     uint32_t gamepadConnectedMask;                 // bit slot = connected
     uint32_t gamepadButtonMask[MAX_GAMEPADS];      // bit button-index = down
     float gamepadAxisValues[MAX_GAMEPADS][GP_AXIS_COUNT]; // raw axes, before deadzone
+    // Analog trigger channel for GP_SHOULDERLB/RB (button indices 6/7). Other
+    // buttons are digital and reconstruct their values from gamepadButtonMask.
+    float gamepadTriggerValues[MAX_GAMEPADS][2];
+    // Sparse stb_ds array of connection-scoped slot metadata, emitted only on
+    // a connectivity rising edge (or the first frame of a recording that starts
+    // mid-connection). Void Stranger's controller menu reads
+    // gamepad_get_description, so replay must own this immutable device identity
+    // rather than depending on host hardware.
+    InputGamepadMetadata* gamepadMetadata;
 } InputFrame;
 
 typedef struct InputRecording {
@@ -79,15 +94,20 @@ InputRecording* InputRecording_createRecorder(const char* filePath);
 // If recordFilePath is non-null, also enables recording (playback + record mode).
 InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath);
 
+// Non-exiting variant used by tests and tooling: returns nullptr after logging
+// the validation/opening failure instead of terminating the process.
+InputRecording* InputRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath);
+
 // Free all resources
 void InputRecording_free(InputRecording* recording);
 
 // Called each frame: plays back recorded input (if active), then snapshots input state (if recording)
 void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber);
 
-// Write/read one extended input frame as a self-contained JSON object.
-// These are the frame serialization primitives used by the v2 log format and
-// by replay/save-state tooling. Both return false on I/O or parse failure.
+// Write/read one extended input frame as a compact newline-delimited JSON object.
+// writeFrame appends exactly one '\n'; readFrame consumes exactly one line, so
+// concatenated frame streams round-trip one frame at a time. Both return false
+// on I/O, parse, or strict-schema validation failure.
 bool InputRecording_writeFrame(FILE* file, const Runner* runner);
 bool InputRecording_readFrame(FILE* file, Runner* runner);
 

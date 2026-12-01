@@ -61,20 +61,122 @@ static void freeRunner(Runner* runner) {
     RunnerGamepad_free(runner->gamepads);
 }
 
+static char* readTextFile(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) return nullptr;
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    if (size < 0) {
+        fclose(file);
+        return nullptr;
+    }
+    char* text = (char*) malloc((size_t) size + 1);
+    size_t bytesRead = fread(text, 1, (size_t) size, file);
+    fclose(file);
+    if (bytesRead != (size_t) size) {
+        free(text);
+        return nullptr;
+    }
+    text[size] = '\0';
+    return text;
+}
+
+static bool writeTextFile(const char* path, const char* text) {
+    FILE* file = fopen(path, "wb");
+    if (file == nullptr) return false;
+    size_t length = strlen(text);
+    bool ok = fwrite(text, 1, length, file) == length;
+    fclose(file);
+    return ok;
+}
+
+static char* replaceOnce(const char* text, const char* needle, const char* replacement) {
+    const char* found = strstr(text, needle);
+    if (found == nullptr) return nullptr;
+    size_t prefix = (size_t) (found - text);
+    size_t textLen = strlen(text);
+    size_t needleLen = strlen(needle);
+    size_t replacementLen = strlen(replacement);
+    char* out = (char*) malloc(textLen - needleLen + replacementLen + 1);
+    memcpy(out, text, prefix);
+    memcpy(out + prefix, replacement, replacementLen);
+    strcpy(out + prefix + replacementLen, text + prefix + needleLen);
+    return out;
+}
+
+static char* dropLastArrayElement(const char* text, const char* key) {
+    const char* arrayStart = strstr(text, key);
+    if (arrayStart == nullptr) return nullptr;
+    arrayStart = strchr(arrayStart, '[');
+    if (arrayStart == nullptr) return nullptr;
+    const char* arrayEnd = strchr(arrayStart, ']');
+    if (arrayEnd == nullptr || arrayEnd <= arrayStart + 1) return nullptr;
+    const char* lastComma = nullptr;
+    for (const char* p = arrayEnd - 1; p > arrayStart; p--) {
+        if (*p == ',') {
+            lastComma = p;
+            break;
+        }
+    }
+    if (lastComma == nullptr) return nullptr;
+    size_t prefix = (size_t) (lastComma - text);
+    size_t textLen = strlen(text);
+    char* out = (char*) malloc(textLen - (size_t) (arrayEnd - lastComma) + 1);
+    memcpy(out, text, prefix);
+    strcpy(out + prefix, arrayEnd);
+    return out;
+}
+
+static void expectInvalidRecording(const char* label, const char* path, const char* contents) {
+    CHECK_TRUE(writeTextFile(path, contents), "malformed fixture write succeeds");
+    InputRecording* invalid = InputRecording_tryCreatePlayer(path, nullptr);
+    CHECK_TRUE(invalid == nullptr, label);
+    if (invalid != nullptr) InputRecording_free(invalid);
+    remove(path);
+}
+
 int main(void) {
     Runner source;
     Runner dest;
     initRunner(&source);
     initRunner(&dest);
 
+    // Give the source a minimal live room/view/camera mapping. Power-of-two
+    // view sizes make the inverse projection exact: screen (123.5,87.25)
+    // maps through camera origin (333,-166) to room (456.5,-78.75). The
+    // deliberately wrong cache below proves capture recomputes synchronously
+    // instead of copying stale roomX/Y state.
+    Room sourceRoom = {0};
+    sourceRoom.width = 256;
+    sourceRoom.height = 128;
+    source.currentRoom = &sourceRoom;
+    source.renderGameW = 256;
+    source.renderGameH = 128;
+    source.viewsEnabled = true;
+    source.views[0].enabled = true;
+    source.views[0].portX = 0;
+    source.views[0].portY = 0;
+    source.views[0].portWidth = 256;
+    source.views[0].portHeight = 128;
+    source.views[0].cameraId = 0;
+    source.views[0].surfaceId = -1;
+    source.defaultCameras[0].allocated = true;
+    source.defaultCameras[0].viewX = 333.0f;
+    source.defaultCameras[0].viewY = -166.0f;
+    source.defaultCameras[0].viewWidth = 256;
+    source.defaultCameras[0].viewHeight = 128;
+    source.defaultCameras[0].viewAngle = 0.0f;
+
     // Keyboard transitions: one press and one release in the same frame.
     RunnerKeyboard_onKeyDown(source.keyboard, 'Z');
     RunnerKeyboard_onKeyUp(source.keyboard, 'X');
 
-    // Mouse: room coordinates are the semantic mouse_x/y record; screen and
-    // normalized coordinates are what playback re-applies for live view mapping.
-    source.mouse->roomX = 456.25;
-    source.mouse->roomY = -78.5;
+    // Mouse: seed the cache with deliberately wrong values. Capture must
+    // recompute the semantic room coordinates from the fixture's live room
+    // mapping (456.5,-78.75), while playback re-applies screen/normalized state.
+    source.mouse->roomX = -9999.0;
+    source.mouse->roomY = 9999.0;
     source.mouse->screenX = 123.5;
     source.mouse->screenY = 87.25;
     source.mouse->normalizedX = 0.3125;
@@ -91,9 +193,14 @@ int main(void) {
     slot->connected = true;
     slot->jid = 0;
     slot->buttonDown[0] = true;  // GP_FACE1
+    slot->buttonDown[7] = true;  // analog RT above threshold
     slot->buttonDown[9] = true;  // GP_START
     slot->buttonValue[0] = 1.0f;
+    slot->buttonValue[6] = 0.375f; // analog LT below threshold: down=false, value nonzero
+    slot->buttonValue[7] = 0.875f;
     slot->buttonValue[9] = 1.0f;
+    snprintf(slot->description, sizeof(slot->description), "Test Controller");
+    snprintf(slot->guid, sizeof(slot->guid), "test-guid-0123456789");
     slot->axisValue[0] = 0.3125f;
     slot->axisValue[1] = -0.6875f;
     slot->axisValue[2] = 0.125f;
@@ -104,16 +211,25 @@ int main(void) {
     CHECK_TRUE(file != nullptr, "tmpfile must open");
     if (file == nullptr) return 1;
 
-    CHECK_TRUE(InputRecording_writeFrame(file, &source), "InputRecording_writeFrame succeeds");
+    CHECK_TRUE(InputRecording_writeFrame(file, &source), "InputRecording_writeFrame first frame succeeds");
+    double originalScreenX = source.mouse->screenX;
+    source.mouse->screenX = 200.5;
+    CHECK_TRUE(InputRecording_writeFrame(file, &source), "InputRecording_writeFrame second newline-delimited frame succeeds");
+    source.mouse->screenX = originalScreenX;
     rewind(file);
-    CHECK_TRUE(InputRecording_readFrame(file, &dest), "InputRecording_readFrame succeeds");
+    CHECK_TRUE(InputRecording_readFrame(file, &dest), "InputRecording_readFrame first frame succeeds");
+    Runner secondDest;
+    initRunner(&secondDest);
+    CHECK_TRUE(InputRecording_readFrame(file, &secondDest), "InputRecording_readFrame consumes exactly one line and reads second frame");
+    CHECK_DOUBLE(200.5, secondDest.mouse->screenX, "second newline-delimited frame round-trips independently");
+    freeRunner(&secondDest);
     fclose(file);
 
     CHECK_TRUE(dest.keyboard->keyPressed['Z'], "keyboard press round-trips");
     CHECK_TRUE(dest.keyboard->keyReleased['X'], "keyboard release round-trips");
 
-    CHECK_DOUBLE(456.25, dest.mouse->roomX, "mouse room X round-trips");
-    CHECK_DOUBLE(-78.5, dest.mouse->roomY, "mouse room Y round-trips");
+    CHECK_DOUBLE(456.5, dest.mouse->roomX, "mouse room X round-trips");
+    CHECK_DOUBLE(-78.75, dest.mouse->roomY, "mouse room Y round-trips");
     CHECK_DOUBLE(123.5, dest.mouse->screenX, "mouse screen X round-trips");
     CHECK_DOUBLE(87.25, dest.mouse->screenY, "mouse screen Y round-trips");
     CHECK_DOUBLE(0.3125, dest.mouse->normalizedX, "mouse normalized X round-trips");
@@ -138,6 +254,11 @@ int main(void) {
     CHECK_FLOAT(-0.6875f, outSlot->axisValue[1], "gamepad LV axis round-trips");
     CHECK_FLOAT(0.125f, outSlot->axisValue[2], "gamepad RH axis round-trips");
     CHECK_FLOAT(-0.25f, outSlot->axisValue[3], "gamepad RV axis round-trips");
+    CHECK_FLOAT(0.375f, outSlot->buttonValue[6], "analog LT precision round-trips");
+    CHECK_FLOAT(0.875f, outSlot->buttonValue[7], "analog RT precision round-trips");
+    CHECK_TRUE(!outSlot->buttonDown[6], "below-threshold LT stays digitally up");
+    CHECK_TRUE(strcmp(outSlot->description, "Test Controller") == 0, "gamepad description round-trips");
+    CHECK_TRUE(strcmp(outSlot->guid, "test-guid-0123456789") == 0, "gamepad GUID round-trips");
     CHECK_TRUE(!dest.gamepads->slots[1].connected, "disconnected gamepad slot stays disconnected");
 
     // Exercise the actual versioned v2 container path (save -> createPlayer ->
@@ -152,6 +273,9 @@ int main(void) {
     RunnerMouse_beginFrame(source.mouse);
     RunnerGamepad_beginFrame(source.gamepads);
     InputRecording_processFrame(recorder, &source, 1);
+    // A third dense frame lets the duplicate-key negative test exercise the
+    // explicit duplicate check (keys 0,1,0), which runs before density validation.
+    InputRecording_processFrame(recorder, &source, 2);
     CHECK_TRUE(InputRecording_save(recorder), "v2 InputRecording_save succeeds");
     InputRecording_free(recorder);
 
@@ -162,7 +286,7 @@ int main(void) {
     initRunner(&containerDest);
     InputRecording_processFrame(v2Playback, &containerDest, 0);
     CHECK_TRUE(containerDest.keyboard->keyPressed['Z'], "v2 container keyboard press round-trips");
-    CHECK_DOUBLE(456.25, containerDest.mouse->roomX, "v2 container mouse room X round-trips");
+    CHECK_DOUBLE(456.5, containerDest.mouse->roomX, "v2 container mouse room X round-trips");
     CHECK_TRUE(containerDest.mouse->buttonDown[GML_MB_LEFT - 1], "v2 container mouse button round-trips");
     CHECK_TRUE(containerDest.gamepads->slots[0].connected, "v2 container gamepad connection round-trips");
     CHECK_FLOAT(-0.6875f, containerDest.gamepads->slots[0].axisValue[1], "v2 container gamepad axis round-trips");
@@ -170,6 +294,9 @@ int main(void) {
     CHECK_TRUE(containerDest.mouse->buttonPressed[GML_MB_MIDDLE - 1], "v2 same-frame mouse click press edge reconstructs");
     CHECK_TRUE(containerDest.mouse->buttonReleased[GML_MB_MIDDLE - 1], "v2 same-frame mouse click release edge reconstructs");
     CHECK_TRUE(containerDest.gamepads->slots[0].buttonPressed[0], "v2 frame 0 gamepad press edge reconstructs");
+    CHECK_FLOAT(0.375f, containerDest.gamepads->slots[0].buttonValue[6], "v2 analog trigger precision round-trips");
+    CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].description, "Test Controller") == 0, "v2 gamepad description round-trips");
+    CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].guid, "test-guid-0123456789") == 0, "v2 gamepad GUID round-trips");
 
     RunnerKeyboard_beginFrame(containerDest.keyboard);
     RunnerMouse_beginFrame(containerDest.mouse);
@@ -184,8 +311,97 @@ int main(void) {
     CHECK_TRUE(!containerDest.mouse->buttonReleased[GML_MB_MIDDLE - 1], "v2 frame 1 same-frame click release edge does not refire");
     CHECK_TRUE(containerDest.gamepads->slots[0].buttonDown[0], "v2 frame 1 gamepad hold persists");
     CHECK_TRUE(!containerDest.gamepads->slots[0].buttonPressed[0], "v2 frame 1 gamepad press edge does not refire");
+    CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].description, "Test Controller") == 0, "v2 frame 1 gamepad metadata persists without duplication");
+    CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].guid, "test-guid-0123456789") == 0, "v2 frame 1 gamepad GUID persists without duplication");
     InputRecording_free(v2Playback);
     freeRunner(&containerDest);
+
+    // Strict v2 validation: corrupted/partial logs must be rejected rather
+    // than silently zero-filled into plausible replay input.
+    char* validV2 = readTextFile(v2Path);
+    CHECK_TRUE(validV2 != nullptr, "valid v2 fixture reads back");
+    if (validV2 != nullptr) {
+        const char* invalidPath = "test_input_recording_invalid.json";
+
+        int descriptionCount = 0;
+        for (const char* cursor = validV2; (cursor = strstr(cursor, "\"description\"")) != nullptr; cursor++) {
+            descriptionCount++;
+        }
+        CHECK_TRUE(descriptionCount == 1, "gamepad metadata is written once on the connection rising edge");
+
+        const char* connectedMetadata = "\"metadata\":{\"0\":{\"description\":\"Test Controller\",\"guid\":\"test-guid-0123456789\"}}";
+        char* missingConnectionMetadata = replaceOnce(validV2, connectedMetadata, "\"metadata\":{}");
+        CHECK_TRUE(missingConnectionMetadata != nullptr, "missing-connection-metadata fixture mutation succeeds");
+        if (missingConnectionMetadata != nullptr) {
+            expectInvalidRecording("v2 rejects missing rising-edge gamepad metadata", invalidPath, missingConnectionMetadata);
+            free(missingConnectionMetadata);
+        }
+
+        char* redefinedMetadata = replaceOnce(validV2, "\"metadata\":{}", connectedMetadata);
+        CHECK_TRUE(redefinedMetadata != nullptr, "redefined-metadata fixture mutation succeeds");
+        if (redefinedMetadata != nullptr) {
+            expectInvalidRecording("v2 rejects redefinition of immutable gamepad metadata", invalidPath, redefinedMetadata);
+            free(redefinedMetadata);
+        }
+
+        char* wrongType = replaceOnce(validV2, "\"x\":456.5", "\"x\":false");
+        CHECK_TRUE(wrongType != nullptr, "wrong-type fixture mutation succeeds");
+        if (wrongType != nullptr) {
+            expectInvalidRecording("v2 rejects wrongly-typed mouse x", invalidPath, wrongType);
+            free(wrongType);
+        }
+
+        char* missingMouseField = replaceOnce(validV2, "\"normalizedY\":0.6875,", "");
+        CHECK_TRUE(missingMouseField != nullptr, "missing-field fixture mutation succeeds");
+        if (missingMouseField != nullptr) {
+            expectInvalidRecording("v2 rejects missing mouse normalizedY", invalidPath, missingMouseField);
+            free(missingMouseField);
+        }
+
+        char* shortAxes = dropLastArrayElement(validV2, "\"axes\"");
+        CHECK_TRUE(shortAxes != nullptr, "short-array fixture mutation succeeds");
+        if (shortAxes != nullptr) {
+            expectInvalidRecording("v2 rejects short axes array", invalidPath, shortAxes);
+            free(shortAxes);
+        }
+
+        char* shortTriggers = dropLastArrayElement(validV2, "\"triggerValues\"");
+        CHECK_TRUE(shortTriggers != nullptr, "short-trigger-array fixture mutation succeeds");
+        if (shortTriggers != nullptr) {
+            expectInvalidRecording("v2 rejects short triggerValues array", invalidPath, shortTriggers);
+            free(shortTriggers);
+        }
+
+        char* wrongConnectedMaskType = replaceOnce(validV2, "\"connectedMask\":1", "\"connectedMask\":true");
+        CHECK_TRUE(wrongConnectedMaskType != nullptr, "wrong-connected-mask fixture mutation succeeds");
+        if (wrongConnectedMaskType != nullptr) {
+            expectInvalidRecording("v2 rejects wrongly-typed gamepad connectedMask", invalidPath, wrongConnectedMaskType);
+            free(wrongConnectedMaskType);
+        }
+
+        char* nonCanonical = replaceOnce(validV2, "\"frames\":{\"0\"", "\"frames\":{\"01\"");
+        CHECK_TRUE(nonCanonical != nullptr, "non-canonical fixture mutation succeeds");
+        if (nonCanonical != nullptr) {
+            expectInvalidRecording("v2 rejects non-canonical frame key", invalidPath, nonCanonical);
+            free(nonCanonical);
+        }
+
+        char* sparseHuge = replaceOnce(validV2, "\"frames\":{\"0\"", "\"frames\":{\"999999\"");
+        CHECK_TRUE(sparseHuge != nullptr, "sparse fixture mutation succeeds");
+        if (sparseHuge != nullptr) {
+            expectInvalidRecording("v2 rejects sparse huge frame key", invalidPath, sparseHuge);
+            free(sparseHuge);
+        }
+
+        char* duplicate = replaceOnce(validV2, "},\"2\":", "},\"0\":");
+        CHECK_TRUE(duplicate != nullptr, "duplicate fixture mutation succeeds");
+        if (duplicate != nullptr) {
+            expectInvalidRecording("v2 rejects duplicate frame key", invalidPath, duplicate);
+            free(duplicate);
+        }
+
+        free(validV2);
+    }
     remove(v2Path);
 
     // v1 back-compatibility: the original bare frame-number-keyed keyboard

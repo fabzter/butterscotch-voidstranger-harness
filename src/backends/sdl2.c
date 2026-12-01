@@ -516,11 +516,15 @@ bool platformHandleEvents(void) {
                 if (InputRecording_isPlaybackActive(globalInputRecording)) continue;
             case SDL_WINDOWEVENT:
             case SDL_QUIT:
-            // Hotplug bookkeeping is not input state: keep it live during
-            // playback so controllers attached while replaying can be polled
-            // normally once playback hands control back.
+            // v2 playback keeps hotplug bookkeeping live (but not polling) so
+            // controllers can be polled normally once playback hands control
+            // back. v1 playback predates recorded gamepads: suppress hotplug
+            // exactly as the pinned baseline did, preserving byte-identical
+            // keyboard-only-suite replay even when physical hardware changes.
             case SDL_CONTROLLERDEVICEADDED:
             case SDL_CONTROLLERDEVICEREMOVED:
+                if (InputRecording_isPlaybackActive(globalInputRecording)
+                    && !InputRecording_playbackHasGamepads(globalInputRecording)) continue;
                 break;
         }
         switch(e.type) {
@@ -586,11 +590,14 @@ bool platformHandleEvents(void) {
         }
     }
 
-    // During input playback the recorded gamepad channel (or the deterministic
-    // empty state of a v1 keyboard-only log) owns RunnerGamepadState. Polling
-    // live controllers here would overwrite/reinject physical input before the
-    // recording layer applies the frame.
-    if (!InputRecording_isPlaybackActive(globalInputRecording)) {
+    // v2 input playback owns the gamepad channel: polling live controllers
+    // here would overwrite/reinject physical input before the recording layer
+    // applies the frame. v1 keyboard-only logs predate gamepad recording and
+    // intentionally retain the legacy live-controller polling behavior so the
+    // existing playback suite is byte-identical to the pinned baseline.
+    bool playbackOwnsGamepads = InputRecording_isPlaybackActive(globalInputRecording)
+        && InputRecording_playbackHasGamepads(globalInputRecording);
+    if (!playbackOwnsGamepads) {
         g_runner->gamepads->connectedCount = 0;
         for (int slotIdx = 0; slotIdx < MAX_GAMEPADS; slotIdx++) {
             GamepadSlot* slot = g_runner->gamepads->slots + slotIdx;
@@ -639,7 +646,7 @@ bool platformHandleEvents(void) {
                 slot->connected = false;
                 slot->guid[0] = '\0';
             }
-    }
+        }
     }
 
     return false;

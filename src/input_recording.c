@@ -2,10 +2,14 @@
 #include "json_reader.h"
 #include "json_writer.h"
 #include "runner.h"
+#include "runner_mouse_mapping.h"
 
 #include "utils.h"
 
 #include "stdio_compat.h"
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include "string_compat.h"
 
@@ -17,11 +21,13 @@ static void InputFrame_destroy(InputFrame* frame) {
     if (frame == nullptr) return;
     arrfree(frame->keysPressed);
     arrfree(frame->keysReleased);
+    arrfree(frame->gamepadMetadata);
     frame->keysPressed = nullptr;
     frame->keysReleased = nullptr;
+    frame->gamepadMetadata = nullptr;
 }
 
-static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys) {
+static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys, const InputFrame* previousFrame, bool recordingStart) {
     InputFrame frame = {0};
     if (runner == nullptr) return frame;
 
@@ -41,8 +47,15 @@ static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys)
     RunnerMouseState* mouse = runner->mouse;
     if (mouse != nullptr) {
         frame.hasMouse = true;
-        frame.mouseX = mouse->roomX;
-        frame.mouseY = mouse->roomY;
+        // Room coordinates are part of the recorded input state. Compute them
+        // synchronously from the live screen/view/camera state rather than
+        // copying mouse->roomX/Y, which is only an observational cache and may
+        // still describe the previous render/room on this frame.
+        GMLReal capturedRoomX = (GMLReal) mouse->roomX;
+        GMLReal capturedRoomY = (GMLReal) mouse->roomY;
+        RunnerMouseMapping_computeRoomPosition(runner, mouse, &capturedRoomX, &capturedRoomY);
+        frame.mouseX = capturedRoomX;
+        frame.mouseY = capturedRoomY;
         frame.mouseScreenX = mouse->screenX;
         frame.mouseScreenY = mouse->screenY;
         frame.mouseNormalizedX = mouse->normalizedX;
@@ -74,6 +87,28 @@ static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys)
 
             repeat(GP_AXIS_COUNT, axis) {
                 frame.gamepadAxisValues[slotIndex][axis] = slot->axisValue[axis];
+            }
+
+            // Internal buttons 6/7 are the analog LT/RT triggers. Preserve
+            // their analog precision; all other buttonValues are digital.
+            frame.gamepadTriggerValues[slotIndex][0] = slot->buttonValue[6];
+            frame.gamepadTriggerValues[slotIndex][1] = slot->buttonValue[7];
+
+            // Device identity is immutable for one physical connection. Record
+            // it only on the rising edge of slot connectivity; continuous
+            // frames stay compact and playback retains the identity until
+            // disconnect. Container recording derives the edge from the prior
+            // recorded frame; standalone frame capture falls back to connectedPrev.
+            bool previousConnected = previousFrame != nullptr
+                && (previousFrame->gamepadConnectedMask & ((uint32_t) 1u << slotIndex)) != 0;
+            bool connectionStart = slot->connected && (recordingStart
+                || (previousFrame != nullptr ? !previousConnected : !slot->connectedPrev));
+            if (connectionStart) {
+                InputGamepadMetadata metadata = {0};
+                metadata.slot = (int32_t) slotIndex;
+                memcpy(metadata.description, slot->description, sizeof(metadata.description));
+                memcpy(metadata.guid, slot->guid, sizeof(metadata.guid));
+                arrput(frame.gamepadMetadata, metadata);
             }
         }
     }
@@ -135,6 +170,7 @@ static void InputFrame_apply(const InputFrame* frame, Runner* runner) {
 
             bool connected = (frame->gamepadConnectedMask & ((uint32_t) 1u << slotIndex)) != 0;
             uint32_t buttonMask = frame->gamepadButtonMask[slotIndex];
+            slot->connectedPrev = slot->connected;
             slot->connected = connected;
             slot->jid = (int) slotIndex;
 
@@ -143,14 +179,36 @@ static void InputFrame_apply(const InputFrame* frame, Runner* runner) {
                 slot->buttonDown[button] = down;
                 slot->buttonPressed[button] = down && !previousDown[button];
                 slot->buttonReleased[button] = !down && previousDown[button];
-                // Void Stranger consumes digital buttons and axes. The log format
-                // stores the digital mask; analog trigger button values are
-                // reconstructed as binary values here.
-                slot->buttonValue[button] = down ? 1.0f : 0.0f;
+                if (button == 6) {
+                    slot->buttonValue[button] = frame->gamepadTriggerValues[slotIndex][0];
+                } else if (button == 7) {
+                    slot->buttonValue[button] = frame->gamepadTriggerValues[slotIndex][1];
+                } else {
+                    slot->buttonValue[button] = down ? 1.0f : 0.0f;
+                }
             }
 
             repeat(GP_AXIS_COUNT, axis) {
                 slot->axisValue[axis] = frame->gamepadAxisValues[slotIndex][axis];
+            }
+
+            bool metadataFound = false;
+            repeat(arrlen(frame->gamepadMetadata), metadataIndex) {
+                const InputGamepadMetadata* metadata = &frame->gamepadMetadata[metadataIndex];
+                if (metadata->slot != (int32_t) slotIndex) continue;
+                snprintf(slot->description, sizeof(slot->description), "%s", metadata->description);
+                snprintf(slot->guid, sizeof(slot->guid), "%s", metadata->guid);
+                metadataFound = true;
+                break;
+            }
+            // Metadata is connection-scoped. Keep it while the connection
+            // persists; clear it when the slot is disconnected. A standalone
+            // frame stream that starts mid-connection has no earlier metadata
+            // frame to inherit from, so a missing first-connection entry is
+            // empty there; dense container validation rejects such logs.
+            if (!connected || (!metadataFound && !slot->connectedPrev)) {
+                slot->description[0] = '\0';
+                slot->guid[0] = '\0';
             }
 
             if (connected) gamepads->connectedCount++;
@@ -216,31 +274,142 @@ static void InputFrame_writeJson(const InputFrame* frame, JsonWriter* writer) {
         }
         JsonWriter_endArray(writer);
 
+        // Slot-major analog trigger values: slot * 2 + trigger (LT, RT).
+        JsonWriter_key(writer, "triggerValues");
+        JsonWriter_beginArray(writer);
+        repeat(MAX_GAMEPADS, slotIndex) {
+            JsonWriter_double(writer, (double) frame->gamepadTriggerValues[slotIndex][0]);
+            JsonWriter_double(writer, (double) frame->gamepadTriggerValues[slotIndex][1]);
+        }
+        JsonWriter_endArray(writer);
+
+        // Sparse connection-scoped device identity. Keys are canonical slot
+        // numbers and appear only on a slot connectivity rising edge.
+        JsonWriter_key(writer, "metadata");
+        JsonWriter_beginObject(writer);
+        repeat(arrlen(frame->gamepadMetadata), metadataIndex) {
+            const InputGamepadMetadata* metadata = &frame->gamepadMetadata[metadataIndex];
+            char slotKey[8];
+            snprintf(slotKey, sizeof(slotKey), "%d", (int) metadata->slot);
+            JsonWriter_key(writer, slotKey);
+            JsonWriter_beginObject(writer);
+            JsonWriter_propertyString(writer, "description", metadata->description);
+            JsonWriter_propertyString(writer, "guid", metadata->guid);
+            JsonWriter_endObject(writer);
+        }
+        JsonWriter_endObject(writer);
+
         JsonWriter_endObject(writer);
     }
 
     JsonWriter_endObject(writer);
 }
 
-static double jsonObjectGetDouble(JsonValue* object, const char* key, double fallback) {
-    if (!JsonReader_isObject(object)) return fallback;
-    JsonValue* value = JsonReader_getJsonValueByKey(object, key);
-    return JsonReader_isNumber(value) ? JsonReader_getDouble(value) : fallback;
+// ===[ Strict v2 schema validation ]===
+
+static bool schemaFail(const char* field, const char* problem) {
+    logError("InputRecording: invalid v2 input frame schema at %s: %s\n", field, problem);
+    return false;
 }
 
-static int64_t jsonObjectGetInt(JsonValue* object, const char* key, int64_t fallback) {
-    if (!JsonReader_isObject(object)) return fallback;
-    JsonValue* value = JsonReader_getJsonValueByKey(object, key);
-    return JsonReader_isNumber(value) ? JsonReader_getInt(value) : fallback;
+static bool validateObjectKeys(JsonValue* object, const char* const* allowedKeys, int allowedCount, const char* objectName) {
+    int count = JsonReader_objectLength(object);
+    repeat(count, i) {
+        const char* key = JsonReader_getJsonKeyByIndex(object, (int) i);
+        bool allowed = false;
+        repeat(allowedCount, allowedIndex) {
+            if (strcmp(key, allowedKeys[allowedIndex]) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return schemaFail(objectName, "unknown object key");
+
+        repeat(i, prior) {
+            if (strcmp(key, JsonReader_getJsonKeyByIndex(object, (int) prior)) == 0) {
+                return schemaFail(objectName, "duplicate object key");
+            }
+        }
+    }
+    return true;
 }
 
-static bool jsonObjectGetBool(JsonValue* object, const char* key, bool fallback) {
-    if (!JsonReader_isObject(object)) return fallback;
+static JsonValue* requiredField(JsonValue* object, const char* key, const char* objectName) {
     JsonValue* value = JsonReader_getJsonValueByKey(object, key);
-    return JsonReader_isBool(value) ? JsonReader_getBool(value) : fallback;
+    if (value == nullptr) {
+        schemaFail(objectName, "missing required field");
+        return nullptr;
+    }
+    return value;
 }
 
-static void parseKeyArray(JsonValue* frameObject, const char* key, int32_t** out) {
+static bool strictNumberField(JsonValue* object, const char* key, const char* objectName, double* out) {
+    JsonValue* value = requiredField(object, key, objectName);
+    if (value == nullptr) return false;
+    if (!JsonReader_isNumber(value) || !isfinite(JsonReader_getDouble(value))) {
+        return schemaFail(key, "expected finite number");
+    }
+    *out = JsonReader_getDouble(value);
+    return true;
+}
+
+static bool strictIntegerField(JsonValue* object, const char* key, const char* objectName, int64_t min, int64_t max, int64_t* out) {
+    double number = 0.0;
+    if (!strictNumberField(object, key, objectName, &number)) return false;
+    if (number < (double) min || number > (double) max || (double) (int64_t) number != number) {
+        return schemaFail(key, "expected integer in range");
+    }
+    *out = (int64_t) number;
+    return true;
+}
+
+static bool strictBoolField(JsonValue* object, const char* key, const char* objectName, bool* out) {
+    JsonValue* value = requiredField(object, key, objectName);
+    if (value == nullptr) return false;
+    if (!JsonReader_isBool(value)) return schemaFail(key, "expected boolean");
+    *out = JsonReader_getBool(value);
+    return true;
+}
+
+static bool strictStringField(JsonValue* object, const char* key, const char* objectName, size_t maxLength, const char** out) {
+    JsonValue* value = requiredField(object, key, objectName);
+    if (value == nullptr) return false;
+    if (!JsonReader_isString(value)) return schemaFail(key, "expected string");
+    const char* string = JsonReader_getString(value);
+    if (strlen(string) > maxLength) return schemaFail(key, "string too long");
+    *out = string;
+    return true;
+}
+
+static bool strictArrayField(JsonValue* object, const char* key, const char* objectName, int expectedLength, JsonValue** out) {
+    JsonValue* value = requiredField(object, key, objectName);
+    if (value == nullptr) return false;
+    if (!JsonReader_isArray(value)) return schemaFail(key, "expected array");
+    if (JsonReader_arrayLength(value) != expectedLength) return schemaFail(key, "array length mismatch");
+    *out = value;
+    return true;
+}
+
+static bool strictArrayNumber(JsonValue* array, int index, double min, double max, double* out) {
+    JsonValue* value = JsonReader_getArrayElement(array, index);
+    if (!JsonReader_isNumber(value) || !isfinite(JsonReader_getDouble(value))) return schemaFail("array element", "expected finite number");
+    double number = JsonReader_getDouble(value);
+    if (number < min || number > max) return schemaFail("array element", "number out of range");
+    *out = number;
+    return true;
+}
+
+static bool strictArrayInteger(JsonValue* array, int index, int64_t min, int64_t max, int64_t* out) {
+    double number = 0.0;
+    if (!strictArrayNumber(array, index, (double) min, (double) max, &number)) return false;
+    if ((double) (int64_t) number != number) return schemaFail("array element", "expected integer");
+    *out = (int64_t) number;
+    return true;
+}
+
+// Legacy v1 logs predate strict validation. Keep their original permissive
+// keyboard-only parser; strictness applies to v2 and to container frame keys.
+static void parseKeyArrayLenient(JsonValue* frameObject, const char* key, int32_t** out) {
     *out = nullptr;
     if (!JsonReader_isObject(frameObject)) return;
     JsonValue* array = JsonReader_getJsonValueByKey(frameObject, key);
@@ -251,71 +420,186 @@ static void parseKeyArray(JsonValue* frameObject, const char* key, int32_t** out
     }
 }
 
-// Parses one frame object. v1 objects contain only keysPressed/keysReleased;
-// v2 objects may additionally contain mouse and gamepads objects. Missing v2
-// channels are treated as absent (not as live-input permission).
+static bool parseKeyArrayStrict(JsonValue* frameObject, const char* key, int32_t** out) {
+    *out = nullptr;
+    JsonValue* array = requiredField(frameObject, key, "frame");
+    if (array == nullptr) return false;
+    if (!JsonReader_isArray(array)) return schemaFail(key, "expected array");
+    repeat(JsonReader_arrayLength(array), i) {
+        int64_t keyCode = 0;
+        if (!strictArrayInteger(array, (int) i, 0, GML_KEY_COUNT - 1, &keyCode)) return false;
+        arrput(*out, (int32_t) keyCode);
+    }
+    return true;
+}
+
+static bool parseCanonicalIntegerKey(const char* key, int64_t maxValue, int32_t* out) {
+    if (key == nullptr || key[0] == '\0') return false;
+    for (const char* p = key; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return false;
+    }
+
+    errno = 0;
+    char* end = nullptr;
+    long long parsed = strtoll(key, &end, 10);
+    if (errno == ERANGE || end == key || *end != '\0' || parsed < 0 || parsed > maxValue || parsed > INT32_MAX) return false;
+
+    char canonical[32];
+    snprintf(canonical, sizeof(canonical), "%lld", parsed);
+    if (strcmp(canonical, key) != 0) return false;
+
+    *out = (int32_t) parsed;
+    return true;
+}
+
+static bool parseMouseStrict(JsonValue* frameObject, InputFrame* out) {
+    static const char* const mouseKeys[] = {
+        "x", "y", "screenX", "screenY", "normalizedX", "normalizedY",
+        "buttons", "buttonsPressed", "buttonsReleased", "wheelUp", "wheelDown",
+        "currentButton", "lastButton"
+    };
+    JsonValue* mouse = requiredField(frameObject, "mouse", "frame");
+    if (mouse == nullptr) return false;
+    if (!JsonReader_isObject(mouse)) return schemaFail("mouse", "expected object");
+    if (!validateObjectKeys(mouse, mouseKeys, (int) (sizeof(mouseKeys) / sizeof(mouseKeys[0])), "mouse")) return false;
+
+    out->hasMouse = true;
+    if (!strictNumberField(mouse, "x", "mouse", &out->mouseX)) return false;
+    if (!strictNumberField(mouse, "y", "mouse", &out->mouseY)) return false;
+    if (!strictNumberField(mouse, "screenX", "mouse", &out->mouseScreenX)) return false;
+    if (!strictNumberField(mouse, "screenY", "mouse", &out->mouseScreenY)) return false;
+    if (!strictNumberField(mouse, "normalizedX", "mouse", &out->mouseNormalizedX)) return false;
+    if (!strictNumberField(mouse, "normalizedY", "mouse", &out->mouseNormalizedY)) return false;
+
+    int64_t mask = 0, pressed = 0, released = 0, current = 0, last = 0;
+    const int64_t maxMouseMask = (1 << GML_MOUSE_BUTTON_COUNT) - 1;
+    if (!strictIntegerField(mouse, "buttons", "mouse", 0, maxMouseMask, &mask)) return false;
+    if (!strictIntegerField(mouse, "buttonsPressed", "mouse", 0, maxMouseMask, &pressed)) return false;
+    if (!strictIntegerField(mouse, "buttonsReleased", "mouse", 0, maxMouseMask, &released)) return false;
+    if (!strictBoolField(mouse, "wheelUp", "mouse", &out->mouseWheelUp)) return false;
+    if (!strictBoolField(mouse, "wheelDown", "mouse", &out->mouseWheelDown)) return false;
+    if (!strictIntegerField(mouse, "currentButton", "mouse", 0, GML_MOUSE_BUTTONS - 1, &current)) return false;
+    if (!strictIntegerField(mouse, "lastButton", "mouse", 0, GML_MOUSE_BUTTONS - 1, &last)) return false;
+
+    out->mouseButtonMask = (uint32_t) mask;
+    out->mouseButtonPressedMask = (uint32_t) pressed;
+    out->mouseButtonReleasedMask = (uint32_t) released;
+    out->hasMouseButtonEdges = true;
+    out->mouseCurrentButton = (int32_t) current;
+    out->mouseLastButton = (int32_t) last;
+    return true;
+}
+
+static bool parseGamepadMetadataStrict(JsonValue* gamepads, uint32_t connectedMask, InputFrame* out) {
+    static const char* const metadataEntryKeys[] = {"description", "guid"};
+    JsonValue* metadataObject = requiredField(gamepads, "metadata", "gamepads");
+    if (metadataObject == nullptr) return false;
+    if (!JsonReader_isObject(metadataObject)) return schemaFail("metadata", "expected object");
+
+    uint32_t metadataMask = 0;
+    int count = JsonReader_objectLength(metadataObject);
+    repeat(count, entryIndex) {
+        const char* slotKey = JsonReader_getJsonKeyByIndex(metadataObject, (int) entryIndex);
+        int32_t slot = -1;
+        if (!parseCanonicalIntegerKey(slotKey, MAX_GAMEPADS - 1, &slot)) {
+            return schemaFail("metadata", "non-canonical or out-of-range slot key");
+        }
+        if ((metadataMask & (1u << slot)) != 0) return schemaFail("metadata", "duplicate slot key");
+        if ((connectedMask & (1u << slot)) == 0) return schemaFail("metadata", "metadata for disconnected slot");
+        metadataMask |= 1u << slot;
+
+        JsonValue* entry = JsonReader_getJsonValueByIndex(metadataObject, (int) entryIndex);
+        if (!JsonReader_isObject(entry)) return schemaFail("metadata entry", "expected object");
+        if (!validateObjectKeys(entry, metadataEntryKeys, 2, "metadata entry")) return false;
+
+        const char* description = nullptr;
+        const char* guid = nullptr;
+        if (!strictStringField(entry, "description", "metadata entry", 255, &description)) return false;
+        if (!strictStringField(entry, "guid", "metadata entry", 63, &guid)) return false;
+
+        InputGamepadMetadata metadata = {0};
+        metadata.slot = slot;
+        snprintf(metadata.description, sizeof(metadata.description), "%s", description);
+        snprintf(metadata.guid, sizeof(metadata.guid), "%s", guid);
+        arrput(out->gamepadMetadata, metadata);
+    }
+
+    // Metadata is sparse and connection-scoped: entries are required on a
+    // connectivity rising edge and omitted while that connection persists.
+    // Per-frame schema validation can only prove entries belong to connected
+    // slots; the dense container loader validates the rising-edge timeline.
+    (void) metadataMask;
+    return true;
+}
+
+static bool parseGamepadsStrict(JsonValue* frameObject, InputFrame* out) {
+    static const char* const gamepadKeys[] = {"connectedMask", "buttonMasks", "axes", "triggerValues", "metadata"};
+    JsonValue* gamepads = requiredField(frameObject, "gamepads", "frame");
+    if (gamepads == nullptr) return false;
+    if (!JsonReader_isObject(gamepads)) return schemaFail("gamepads", "expected object");
+    if (!validateObjectKeys(gamepads, gamepadKeys, (int) (sizeof(gamepadKeys) / sizeof(gamepadKeys[0])), "gamepads")) return false;
+
+    int64_t connectedMask = 0;
+    if (!strictIntegerField(gamepads, "connectedMask", "gamepads", 0, (1 << MAX_GAMEPADS) - 1, &connectedMask)) return false;
+    out->gamepadConnectedMask = (uint32_t) connectedMask;
+
+    JsonValue* buttonMasks = nullptr;
+    if (!strictArrayField(gamepads, "buttonMasks", "gamepads", MAX_GAMEPADS, &buttonMasks)) return false;
+    const int64_t maxButtonMask = (1 << GP_BUTTON_COUNT) - 1;
+    repeat(MAX_GAMEPADS, slotIndex) {
+        int64_t mask = 0;
+        if (!strictArrayInteger(buttonMasks, (int) slotIndex, 0, maxButtonMask, &mask)) return false;
+        out->gamepadButtonMask[slotIndex] = (uint32_t) mask;
+    }
+
+    JsonValue* axes = nullptr;
+    if (!strictArrayField(gamepads, "axes", "gamepads", MAX_GAMEPADS * GP_AXIS_COUNT, &axes)) return false;
+    repeat(MAX_GAMEPADS * GP_AXIS_COUNT, flatIndex) {
+        double axisValue = 0.0;
+        // SDL divides -32768 by 32767, so a fully-negative physical axis can be
+        // slightly below -1. Preserve that live value while still rejecting
+        // corrupt out-of-band data.
+        if (!strictArrayNumber(axes, (int) flatIndex, -1.00003052, 1.00003052, &axisValue)) return false;
+        int slotIndex = (int) flatIndex / GP_AXIS_COUNT;
+        int axis = (int) flatIndex % GP_AXIS_COUNT;
+        out->gamepadAxisValues[slotIndex][axis] = (float) axisValue;
+    }
+
+    JsonValue* triggerValues = nullptr;
+    if (!strictArrayField(gamepads, "triggerValues", "gamepads", MAX_GAMEPADS * 2, &triggerValues)) return false;
+    repeat(MAX_GAMEPADS * 2, flatIndex) {
+        double triggerValue = 0.0;
+        if (!strictArrayNumber(triggerValues, (int) flatIndex, 0.0, 1.0, &triggerValue)) return false;
+        int slotIndex = (int) flatIndex / 2;
+        int trigger = (int) flatIndex % 2;
+        out->gamepadTriggerValues[slotIndex][trigger] = (float) triggerValue;
+    }
+
+    if (!parseGamepadMetadataStrict(gamepads, out->gamepadConnectedMask, out)) return false;
+    out->hasGamepads = true;
+    return true;
+}
+
+// Parses one frame object. v1 objects contain only keysPressed/keysReleased and
+// keep the legacy permissive keyboard path. v2 objects are strict: every
+// required channel, field type, array length, numeric range, and object key must
+// match the writer schema; malformed data is rejected instead of zero-filled.
 static bool InputFrame_parseJson(JsonValue* value, InputFrame* out, bool extended) {
     if (!JsonReader_isObject(value) || out == nullptr) return false;
     memset(out, 0, sizeof(*out));
 
-    parseKeyArray(value, "keysPressed", &out->keysPressed);
-    parseKeyArray(value, "keysReleased", &out->keysReleased);
-
-    if (!extended) return true;
-
-    JsonValue* mouse = JsonReader_getJsonValueByKey(value, "mouse");
-    if (JsonReader_isObject(mouse)) {
-        out->hasMouse = true;
-        out->mouseX = jsonObjectGetDouble(mouse, "x", 0.0);
-        out->mouseY = jsonObjectGetDouble(mouse, "y", 0.0);
-        out->mouseScreenX = jsonObjectGetDouble(mouse, "screenX", 0.0);
-        out->mouseScreenY = jsonObjectGetDouble(mouse, "screenY", 0.0);
-        out->mouseNormalizedX = jsonObjectGetDouble(mouse, "normalizedX", 0.0);
-        out->mouseNormalizedY = jsonObjectGetDouble(mouse, "normalizedY", 0.0);
-        out->mouseButtonMask = (uint32_t) jsonObjectGetInt(mouse, "buttons", 0);
-        JsonValue* buttonsPressed = JsonReader_getJsonValueByKey(mouse, "buttonsPressed");
-        JsonValue* buttonsReleased = JsonReader_getJsonValueByKey(mouse, "buttonsReleased");
-        out->hasMouseButtonEdges = JsonReader_isNumber(buttonsPressed) && JsonReader_isNumber(buttonsReleased);
-        out->mouseButtonPressedMask = JsonReader_isNumber(buttonsPressed) ? (uint32_t) JsonReader_getInt(buttonsPressed) : 0;
-        out->mouseButtonReleasedMask = JsonReader_isNumber(buttonsReleased) ? (uint32_t) JsonReader_getInt(buttonsReleased) : 0;
-        out->mouseWheelUp = jsonObjectGetBool(mouse, "wheelUp", false);
-        out->mouseWheelDown = jsonObjectGetBool(mouse, "wheelDown", false);
-        out->mouseCurrentButton = (int32_t) jsonObjectGetInt(mouse, "currentButton", 0);
-        out->mouseLastButton = (int32_t) jsonObjectGetInt(mouse, "lastButton", 0);
+    if (!extended) {
+        parseKeyArrayLenient(value, "keysPressed", &out->keysPressed);
+        parseKeyArrayLenient(value, "keysReleased", &out->keysReleased);
+        return true;
     }
 
-    JsonValue* gamepads = JsonReader_getJsonValueByKey(value, "gamepads");
-    if (JsonReader_isObject(gamepads)) {
-        out->hasGamepads = true;
-        out->gamepadConnectedMask = (uint32_t) jsonObjectGetInt(gamepads, "connectedMask", 0);
-
-        JsonValue* buttonMasks = JsonReader_getJsonValueByKey(gamepads, "buttonMasks");
-        if (JsonReader_isArray(buttonMasks)) {
-            int count = JsonReader_arrayLength(buttonMasks);
-            if (count > MAX_GAMEPADS) count = MAX_GAMEPADS;
-            repeat(count, slotIndex) {
-                JsonValue* element = JsonReader_getArrayElement(buttonMasks, (int) slotIndex);
-                if (JsonReader_isNumber(element)) {
-                    out->gamepadButtonMask[slotIndex] = (uint32_t) JsonReader_getInt(element);
-                }
-            }
-        }
-
-        JsonValue* axes = JsonReader_getJsonValueByKey(gamepads, "axes");
-        if (JsonReader_isArray(axes)) {
-            int count = JsonReader_arrayLength(axes);
-            int expected = MAX_GAMEPADS * GP_AXIS_COUNT;
-            if (count > expected) count = expected;
-            repeat(count, flatIndex) {
-                JsonValue* element = JsonReader_getArrayElement(axes, (int) flatIndex);
-                if (!JsonReader_isNumber(element)) continue;
-                int slotIndex = (int) flatIndex / GP_AXIS_COUNT;
-                int axis = (int) flatIndex % GP_AXIS_COUNT;
-                out->gamepadAxisValues[slotIndex][axis] = (float) JsonReader_getDouble(element);
-            }
-        }
-    }
-
+    static const char* const frameKeys[] = {"keysPressed", "keysReleased", "mouse", "gamepads"};
+    if (!validateObjectKeys(value, frameKeys, (int) (sizeof(frameKeys) / sizeof(frameKeys[0])), "frame")) return false;
+    if (!parseKeyArrayStrict(value, "keysPressed", &out->keysPressed)) return false;
+    if (!parseKeyArrayStrict(value, "keysReleased", &out->keysReleased)) return false;
+    if (!parseMouseStrict(value, out)) return false;
+    if (!parseGamepadsStrict(value, out)) return false;
     return true;
 }
 
@@ -324,7 +608,7 @@ static bool InputFrame_parseJson(JsonValue* value, InputFrame* out, bool extende
 bool InputRecording_writeFrame(FILE* file, const Runner* runner) {
     if (file == nullptr || runner == nullptr) return false;
 
-    InputFrame frame = InputFrame_capture(runner, false);
+    InputFrame frame = InputFrame_capture(runner, false, nullptr, false);
     JsonWriter writer = JsonWriter_create();
     InputFrame_writeJson(&frame, &writer);
 
@@ -337,25 +621,27 @@ bool InputRecording_writeFrame(FILE* file, const Runner* runner) {
     return success;
 }
 
-static char* readAllOpenFile(FILE* file) {
+static char* readFrameLine(FILE* file) {
     size_t capacity = 4096;
     size_t length = 0;
     char* buffer = (char*) safeMalloc(capacity);
 
     while (true) {
-        if (length + 2048 + 1 > capacity) {
+        if (length + 1 >= capacity) {
             capacity *= 2;
             buffer = (char*) safeRealloc(buffer, capacity);
         }
-        size_t bytesRead = fread(buffer + length, 1, 2048, file);
-        length += bytesRead;
-        if (bytesRead < 2048) {
-            if (ferror(file)) {
+
+        int ch = fgetc(file);
+        if (ch == EOF) {
+            if (ferror(file) || length == 0) {
                 free(buffer);
                 return nullptr;
             }
             break;
         }
+        if (ch == '\n') break;
+        buffer[length++] = (char) ch;
     }
 
     buffer[length] = '\0';
@@ -365,7 +651,7 @@ static char* readAllOpenFile(FILE* file) {
 bool InputRecording_readFrame(FILE* file, Runner* runner) {
     if (file == nullptr || runner == nullptr) return false;
 
-    char* contents = readAllOpenFile(file);
+    char* contents = readFrameLine(file);
     if (contents == nullptr) return false;
 
     JsonValue* root = JsonReader_parse(contents);
@@ -390,6 +676,66 @@ bool InputRecording_readFrame(FILE* file, Runner* runner) {
 
 // ===[ Recording / playback container ]===
 
+static int compareCanonicalKeys(const void* a, const void* b) {
+    const char* const* keyA = (const char* const*) a;
+    const char* const* keyB = (const char* const*) b;
+    return strcmp(*keyA, *keyB);
+}
+
+static const InputGamepadMetadata* findFrameMetadata(const InputFrame* frame, int32_t slot) {
+    repeat(arrlen(frame->gamepadMetadata), metadataIndex) {
+        const InputGamepadMetadata* metadata = &frame->gamepadMetadata[metadataIndex];
+        if (metadata->slot == slot) return metadata;
+    }
+    return nullptr;
+}
+
+// Validate connection-scoped device identity across a dense v2 timeline:
+// metadata must appear exactly on a connectivity rising edge, must not be
+// redefined while that connection persists, and is discarded on disconnect.
+static bool validateGamepadMetadataTimeline(const InputRecording* recording, const char* playbackFilePath) {
+    int frameCount = recording->playbackFrameCount;
+    repeat(MAX_GAMEPADS, slotIndex) {
+        bool wasConnected = false;
+        bool hasIdentity = false;
+        repeat(frameCount, frameIndex) {
+            const InputFrame* frame = &recording->playbackFrames[frameIndex];
+            if (!frame->hasGamepads) {
+                logError("Missing gamepad channel in frame %d in input recording file '%s'\n", (int) frameIndex, playbackFilePath);
+                return false;
+            }
+            bool connected = (frame->gamepadConnectedMask & ((uint32_t) 1u << slotIndex)) != 0;
+            const InputGamepadMetadata* metadata = findFrameMetadata(frame, (int32_t) slotIndex);
+
+            if (!connected) {
+                if (metadata != nullptr) {
+                    logError("Metadata for disconnected gamepad slot %d in frame %d in input recording file '%s'\n", (int) slotIndex, (int) frameIndex, playbackFilePath);
+                    return false;
+                }
+                hasIdentity = false;
+                wasConnected = false;
+                continue;
+            }
+
+            if (!wasConnected && metadata == nullptr) {
+                logError("Missing connection metadata for gamepad slot %d in frame %d in input recording file '%s'\n", (int) slotIndex, (int) frameIndex, playbackFilePath);
+                return false;
+            }
+            if (wasConnected && metadata != nullptr) {
+                logError("Redefinition of immutable gamepad metadata for slot %d in frame %d in input recording file '%s'\n", (int) slotIndex, (int) frameIndex, playbackFilePath);
+                return false;
+            }
+            if (metadata != nullptr) hasIdentity = true;
+            if (!hasIdentity) {
+                logError("Missing inherited gamepad metadata for slot %d in frame %d in input recording file '%s'\n", (int) slotIndex, (int) frameIndex, playbackFilePath);
+                return false;
+            }
+            wasConnected = true;
+        }
+    }
+    return true;
+}
+
 InputRecording* InputRecording_createRecorder(const char* filePath) {
     InputRecording* rec = (InputRecording *)safeCalloc(1, sizeof(InputRecording));
     rec->isRecording = true;
@@ -397,30 +743,44 @@ InputRecording* InputRecording_createRecorder(const char* filePath) {
     return rec;
 }
 
-InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath) {
-    // Read the file contents
+InputRecording* InputRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath) {
+    JsonValue* root = nullptr;
+    InputRecording* rec = nullptr;
+    bool* seenFrames = nullptr;
+
     FILE* f = fopen(playbackFilePath, "rb");
     if (f == nullptr) {
         logError("Could not open input recording file '%s'\n", playbackFilePath);
-        exit(1);
+        return nullptr;
     }
 
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        logError("Could not seek input recording file '%s'\n", playbackFilePath);
+        fclose(f);
+        return nullptr;
+    }
     long fileSize = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fileSize < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        logError("Could not measure input recording file '%s'\n", playbackFilePath);
+        fclose(f);
+        return nullptr;
+    }
 
-    char* contents = (char *)safeMalloc(fileSize + 1);
-    safeFread(contents, fileSize, f, playbackFilePath);
-    contents[fileSize] = '\0';
+    char* contents = (char *)safeMalloc((size_t) fileSize + 1);
+    size_t bytesRead = fread(contents, 1, (size_t) fileSize, f);
     fclose(f);
+    if (bytesRead != (size_t) fileSize) {
+        logError("Could not read input recording file '%s'\n", playbackFilePath);
+        free(contents);
+        return nullptr;
+    }
+    contents[fileSize] = '\0';
 
-    // Parse JSON
-    JsonValue* root = JsonReader_parse(contents);
+    root = JsonReader_parse(contents);
     free(contents);
-
     if (root == nullptr || !JsonReader_isObject(root)) {
         logError("Invalid JSON in input recording file '%s'\n", playbackFilePath);
-        exit(1);
+        goto fail;
     }
 
     // v1 files are the original bare object keyed by frame number. v2 files
@@ -429,53 +789,93 @@ InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const 
     JsonValue* framesRoot = root;
     JsonValue* versionValue = JsonReader_getJsonValueByKey(root, "version");
     if (JsonReader_isNumber(versionValue)) {
-        formatVersion = (int32_t) JsonReader_getInt(versionValue);
+        double versionNumber = JsonReader_getDouble(versionValue);
         framesRoot = JsonReader_getJsonValueByKey(root, "frames");
-        if (formatVersion != INPUT_RECORDING_FORMAT_V2 || !JsonReader_isObject(framesRoot)) {
-            logError("Unsupported input recording format version %d in '%s'\n", formatVersion, playbackFilePath);
-            JsonReader_free(root);
-            exit(1);
+        if (versionNumber != (double) INPUT_RECORDING_FORMAT_V2 || !JsonReader_isObject(framesRoot)) {
+            logError("Unsupported input recording format version %.17g in '%s'\n", versionNumber, playbackFilePath);
+            goto fail;
         }
+        formatVersion = INPUT_RECORDING_FORMAT_V2;
+
+        static const char* const containerKeys[] = {"version", "frames"};
+        if (!validateObjectKeys(root, containerKeys, 2, "input recording container")) goto fail;
     }
 
-    // Find the highest frame number to determine array size
+    // Validate canonical decimal frame keys before sizing the playback array.
+    // This rejects signs, whitespace, leading zeroes, trailing junk, overflow,
+    // negative values, and non-numeric keys instead of letting strtol partially
+    // parse them into plausible frame indices.
     int objectLen = JsonReader_objectLength(framesRoot);
     int32_t maxFrame = -1;
+    const char** canonicalKeys = nullptr;
+    if (objectLen > 0) canonicalKeys = (const char**) safeMalloc((size_t) objectLen * sizeof(const char*));
     repeat(objectLen, i) {
         const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
-        int32_t frameNum = (int32_t) strtol(key, nullptr, 10);
+        int32_t frameNum = 0;
+        if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNum)) {
+            logError("Invalid non-canonical frame key '%s' in input recording file '%s'\n", key != nullptr ? key : "(null)", playbackFilePath);
+            free(canonicalKeys);
+            goto fail;
+        }
+        canonicalKeys[i] = key;
         if (frameNum > maxFrame) maxFrame = frameNum;
     }
 
-    InputRecording* rec = (InputRecording *)safeCalloc(1, sizeof(InputRecording));
+    // Canonical decimal integer keys make duplicates exact string duplicates.
+    // Detect them before the v2 density check so the failure is diagnosed as a
+    // duplicate rather than as a cardinality mismatch. Sorting avoids a huge
+    // allocation indexed by a corrupt sparse frame number.
+    if (objectLen > 1) {
+        qsort(canonicalKeys, (size_t) objectLen, sizeof(const char*), compareCanonicalKeys);
+        for (int i = 1; i < objectLen; i++) {
+            if (strcmp(canonicalKeys[i - 1], canonicalKeys[i]) == 0) {
+                logError("Duplicate frame key '%s' in input recording file '%s'\n", canonicalKeys[i], playbackFilePath);
+                free(canonicalKeys);
+                goto fail;
+            }
+        }
+    }
+    free(canonicalKeys);
+
+    // v2 writers emit one dense record per stepped frame. Requiring exact
+    // contiguous coverage before allocation also prevents a corrupt sparse
+    // huge frame key from sizing an enormous mostly-empty playback array.
+    if (formatVersion == INPUT_RECORDING_FORMAT_V2 && objectLen != maxFrame + 1) {
+        logError("Invalid sparse v2 frame map in '%s' (%d keys, highest frame %d)\n", playbackFilePath, objectLen, maxFrame);
+        goto fail;
+    }
+
+    rec = (InputRecording *)safeCalloc(1, sizeof(InputRecording));
     rec->isPlayback = true;
     rec->playbackFrameCount = maxFrame + 1;
     rec->playbackFormatVersion = formatVersion;
 
-    // If a record path was provided, also enable recording
     if (recordFilePath != nullptr) {
         rec->isRecording = true;
         rec->recordFilePath = recordFilePath;
     }
 
-    // Allocate playbackFrames array
-    rec->playbackFrames = (InputFrame *)safeCalloc(rec->playbackFrameCount, sizeof(InputFrame));
+    if (rec->playbackFrameCount > 0) {
+        rec->playbackFrames = (InputFrame *)safeCalloc((size_t) rec->playbackFrameCount, sizeof(InputFrame));
+        seenFrames = (bool *)safeCalloc((size_t) rec->playbackFrameCount, sizeof(bool));
+    }
 
     repeat(objectLen, i) {
         const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
         JsonValue* val = JsonReader_getJsonValueByIndex(framesRoot, (int) i);
-        int32_t frameNum = (int32_t) strtol(key, nullptr, 10);
-        if (0 > frameNum) {
-            logError("Invalid negative frame key '%s' in input recording file '%s'\n", key, playbackFilePath);
-            JsonReader_free(root);
-            exit(1);
+        int32_t frameNum = 0;
+        if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNum)) goto fail; // already validated; defensive
+        if (seenFrames[frameNum]) {
+            logError("Duplicate frame key '%s' in input recording file '%s'\n", key, playbackFilePath);
+            goto fail;
         }
+        seenFrames[frameNum] = true;
 
         InputFrame inputFrame = {0};
         if (!InputFrame_parseJson(val, &inputFrame, formatVersion >= INPUT_RECORDING_FORMAT_V2)) {
             logError("Invalid frame object for frame %d in input recording file '%s'\n", frameNum, playbackFilePath);
-            JsonReader_free(root);
-            exit(1);
+            InputFrame_destroy(&inputFrame);
+            goto fail;
         }
 
         rec->playbackFrames[frameNum] = inputFrame;
@@ -483,8 +883,23 @@ InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const 
         if (inputFrame.hasGamepads) rec->playbackHasGamepads = true;
     }
 
+    if (formatVersion == INPUT_RECORDING_FORMAT_V2 && !validateGamepadMetadataTimeline(rec, playbackFilePath)) goto fail;
+
+    free(seenFrames);
     JsonReader_free(root);
     logInfo("InputRecording: Loaded %d frames (format v%d) from '%s'\n", rec->playbackFrameCount, formatVersion, playbackFilePath);
+    return rec;
+
+fail:
+    free(seenFrames);
+    if (root != nullptr) JsonReader_free(root);
+    InputRecording_free(rec);
+    return nullptr;
+}
+
+InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath) {
+    InputRecording* rec = InputRecording_tryCreatePlayer(playbackFilePath, recordFilePath);
+    if (rec == nullptr) exit(1);
     return rec;
 }
 
@@ -527,7 +942,9 @@ void InputRecording_processFrame(InputRecording* recording, Runner* runner, int 
 
     // Recording: snapshot whatever the current input state is (from real input or playback)
     if (recording->isRecording) {
-        InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys);
+        size_t recordedCount = (size_t) arrlen(recording->recordedFrames);
+        const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1] : nullptr;
+        InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, previousFrame, recordedCount == 0);
         arrput(recording->recordedFrames, inputFrame);
     }
 }

@@ -1385,14 +1385,6 @@ int loop(CommandLineArgs args, const char *argv0) {
                     double mx, my;
                     platformGetMousePos(&mx, &my);
                     Runner_updateMousePosition(runner, winW, winH, mx, my);
-                    if (globalInputRecording != nullptr && globalInputRecording->isRecording) {
-                        // Runner_getMouseRoomPosition side-effects the roomX/roomY
-                        // cache recorded by the input layer. Refresh it immediately
-                        // after the cursor mapping so the next frame's recording has
-                        // screen- and room-space coordinates for the same cursor input.
-                        GMLReal recordedRoomX, recordedRoomY;
-                        Runner_getMouseRoomPosition(runner, &recordedRoomX, &recordedRoomY);
-                    }
                 }
 
                 Runner_drawViews(runner, gameW, gameH, debugShowCollisionMasks);
