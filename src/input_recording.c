@@ -925,6 +925,37 @@ void InputRecording_free(InputRecording* recording) {
     free(recording);
 }
 
+void InputLiveStateSnapshot_capture(InputLiveStateSnapshot* snapshot, const Runner* runner) {
+    if (snapshot == nullptr) return;
+    ZERO_STRUCT(*snapshot);
+    if (runner == nullptr) return;
+    if (runner->keyboard != nullptr) {
+        snapshot->keyboard = *runner->keyboard;
+        snapshot->hasKeyboard = true;
+    }
+    if (runner->mouse != nullptr) {
+        snapshot->mouse = *runner->mouse;
+        snapshot->hasMouse = true;
+    }
+    if (runner->gamepads != nullptr) {
+        snapshot->gamepads = *runner->gamepads;
+        snapshot->hasGamepads = true;
+    }
+}
+
+void InputLiveStateSnapshot_restore(const InputLiveStateSnapshot* snapshot, Runner* runner) {
+    if (snapshot == nullptr || runner == nullptr) return;
+    if (snapshot->hasKeyboard && runner->keyboard != nullptr) {
+        *runner->keyboard = snapshot->keyboard;
+    }
+    if (snapshot->hasMouse && runner->mouse != nullptr) {
+        *runner->mouse = snapshot->mouse;
+    }
+    if (snapshot->hasGamepads && runner->gamepads != nullptr) {
+        *runner->gamepads = snapshot->gamepads;
+    }
+}
+
 void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber) {
     if (recording == nullptr || runner == nullptr) return;
 

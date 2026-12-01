@@ -156,6 +156,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"restore-slot", required_argument, nullptr, 1006},
         {"meta-visibility", required_argument, nullptr, 1007},
         {"restore-handshake", required_argument, nullptr, 1008},
+        {"restore-ack-timeout-ms", required_argument, nullptr, 1009},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -187,6 +188,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->exitAtFrame = -1;
     args->restoreSlot = -1;
     args->metaVisibility = META_VISIBILITY_INVISIBLE;
+    args->restoreAckTimeoutMs = 15000;
 #ifdef ENABLE_VM_TRACING
     args->traceBytecodeAfterFrame = 0;
 #endif
@@ -479,6 +481,16 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1008:
                 args->restoreHandshakePath = optarg;
                 break;
+            case 1009: {
+                char* endPtr;
+                long timeout = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || timeout <= 0 || timeout > 3600000L) {
+                    logError("Invalid timeout '%s' for --restore-ack-timeout-ms (expected 1..3600000)\n", optarg);
+                    exit(1);
+                }
+                args->restoreAckTimeoutMs = (int32_t) timeout;
+                break;
+            }
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -605,6 +617,13 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     if (args->restoreSlot >= 0) {
         if (args->playbackInputsPath == nullptr || args->timeLogPath == nullptr) {
             logError("--restore-slot requires --playback-inputs and --time-log\n");
+            exit(1);
+        }
+        // Restore ownership of the sandbox file tree lives in the Python
+        // orchestrator. Without its ready/ack handshake the engine would only
+        // fast-forward memory while silently leaving boot-lineage files live.
+        if (args->restoreHandshakePath == nullptr) {
+            logError("--restore-slot requires --restore-handshake (launch through session.restore)\n");
             exit(1);
         }
     }

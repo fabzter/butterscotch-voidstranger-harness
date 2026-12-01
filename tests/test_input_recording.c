@@ -427,6 +427,53 @@ int main(void) {
         remove(v1Path);
     }
 
+    // Restore fast-forward input shield regression: live platform mutations
+    // (including a debug room-jump key and text input) must be rolled back to
+    // the clean post-beginFrame state before the recorded frame is applied.
+    Runner shielded;
+    initRunner(&shielded);
+    RunnerKeyboard_onKeyDown(shielded.keyboard, 'X');
+    RunnerKeyboard_beginFrame(shielded.keyboard); // X is now a held key, not a fresh edge
+    strcpy(shielded.keyboard->string, "abc");
+    shielded.keyboard->stringLen = 3;
+    shielded.keyboard->lastChar[0] = 'c';
+    shielded.mouse->screenX = 10.0;
+    shielded.mouse->screenY = 20.0;
+
+    InputLiveStateSnapshot liveSnapshot;
+    InputLiveStateSnapshot_capture(&liveSnapshot, &shielded);
+
+    RunnerKeyboard_onKeyDown(shielded.keyboard, VK_PAGEUP);
+    RunnerKeyboard_onCharacter(shielded.keyboard, 'z');
+    RunnerMouse_onButtonDown(shielded.mouse, GML_MB_LEFT);
+    RunnerMouse_onWheel(shielded.mouse, 1.0);
+    shielded.mouse->screenX = 999.0;
+    shielded.gamepads->connectedCount = 1;
+    shielded.gamepads->slots[0].connected = true;
+    shielded.gamepads->slots[0].buttonDown[0] = true;
+    shielded.gamepads->slots[0].buttonPressed[0] = true;
+    shielded.gamepads->slots[0].axisValue[0] = 1.0f;
+    snprintf(shielded.gamepads->slots[0].description, sizeof(shielded.gamepads->slots[0].description), "%s", "live controller");
+
+    InputLiveStateSnapshot_restore(&liveSnapshot, &shielded);
+    CHECK_TRUE(shielded.keyboard->keyDown['X'], "input shield preserves recorded-lineage held key");
+    CHECK_TRUE(!shielded.keyboard->keyPressed['X'], "input shield does not refire preserved held key");
+    CHECK_TRUE(!shielded.keyboard->keyDown[VK_PAGEUP], "input shield erases live debug keyDown");
+    CHECK_TRUE(!shielded.keyboard->keyPressed[VK_PAGEUP], "input shield erases live debug keyPressed");
+    CHECK_TRUE(shielded.keyboard->lastKey == 'X', "input shield restores keyboard lastKey");
+    CHECK_TRUE(shielded.keyboard->lastChar[0] == 'c', "input shield restores keyboard lastChar");
+    CHECK_TRUE(shielded.keyboard->stringLen == 3 && strcmp(shielded.keyboard->string, "abc") == 0,
+        "input shield rolls back live text input");
+    CHECK_TRUE(!shielded.mouse->buttonDown[GML_MB_LEFT - 1], "input shield erases live mouse button");
+    CHECK_TRUE(!shielded.mouse->buttonPressed[GML_MB_LEFT - 1], "input shield erases live mouse press edge");
+    CHECK_TRUE(!shielded.mouse->wheelUp, "input shield erases live mouse wheel edge");
+    CHECK_DOUBLE(10.0, shielded.mouse->screenX, "input shield restores mouse position channel");
+    CHECK_TRUE(shielded.gamepads->connectedCount == 0, "input shield erases live gamepad count");
+    CHECK_TRUE(!shielded.gamepads->slots[0].connected, "input shield erases live gamepad connection");
+    CHECK_TRUE(!shielded.gamepads->slots[0].buttonDown[0], "input shield erases live gamepad button");
+    CHECK_FLOAT(0.0f, shielded.gamepads->slots[0].axisValue[0], "input shield erases live gamepad axis");
+    freeRunner(&shielded);
+
     freeRunner(&source);
     freeRunner(&dest);
 

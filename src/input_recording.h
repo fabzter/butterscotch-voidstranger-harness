@@ -127,6 +127,25 @@ bool InputRecording_isPlaybackActive(InputRecording* recording);
 bool InputRecording_playbackHasMouse(InputRecording* recording);
 bool InputRecording_playbackHasGamepads(InputRecording* recording);
 
+// Restore fast-forward input shield. Platform input is event/poll-driven and
+// keyboard playback itself is transition-only, so merely applying a recorded
+// frame cannot prove that a live key/button pressed through the blank window
+// did not contaminate exact replay. The loop snapshots the post-beginFrame
+// input state before pumping platform events, then restores that snapshot
+// before applying the recorded frame. All three state structs are plain data;
+// copying them neither aliases nor steals platform-owned resources.
+typedef struct InputLiveStateSnapshot {
+    bool hasKeyboard;
+    bool hasMouse;
+    bool hasGamepads;
+    RunnerKeyboardState keyboard;
+    RunnerMouseState mouse;
+    RunnerGamepadState gamepads;
+} InputLiveStateSnapshot;
+
+void InputLiveStateSnapshot_capture(InputLiveStateSnapshot* snapshot, const Runner* runner);
+void InputLiveStateSnapshot_restore(const InputLiveStateSnapshot* snapshot, Runner* runner);
+
 // ===[ Time-environment recording ]===
 
 // One stepped-frame time snapshot. deltaTime_us is the exact frame delta the

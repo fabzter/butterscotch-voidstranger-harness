@@ -134,6 +134,8 @@ typedef struct {
     // "<prefix>.ready" at the exact first unrecorded frame and waits for
     // "<prefix>.ack" before stepping it, so the parent can commit file lineage.
     const char* restoreHandshakePath;
+    // Internal orchestrator budget for the engine-side ack wait, milliseconds.
+    int32_t restoreAckTimeoutMs;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

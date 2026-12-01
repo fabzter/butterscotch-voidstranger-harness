@@ -33,6 +33,7 @@
 #include "ini.h"
 #include "runner.h"
 #include "input_recording.h"
+#include "restore_file_state.h"
 #include "debug_overlay.h"
 #include "default_font/default_font.h"
 #if (defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL) || ((defined(USE_GLFW3) || defined(USE_GLFW2)) && defined(ENABLE_SW_RENDERER))) && \
@@ -421,50 +422,60 @@ static bool restoreFileExists(const char* path) {
     return true;
 }
 
-static bool restoreWriteReadyFile(const char* prefix, int32_t frame, double virtualTimeBaseMs) {
+static bool restoreWriteHandshakeFile(const char* prefix, const char* extension, bool interactive, int32_t frame, double virtualTimeBaseMs) {
     size_t prefixLen = strlen(prefix);
-    size_t readyLen = prefixLen + strlen(".ready") + 1;
-    size_t tempLen = readyLen + strlen(".tmp");
-    char* readyPath = (char*) safeMalloc(readyLen);
+    size_t extensionLen = strlen(extension);
+    size_t finalLen = prefixLen + extensionLen + 1;
+    size_t tempLen = finalLen + strlen(".tmp");
+    char* finalPath = (char*) safeMalloc(finalLen);
     char* tempPath = (char*) safeMalloc(tempLen);
-    snprintf(readyPath, readyLen, "%s.ready", prefix);
-    snprintf(tempPath, tempLen, "%s.ready.tmp", prefix);
+    snprintf(finalPath, finalLen, "%s%s", prefix, extension);
+    snprintf(tempPath, tempLen, "%s%s.tmp", prefix, extension);
 
     FILE* file = fopen(tempPath, "wb");
     bool ok = file != nullptr;
     if (ok) {
-        int written = fprintf(file, "{\"frame\":%d,\"virtual_time_base_ms\":%.17g}\n",
-            (int) frame, virtualTimeBaseMs);
+        int written = fprintf(file, "{\"frame\":%d,\"virtual_time_base_ms\":%.17g,\"interactive\":%s}\n",
+            (int) frame, virtualTimeBaseMs, interactive ? "true" : "false");
         int closeResult = fclose(file);
         if (written < 0 || closeResult != 0) ok = false;
     }
-    if (ok && rename(tempPath, readyPath) != 0) {
+    if (ok && rename(tempPath, finalPath) != 0) {
         // POSIX rename is atomic. Keep a Windows-style fallback for targets
         // whose rename does not replace an existing destination.
-        remove(readyPath);
-        ok = rename(tempPath, readyPath) == 0;
+        remove(finalPath);
+        ok = rename(tempPath, finalPath) == 0;
     }
     if (!ok) remove(tempPath);
-    free(readyPath);
+    free(finalPath);
     free(tempPath);
     return ok;
 }
 
-static bool restoreWaitForAckFile(const char* prefix) {
+static bool restoreWaitForAckFile(const char* prefix, int32_t timeoutMs, Runner* runner) {
     size_t ackLen = strlen(prefix) + strlen(".ack") + 1;
     char* ackPath = (char*) safeMalloc(ackLen);
     snprintf(ackPath, ackLen, "%s.ack", prefix);
 
-    // Ten seconds is generous for the parent's atomic content-store write and
-    // small sandbox replacement, while still failing hard if orchestration died.
-    uint64_t deadline = nowNanos() + 10000000000ULL;
+    // The orchestrator passes its own handshake budget through
+    // --restore-ack-timeout-ms so neither side can outlive the other silently.
+    uint64_t timeoutNs = (uint64_t) timeoutMs * 1000000ULL;
+    uint64_t deadline = nowNanos() + timeoutNs;
     bool ok = false;
     while (nowNanos() < deadline) {
         if (restoreFileExists(ackPath)) {
             ok = true;
             break;
         }
-        if (platformHandleEvents()) {
+        // The sim is still on the recorded side of the boundary while the
+        // parent commits files. Pumping the window must not allow stray live
+        // keys/text/buttons to leak into that lineage; only the close request
+        // itself is honored, then the exact pre-pump input state is restored.
+        InputLiveStateSnapshot ackPumpSnapshot;
+        InputLiveStateSnapshot_capture(&ackPumpSnapshot, runner);
+        bool closeRequested = platformHandleEvents();
+        InputLiveStateSnapshot_restore(&ackPumpSnapshot, runner);
+        if (closeRequested) {
             logError("Restore: window closed while waiting for handback acknowledgement\n");
             break;
         }
@@ -505,15 +516,23 @@ static bool restorePlaybackExhausted(void) {
         && globalTimeRecording != nullptr && globalTimeRecording->isPlayback && globalTimeRecording->playbackEnded;
 }
 
-static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args) {
+static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args, uint64_t* lastFrameStartTime) {
+    uint64_t interactiveBaseTime = 0;
     if (args->restoreHandshakePath != nullptr) {
         double virtualTimeBaseMs = Runner_virtualTimeBase(runner);
-        if (!restoreWriteReadyFile(args->restoreHandshakePath, runner->frameCount, virtualTimeBaseMs)) {
+        if (!restoreWriteHandshakeFile(args->restoreHandshakePath, ".ready", false, runner->frameCount, virtualTimeBaseMs)) {
             logError("Restore: failed to write handback ready file for prefix '%s'\n", args->restoreHandshakePath);
             return false;
         }
-        if (!restoreWaitForAckFile(args->restoreHandshakePath)) return false;
+        if (!restoreWaitForAckFile(args->restoreHandshakePath, args->restoreAckTimeoutMs, runner)) return false;
+        interactiveBaseTime = nowNanos();
     }
+
+    // The parent has atomically exchanged the save tree at this point. Drop
+    // every cached/open view of the pre-restore bytes before any unrecorded
+    // GML step can observe them.
+    Runner_invalidateExternalFileState(runner);
+    logInfo("Restore: invalidated external file state at frame %d\n", runner->frameCount);
 
     restoreFastForwardActive = false;
     Runner_rebaseVirtualTimeRelease(runner);
@@ -528,6 +547,23 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args)
     runner->audioOutputSuppressed = false;
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
         runner->audioSystem->vtable->setMasterGain(runner->audioSystem, runner->requestedMasterGain);
+    }
+
+    if (interactiveBaseTime == 0) interactiveBaseTime = nowNanos();
+    uint64_t interactiveStart = nowNanos();
+    // delta_time is frame-start-to-frame-start. The first interactive frame
+    // starts only after acknowledgement/re-enable, so the parent handshake
+    // pause is explicitly outside its domain rather than being hidden in a
+    // multi-second first delta.
+    runner->deltaTime = (int64_t)(interactiveStart - interactiveBaseTime) / 1000.0;
+    if (lastFrameStartTime != nullptr) *lastFrameStartTime = interactiveStart;
+
+    if (args->restoreHandshakePath != nullptr) {
+        double interactiveVirtualTimeBaseMs = Runner_virtualTimeBase(runner);
+        if (!restoreWriteHandshakeFile(args->restoreHandshakePath, ".interactive", true, runner->frameCount, interactiveVirtualTimeBaseMs)) {
+            logError("Restore: failed to write interactive handback marker for prefix '%s'\n", args->restoreHandshakePath);
+            return false;
+        }
     }
     logInfo("Restore: interactive handback at frame %d (slot %d, meta-visibility %s)\n",
         runner->frameCount, args->restoreSlot,
@@ -1282,14 +1318,25 @@ int loop(CommandLineArgs args, const char *argv0) {
             runner->deltaTime = (int64_t)(frameStartNow - lastFrameStartTime) / 1000.0;
             lastFrameStartTime = frameStartNow;
 
-            // Clear last frame's pressed/released state, then poll new input events
+            // Clear last frame's pressed/released state, then poll new input events.
             RunnerKeyboard_beginFrame(runner->keyboard);
             RunnerGamepad_beginFrame(runner->gamepads);
             RunnerMouse_beginFrame(runner->mouse);
+            // Restore fast-forward must be input-proof, not merely visually
+            // hidden. Platform backends on every supported host pump live
+            // keyboard/mouse/gamepad events before recording playback; because
+            // keyboard playback is transition-only, one live keyDown would
+            // otherwise survive forever and even reach the debug shortcuts.
+            // Snapshot the clean post-beginFrame state and roll back every
+            // live platform mutation before applying the authoritative frame.
+            bool shieldLiveInput = restoreFastForwardActive;
+            InputLiveStateSnapshot liveInputSnapshot;
+            if (shieldLiveInput) InputLiveStateSnapshot_capture(&liveInputSnapshot, runner);
             if (platformHandleEvents()) {
                 shouldWindowClose = true;
                 continue;
             }
+            if (shieldLiveInput) InputLiveStateSnapshot_restore(&liveInputSnapshot, runner);
             
             if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
                 bool isPaused = Runner_isPaused(runner);
@@ -1323,7 +1370,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 TimeRecording_processFrame(globalTimeRecording, runner, recordingFrameNumber);
 
                 if (restoreFastForwardActive && restorePlaybackExhausted()) {
-                    if (!restoreCompleteHandback(runner, &args)) exit(1);
+                    if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime)) exit(1);
                     // The recording ended inside this iteration; because the
                     // draw pipeline stayed simulation-faithful throughout the
                     // fast-forward, only buffer presentation resumes here.

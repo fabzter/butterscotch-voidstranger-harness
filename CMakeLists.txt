@@ -1058,4 +1058,20 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_time_replay PRIVATE m)
     endif()
     add_test(NAME time_replay COMMAND test_time_replay)
+
+    add_executable(test_restore_file_state
+        tests/test_restore_file_state.c
+        src/restore_file_state.c
+        src/ini.c
+        src/log.c
+        src/stb_ds.c
+    )
+    target_include_directories(test_restore_file_state PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_restore_file_state PRIVATE m)
+    endif()
+    add_test(NAME restore_file_state COMMAND test_restore_file_state)
 endif()
