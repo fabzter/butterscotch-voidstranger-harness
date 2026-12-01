@@ -1019,6 +1019,10 @@ int loop(CommandLineArgs args, const char *argv0) {
         } else if (args.recordInputsPath != nullptr) {
             globalInputRecording = InputRecording_createRecorder(args.recordInputsPath);
         }
+        if (args.timeLogPath != nullptr && args.playbackInputsPath == nullptr && args.recordInputsPath == nullptr) {
+            logError("--time-log requires --record-inputs and/or --playback-inputs\n");
+            exit(1);
+        }
         if (args.timeLogPath != nullptr) {
             bool canPlaybackInputs = args.playbackInputsPath != nullptr;
             bool timeLogExists = false;
@@ -1049,6 +1053,14 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // falling back to wall time on later runs.
                 globalTimeRecording = TimeRecording_createRecorder(args.timeLogPath);
             }
+        }
+        if (globalInputRecording != nullptr && globalTimeRecording != nullptr &&
+            globalInputRecording->isPlayback && globalTimeRecording->isPlayback &&
+            args.recordInputsPath == nullptr &&
+            globalInputRecording->playbackFrameCount != globalTimeRecording->playbackFrameCount) {
+            logError("Input/time recording frame-count mismatch: input has %d frames, time has %d frames\n",
+                globalInputRecording->playbackFrameCount, globalTimeRecording->playbackFrameCount);
+            exit(1);
         }
         if (globalInputRecording != nullptr) {
             globalInputRecording->filterDebugKeys = args.debug;
@@ -1094,8 +1106,13 @@ int loop(CommandLineArgs args, const char *argv0) {
         hmputs(previousSignalActions, p2);
 #endif
 
-        // Initialize the first room and fire Game Start / Room Start events
+        // Initialize the first room and fire Game Start / Room Start events.
+        // Time playback must own the environment before global init scripts and
+        // Game/Room Start execute: obj_game creates and randomizes during this
+        // phase, outside stepped frame zero.
+        TimeRecording_prepareInit(globalTimeRecording, runner);
         Runner_initFirstRoom(runner);
+        TimeRecording_finishInit(globalTimeRecording, runner);
 
         // Main loop
         bool debugShowCollisionMasks = false;
@@ -1566,6 +1583,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                 platformSleepUntil(nextFrameTime);
             }
             lastFrameTime = nowNanos();
+
+            // Randomize can occur anywhere in the full frame iteration: Step,
+            // Draw, room-transition creation events, or pending-room handling.
+            // Attribute all entropy through the end of the iteration to the
+            // frame that the sim just executed, rather than only to Runner_step.
+            TimeRecording_finishFrame(globalTimeRecording, runner);
         }
 
         saveInputRecording();

@@ -809,6 +809,12 @@ struct Runner {
     uint64_t virtualTimeReleaseMonotonicNanos;
     AudioTrackPosition* virtualAudioPositions; // stb_ds array, owned
     bool virtualAudioPositionsActive;
+    uint32_t* virtualRandomizeSeeds; // stb_ds array, owned; ordered entropy events for the locked frame/init phase
+    int32_t virtualRandomizeSeedCursor;
+    uint32_t* observedRandomizeSeeds; // stb_ds array, owned; actual seeds chosen while recording this phase/frame
+    bool timeEventRecordingEnabled;
+    bool virtualFpsWarningEmitted;
+    bool virtualFpsRealWarningEmitted;
     // Runtime override for the active game speed. 0 means "unset" and the loop falls back to the room/default FPS.
     GMLReal gameSpeedOverride;
     // Current frame rate (capped at room speed)
@@ -1054,10 +1060,22 @@ double Runner_virtualTimeBase(const Runner* runner);
 // Playback-side virtual-time mutation helpers. These are engine-internal but
 // non-static so the recording layer and builtins share one coherent model.
 void Runner_setVirtualTimeEnvironment(Runner* runner, double deltaTimeUs, double osTimeMs,
-    const AudioTrackPosition* positions, size_t positionCount);
+    uint64_t sessionTimeNanos, const AudioTrackPosition* positions, size_t positionCount,
+    const uint32_t* randomizeSeeds, size_t randomizeSeedCount);
 void Runner_releaseVirtualTimeFrame(Runner* runner);
 bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds);
+bool Runner_virtualAudioIsPlaying(const Runner* runner, int32_t soundOrInstance, bool* outPlaying);
 void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float positionSeconds);
+void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds);
+void Runner_virtualAudioSetPlaying(Runner* runner, int32_t soundOrInstance, bool playing);
+void Runner_virtualAudioSetAllPlaying(Runner* runner, bool playing);
+void Runner_virtualAudioStop(Runner* runner, int32_t soundOrInstance);
+void Runner_virtualAudioStopAll(Runner* runner);
+bool Runner_consumeVirtualRandomizeSeed(Runner* runner, uint32_t* outSeed);
+void Runner_noteRandomizeSeed(Runner* runner, uint32_t seed);
+void Runner_clearObservedRandomizeSeeds(Runner* runner);
+double Runner_currentTimeMs(const Runner* runner);
+double Runner_getTimerUs(const Runner* runner);
 void Runner_clearVirtualTimeState(Runner* runner);
 
 static inline GMLReal Runner_getEffectiveGameSpeed(Runner* runner) {

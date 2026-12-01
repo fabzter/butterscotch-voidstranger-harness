@@ -20,7 +20,8 @@ typedef struct Runner Runner;
 #define INPUT_RECORDING_FORMAT_CURRENT INPUT_RECORDING_FORMAT_V2
 
 #define TIME_RECORDING_FORMAT_V1 1
-#define TIME_RECORDING_FORMAT_CURRENT TIME_RECORDING_FORMAT_V1
+#define TIME_RECORDING_FORMAT_V2 2
+#define TIME_RECORDING_FORMAT_CURRENT TIME_RECORDING_FORMAT_V2
 
 // One stepped-frame input snapshot. Keyboard data is transition-based for
 // compatibility with the original recording format; mouse and gamepad data
@@ -136,7 +137,9 @@ bool InputRecording_playbackHasGamepads(InputRecording* recording);
 typedef struct TimeFrame {
     double deltaTimeUs;
     double osTimeMs;
+    uint64_t sessionTimeNs;
     AudioTrackPosition* audioTrackPositions; // stb_ds array
+    uint32_t* randomizeSeeds; // stb_ds array, ordered entropy events in this phase/frame
 } TimeFrame;
 
 typedef struct TimeRecording {
@@ -145,6 +148,10 @@ typedef struct TimeRecording {
     bool playbackEnded;
     const char* recordFilePath;
 
+    TimeFrame recordedInitFrame;
+    bool hasRecordedInitFrame;
+    TimeFrame playbackInitFrame;
+    bool hasPlaybackInitFrame;
     TimeFrame* recordedFrames; // stb_ds array
     TimeFrame* playbackFrames; // calloc'd dense array
     int32_t playbackFrameCount;
@@ -154,7 +161,10 @@ TimeRecording* TimeRecording_createRecorder(const char* filePath);
 TimeRecording* TimeRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath);
 TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath);
 void TimeRecording_free(TimeRecording* recording);
+void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner);
+void TimeRecording_finishInit(TimeRecording* recording, Runner* runner);
 void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber);
+void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner);
 bool TimeRecording_save(TimeRecording* recording);
 bool TimeRecording_isPlaybackActive(TimeRecording* recording);
 

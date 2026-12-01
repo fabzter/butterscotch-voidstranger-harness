@@ -1111,7 +1111,7 @@ RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVar
             }
         }
         case BUILTIN_VAR_CURRENT_TIME:
-            return RValue_makeReal((int64_t) Runner_sessionTimeNanos(runner) / 1000000.0);
+            return RValue_makeReal(Runner_currentTimeMs(runner));
 
         // Arguments
         case BUILTIN_VAR_ARGUMENT_COUNT:
@@ -1314,8 +1314,16 @@ RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVar
             return RValue_makeReal((GMLReal) INSTANCE_NOONE);
         }
         case BUILTIN_VAR_FPS:
+            if (runner->virtualTimeEnabled && !runner->virtualFpsWarningEmitted) {
+                runner->virtualFpsWarningEmitted = true;
+                logWarn("TimeReplay: game logic read fps during playback; fps is outside the deterministic replay surface\n");
+            }
             return RValue_makeReal(runner->fps);
         case BUILTIN_VAR_FPS_REAL:
+            if (runner->virtualTimeEnabled && !runner->virtualFpsRealWarningEmitted) {
+                runner->virtualFpsRealWarningEmitted = true;
+                logWarn("TimeReplay: game logic read fps_real during playback; fps_real is outside the deterministic replay surface\n");
+            }
             return RValue_makeReal(runner->fpsReal);
         case BUILTIN_VAR_DEBUG_MODE:
             return RValue_makeBool(false);
@@ -3624,10 +3632,14 @@ static RValue builtin_randomize(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE
      * is used as the source. we divide by 1000 to improve entropy on such systems.
      * 2654435761u = Knuth's multiplier.
      */
-    uint64_t seedTimeNanos = ctx->runner->virtualTimeEnabled
-        ? Runner_sessionTimeNanos(ctx->runner)
-        : nowNanos();
-    uint32_t seed = (uint32_t)(seedTimeNanos / 1000) * 2654435761u;
+    uint32_t seed = 0;
+    if (!Runner_consumeVirtualRandomizeSeed(ctx->runner, &seed)) {
+        uint64_t seedTimeNanos = ctx->runner->virtualTimeEnabled
+            ? Runner_sessionTimeNanos(ctx->runner)
+            : nowNanos();
+        seed = (uint32_t)(seedTimeNanos / 1000) * 2654435761u;
+    }
+    Runner_noteRandomizeSeed(ctx->runner, seed);
     Random_setSeed(&ctx->runner->random, seed);
     return RValue_makeReal((GMLReal) seed);
 }
@@ -8842,6 +8854,7 @@ static RValue builtin_audio_play_sound_at(VMContext* ctx, RValue* args, int32_t 
     bool loop = args[7].type != RVALUE_UNDEFINED && RValue_toBool(args[7]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, priority, loop);
     if (instanceId < 0) return RValue_makeReal(-1);
+    Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
 
     GMLReal x = args[1].type != RVALUE_UNDEFINED ? RValue_toReal(args[1]) : 0;
     GMLReal y = args[2].type != RVALUE_UNDEFINED ? RValue_toReal(args[2]) : 0;
@@ -8883,6 +8896,7 @@ static RValue builtin_audio_play_sound_on(VMContext* ctx, RValue* args, int32_t 
     int32_t soundIndex = RValue_toInt32(args[1]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, RValue_toInt32(args[3]), RValue_toBool(args[2]));
     if (instanceId < 0) return RValue_makeReal(-1);
+    Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
 
     arrput(emitter->voices, instanceId);
     audio->vtable->setSoundSpatial(audio, instanceId, (float)emitter->x, (float)emitter->y, (float)emitter->z,
@@ -8914,6 +8928,7 @@ static RValue builtin_sound_play(VMContext* ctx, RValue* args, MAYBE_UNUSED int3
 
     int32_t soundIndex = RValue_toInt32(args[0]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, 10, false);
+    if (instanceId >= 0) Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
     return RValue_makeReal((GMLReal) instanceId);
 }
 
@@ -8948,6 +8963,7 @@ static RValue builtin_sound_loop(VMContext* ctx, RValue* args, MAYBE_UNUSED int3
 
     int32_t soundIndex = RValue_toInt32(args[0]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, 10, true);
+    if (instanceId >= 0) Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
     return RValue_makeReal((GMLReal) instanceId);
 }
 
@@ -8976,6 +8992,7 @@ static RValue builtin_audio_play_sound(VMContext* ctx, RValue* args, MAYBE_UNUSE
     int32_t priority = RValue_toInt32(args[1]);
     bool loop = RValue_toBool(args[2]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, priority, loop);
+    if (instanceId >= 0) Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
     return RValue_makeReal((GMLReal) instanceId);
 }
 
@@ -8990,6 +9007,7 @@ static RValue builtin_action_sound(VMContext* ctx, RValue* args, MAYBE_UNUSED in
     int32_t soundIndex = RValue_toInt32(args[0]);
     bool loop = RValue_toBool(args[1]);
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, 10, loop);
+    if (instanceId >= 0) Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
     return RValue_makeReal((GMLReal) instanceId);
 }
 
@@ -8997,6 +9015,7 @@ static RValue builtin_audio_stop_sound(VMContext* ctx, RValue* args, MAYBE_UNUSE
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     int32_t soundOrInstance = RValue_toInt32(args[0]);
+    Runner_virtualAudioStop(ctx->runner, soundOrInstance);
     audio->vtable->stopSound(audio, soundOrInstance);
     return RValue_makeUndefined();
 }
@@ -9005,23 +9024,32 @@ static RValue builtin_audio_stop_all(VMContext* ctx, MAYBE_UNUSED RValue* args, 
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     Runner* runner = ctx->runner;
+    Runner_virtualAudioStopAll(runner);
     audio->vtable->stopAll(audio);
     runner->lastMusicInstance = -1;
     return RValue_makeUndefined();
 }
 
 static RValue builtin_audio_is_playing(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    int32_t soundOrInstance = RValue_toInt32(args[0]);
+    bool virtualPlaying = false;
+    if (Runner_virtualAudioIsPlaying(ctx->runner, soundOrInstance, &virtualPlaying)) {
+        return RValue_makeBool(virtualPlaying);
+    }
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeBool(false);
-    int32_t soundOrInstance = RValue_toInt32(args[0]);
     bool playing = audio->vtable->isPlaying(audio, soundOrInstance);
     return RValue_makeBool(playing);
 }
 
 static RValue builtin_audio_is_paused(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    int32_t soundOrInstance = RValue_toInt32(args[0]);
+    bool virtualPlaying = false;
+    if (Runner_virtualAudioIsPlaying(ctx->runner, soundOrInstance, &virtualPlaying)) {
+        return RValue_makeBool(!virtualPlaying);
+    }
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeBool(false);
-    int32_t soundOrInstance = RValue_toInt32(args[0]);
     bool playing = audio->vtable->isPlaying(audio, soundOrInstance);
     return RValue_makeBool(!playing);
 }
@@ -9127,6 +9155,7 @@ static RValue builtin_audio_play_music(VMContext* ctx, RValue* args, MAYBE_UNUSE
     bool loop = RValue_toBool(args[1]);
     Runner* runner = ctx->runner;
     int32_t instanceId = audio->vtable->playSound(audio, soundIndex, 10, loop);
+    if (instanceId >= 0) Runner_virtualAudioVoiceStarted(ctx->runner, instanceId, soundIndex, 0.0f);
     runner->lastMusicInstance = instanceId;
     return RValue_makeReal((GMLReal) instanceId);
 }
@@ -9141,6 +9170,7 @@ static RValue builtin_audio_stop_music(VMContext* ctx, MAYBE_UNUSED RValue* args
     if (audio == nullptr) return RValue_makeUndefined();
     Runner* runner = ctx->runner;
     if (runner->lastMusicInstance >= 0) {
+        Runner_virtualAudioStop(runner, runner->lastMusicInstance);
         audio->vtable->stopSound(audio, runner->lastMusicInstance);
         runner->lastMusicInstance = -1;
     }
@@ -9173,6 +9203,7 @@ static RValue builtin_audio_pause_sound(VMContext* ctx, RValue* args, MAYBE_UNUS
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     int32_t soundOrInstance = RValue_toInt32(args[0]);
+    Runner_virtualAudioSetPlaying(ctx->runner, soundOrInstance, false);
     audio->vtable->pauseSound(audio, soundOrInstance);
     return RValue_makeUndefined();
 }
@@ -9181,6 +9212,7 @@ static RValue builtin_audio_resume_sound(VMContext* ctx, RValue* args, MAYBE_UNU
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     int32_t soundOrInstance = RValue_toInt32(args[0]);
+    Runner_virtualAudioSetPlaying(ctx->runner, soundOrInstance, true);
     audio->vtable->resumeSound(audio, soundOrInstance);
     return RValue_makeUndefined();
 }
@@ -9188,6 +9220,7 @@ static RValue builtin_audio_resume_sound(VMContext* ctx, RValue* args, MAYBE_UNU
 static RValue builtin_audio_pause_all(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
+    Runner_virtualAudioSetAllPlaying(ctx->runner, false);
     audio->vtable->pauseAll(audio);
     return RValue_makeUndefined();
 }
@@ -9195,6 +9228,7 @@ static RValue builtin_audio_pause_all(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED 
 static RValue builtin_audio_resume_all(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
+    Runner_virtualAudioSetAllPlaying(ctx->runner, true);
     audio->vtable->resumeAll(audio);
     return RValue_makeUndefined();
 }
@@ -15722,7 +15756,7 @@ static RValue builtin_position_meeting(VMContext* ctx, RValue* args, int32_t arg
 
 // Misc stubs
 static RValue builtin_get_timer(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    return RValue_makeReal((int64_t) Runner_sessionTimeNanos(ctx->runner) / 1000.0);
+    return RValue_makeReal(Runner_getTimerUs(ctx->runner));
 }
 
 static bool dateGetParts(VMContext* ctx, RValue datetime, struct tm* parts) {

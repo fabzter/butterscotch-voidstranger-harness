@@ -29,6 +29,7 @@ typedef struct {
     int32_t instanceId;
     int32_t soundIndex;
     float positionSeconds;
+    bool playing;
 } AudioTrackPosition;
 
 typedef struct {

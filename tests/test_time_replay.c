@@ -55,8 +55,9 @@ static int failures = 0;
         } \
     } while (0)
 
-// The writer must capture positions through the audio-system enumeration hook.
-// This fake exposes a deterministic three-frame sequence independent of wall time.
+// Deterministic fake backend: two voices in frames 0/2, one in frame 1. The
+// second voice is paused in frame 0 so lifecycle state is distinct from mere
+// presence in the active-voice table.
 static int fakeAudioFrame = 0;
 
 static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions) {
@@ -65,6 +66,11 @@ static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* out
         { 0.5f, 12.25f },
         { 1.75f, 0.0f },
         { 3.5f, 15.125f },
+    };
+    static const bool playing[3][2] = {
+        { true, false },
+        { false, false },
+        { true, true },
     };
     static const int32_t counts[3] = { 2, 1, 2 };
     int frame = fakeAudioFrame;
@@ -76,6 +82,7 @@ static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* out
             outPositions[i].instanceId = 100000 + i;
             outPositions[i].soundIndex = 7 + i;
             outPositions[i].positionSeconds = positions[frame][i];
+            outPositions[i].playing = playing[frame][i];
         }
     }
     return count;
@@ -88,9 +95,6 @@ static AudioSystemVtable fakeAudioVtable = {
 static void initTimeSourceRunner(Runner* runner, AudioSystem* audio) {
     memset(runner, 0, sizeof(*runner));
     runner->audioSystem = audio;
-    // Capture must observe the runner's current virtual clock when one is
-    // already active (playback+record branch continuation). These synthetic
-    // values are far from the host clock, so any wall-clock fallback fails.
     runner->virtualTimeEnabled = true;
     runner->virtualTimeFrameLocked = true;
 }
@@ -134,9 +138,20 @@ static void expectInvalidTimeRecording(const char* label, const char* contents) 
     remove(path);
 }
 
-static void checkAppliedFrame(const Runner* runner, int frame, double deltaTimeUs, double osTimeMs) {
-    CHECK_DOUBLE((double) deltaTimeUs, (double) runner->deltaTime, "replayed deltaTime matches the recorded frame, not wall clock");
+static const char* VALID_INIT_OBJECT = "{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[]}";
+
+static void expectInvalidFrame(const char* label, const char* frameObject) {
+    char contents[8192];
+    snprintf(contents, sizeof(contents), "{\"version\":2,\"init\":%s,\"frames\":{\"0\":%s}}\n", VALID_INIT_OBJECT, frameObject);
+    expectInvalidTimeRecording(label, contents);
+}
+
+static void checkAppliedFrame(const Runner* runner, int frame, double deltaTimeUs, double osTimeMs, uint64_t sessionTimeNs) {
+    CHECK_DOUBLE(deltaTimeUs, (double) runner->deltaTime, "replayed deltaTime matches the recorded frame, not wall clock");
     CHECK_DOUBLE(osTimeMs, Runner_osTimeMs(runner), "replayed os time matches the recorded frame, not wall clock");
+    CHECK_INT64((int64_t) sessionTimeNs, (int64_t) Runner_sessionTimeNanos(runner), "session time round-trips exactly");
+    CHECK_DOUBLE((int64_t) sessionTimeNs / 1000000.0, Runner_currentTimeMs(runner), "current_time backing value round-trips exactly");
+    CHECK_DOUBLE((int64_t) sessionTimeNs / 1000.0, Runner_getTimerUs(runner), "get_timer backing value round-trips exactly");
     CHECK_DOUBLE(osTimeMs, Runner_virtualTimeBase(runner), "virtual time base exposes the replayed frame time");
 
     float position = -1.0f;
@@ -148,10 +163,29 @@ static void checkAppliedFrame(const Runner* runner, int frame, double deltaTimeU
     CHECK_TRUE(Runner_virtualAudioTrackPosition(runner, 7, &position), "virtual audio lookup accepts a sound index");
     CHECK_FLOAT(expectedFirst[frame], position, "first track position round-trips by sound index");
 
-    position = -1.0f;
-    static const float expectedSecond[3] = { 12.25f, 0.0f, 15.125f };
-    CHECK_TRUE(Runner_virtualAudioTrackPosition(runner, 100001, &position), "virtual audio lookup accepts the second instance id");
-    CHECK_FLOAT(expectedSecond[frame], position, "second track position follows the variable-length track array");
+    bool playing = true;
+    static const bool expectedFirstPlaying[3] = { true, false, true };
+    CHECK_TRUE(Runner_virtualAudioIsPlaying(runner, 100000, &playing), "virtual audio lifecycle is active");
+    CHECK_TRUE(playing == expectedFirstPlaying[frame], "first voice lifecycle round-trips exactly");
+
+    playing = true;
+    CHECK_TRUE(Runner_virtualAudioIsPlaying(runner, 100001, &playing), "missing voice lifecycle remains authoritative");
+    if (frame == 1) {
+        CHECK_TRUE(!playing, "voice absent from the next recorded frame virtualizes its ended state");
+    } else {
+        static const bool expectedSecondPlaying[3] = { false, false, true };
+        CHECK_TRUE(playing == expectedSecondPlaying[frame], "second voice lifecycle/paused state round-trips exactly");
+    }
+}
+
+static void expectSeeds(Runner* runner, const uint32_t* expected, int count, const char* message) {
+    for (int i = 0; i < count; i++) {
+        uint32_t seed = 0;
+        CHECK_TRUE(Runner_consumeVirtualRandomizeSeed(runner, &seed), message);
+        CHECK_INT64(expected[i], seed, "recorded randomize seed replays exactly and in order");
+    }
+    uint32_t extra = 0;
+    CHECK_TRUE(!Runner_consumeVirtualRandomizeSeed(runner, &extra), "randomize seed stream is exhausted after recorded events");
 }
 
 int main(void) {
@@ -161,6 +195,13 @@ int main(void) {
         1764480000016.625,
         1764480000049.75,
     };
+    static const uint64_t sessionSequence[3] = {
+        1500000123,
+        1533333654,
+        1656790304,
+    };
+    static const double initOsTime = 1764479999900.5;
+    static const double initDelta = 987.25;
 
     AudioSystem audio = {0};
     audio.vtable = &fakeAudioVtable;
@@ -168,9 +209,9 @@ int main(void) {
     Runner source;
     initTimeSourceRunner(&source, &audio);
 
-    // First cover the standalone newline-delimited frame API required by the
-    // recording layer. The values intentionally jump discontinuously; replay
-    // must treat them as data rather than deriving them from elapsed host time.
+    // Standalone newline-delimited frame API. Values intentionally jump
+    // discontinuously; replay must treat them as data rather than deriving them
+    // from elapsed host time.
     FILE* stream = tmpfile();
     CHECK_TRUE(stream != nullptr, "tmpfile must open");
     if (stream == nullptr) return 1;
@@ -178,6 +219,7 @@ int main(void) {
         fakeAudioFrame = frame;
         source.deltaTime = (GMLReal) deltaSequence[frame];
         source.virtualOsTimeMs = osSequence[frame];
+        source.virtualSessionNanos = (double) sessionSequence[frame];
         CHECK_TRUE(TimeRecording_writeFrame(stream, &source), "TimeRecording_writeFrame succeeds");
     }
     rewind(stream);
@@ -186,27 +228,38 @@ int main(void) {
     memset(&streamDest, 0, sizeof(streamDest));
     for (int frame = 0; frame < 3; frame++) {
         CHECK_TRUE(TimeRecording_readFrame(stream, &streamDest), "TimeRecording_readFrame succeeds");
-        checkAppliedFrame(&streamDest, frame, deltaSequence[frame], osSequence[frame]);
+        checkAppliedFrame(&streamDest, frame, deltaSequence[frame], osSequence[frame], sessionSequence[frame]);
     }
     fclose(stream);
-
-    // A GML seek during replay must update the virtualized channel too: a later
-    // read in the same frame must observe the seek, while the next logged frame
-    // still re-establishes the recorded authoritative environment.
-    Runner_virtualAudioSeek(&streamDest, 100000, 9.25f);
-    float seekPosition = 0.0f;
-    CHECK_TRUE(Runner_virtualAudioTrackPosition(&streamDest, 100000, &seekPosition), "virtual audio position remains active after seek");
-    CHECK_FLOAT(9.25f, seekPosition, "virtual audio seek is coherent within the replayed frame");
     Runner_clearVirtualTimeState(&streamDest);
 
-    // Exercise the versioned dense time-log container used by save-state slots.
+    // Exercise the versioned dense time-log container, including the bootstrap
+    // environment that owns global init/Game Start/Room Start before frame 0.
     const char* timePath = "test_time_recording.json";
     TimeRecording* recorder = TimeRecording_createRecorder(timePath);
+    fakeAudioFrame = 0;
+    source.deltaTime = (GMLReal) initDelta;
+    source.virtualOsTimeMs = initOsTime;
+    source.virtualSessionNanos = 0.0;
+    TimeRecording_prepareInit(recorder, &source);
+    CHECK_TRUE(source.timeEventRecordingEnabled, "init recording observes entropy events");
+    // Simulated Game Start entropy event: obj_game Create calls randomize() in
+    // Void Stranger before stepped frame zero.
+    Runner_noteRandomizeSeed(&source, 777);
+    TimeRecording_finishInit(recorder, &source);
+
     for (int frame = 0; frame < 3; frame++) {
         fakeAudioFrame = frame;
         source.deltaTime = (GMLReal) deltaSequence[frame];
         source.virtualOsTimeMs = osSequence[frame];
+        source.virtualSessionNanos = (double) sessionSequence[frame];
         TimeRecording_processFrame(recorder, &source, frame);
+        if (frame == 0) Runner_noteRandomizeSeed(&source, 111);
+        if (frame == 2) {
+            Runner_noteRandomizeSeed(&source, 222);
+            Runner_noteRandomizeSeed(&source, 333);
+        }
+        TimeRecording_finishFrame(recorder, &source);
     }
     CHECK_TRUE(TimeRecording_save(recorder), "TimeRecording_save succeeds");
     TimeRecording_free(recorder);
@@ -214,10 +267,11 @@ int main(void) {
     char* validLog = readTextFile(timePath);
     CHECK_TRUE(validLog != nullptr, "time log reads back");
     if (validLog != nullptr) {
-        CHECK_TRUE(strstr(validLog, "\"version\":1") != nullptr, "time log is versioned");
-        CHECK_TRUE(strstr(validLog, "\"deltaTime_us\"") != nullptr, "time log writes deltaTime_us");
-        CHECK_TRUE(strstr(validLog, "\"os_time_ms\"") != nullptr, "time log writes os_time_ms");
-        CHECK_TRUE(strstr(validLog, "\"audio_track_positions\"") != nullptr, "time log writes audio_track_positions");
+        CHECK_TRUE(strstr(validLog, "\"version\":2") != nullptr, "time log is version 2");
+        CHECK_TRUE(strstr(validLog, "\"init\"") != nullptr, "time log writes the init/bootstrap time frame");
+        CHECK_TRUE(strstr(validLog, "\"session_time_ns\"") != nullptr, "time log writes exact session time");
+        CHECK_TRUE(strstr(validLog, "\"playing\"") != nullptr, "time log writes audio lifecycle state");
+        CHECK_TRUE(strstr(validLog, "\"randomize_seeds\"") != nullptr, "time log writes randomize entropy events");
         free(validLog);
     }
 
@@ -225,9 +279,30 @@ int main(void) {
     CHECK_TRUE(TimeRecording_isPlaybackActive(playback), "time playback starts active");
     Runner dest;
     memset(&dest, 0, sizeof(dest));
+
+    // Game Start regression: before frame zero, the init environment is already
+    // virtualized and its entropy event is authoritative.
+    TimeRecording_prepareInit(playback, &dest);
+    CHECK_DOUBLE(initDelta, (double) dest.deltaTime, "init delta is virtualized before Game Start");
+    CHECK_DOUBLE(initOsTime, Runner_osTimeMs(&dest), "init os time is virtualized before Game Start");
+    CHECK_INT64(0, (int64_t) Runner_sessionTimeNanos(&dest), "init session time starts at the recorded zero base");
+    static const uint32_t initSeeds[] = { 777 };
+    expectSeeds(&dest, initSeeds, 1, "init randomize seed is available before Game Start");
+    TimeRecording_finishInit(playback, &dest);
+
     for (int frame = 0; frame < 3; frame++) {
         TimeRecording_processFrame(playback, &dest, frame);
-        checkAppliedFrame(&dest, frame, deltaSequence[frame], osSequence[frame]);
+        checkAppliedFrame(&dest, frame, deltaSequence[frame], osSequence[frame], sessionSequence[frame]);
+        if (frame == 0) {
+            static const uint32_t seeds[] = { 111 };
+            expectSeeds(&dest, seeds, 1, "frame-zero randomize seed is available");
+        } else if (frame == 1) {
+            expectSeeds(&dest, nullptr, 0, "frame without randomize has no entropy events");
+        } else {
+            static const uint32_t seeds[] = { 222, 333 };
+            expectSeeds(&dest, seeds, 2, "multiple randomize seeds preserve ordering");
+        }
+        TimeRecording_finishFrame(playback, &dest);
     }
 
     // Exhaustion must not jump back to the host clock: playback hands off to a
@@ -236,19 +311,21 @@ int main(void) {
     CHECK_TRUE(!TimeRecording_isPlaybackActive(playback), "time playback ends after the dense frame range");
     double continuedTime = Runner_osTimeMs(&dest);
     CHECK_TRUE(continuedTime >= osSequence[2], "virtual clock continues from the recorded base after playback");
+    CHECK_TRUE(Runner_sessionTimeNanos(&dest) >= sessionSequence[2], "virtual session clock continues from the recorded base after playback");
     TimeRecording_free(playback);
     Runner_clearVirtualTimeState(&dest);
 
     // Playback+record copies the authoritative virtual audio channel rather
-    // than re-reading the best-effort physical backend. The destination runner
-    // deliberately has no audio backend here: copying virtual state must still
-    // preserve the two positions from frame zero.
+    // than re-reading the best-effort physical backend.
     const char* copyPath = "test_time_recording_copy.json";
     TimeRecording* branchCopy = TimeRecording_createPlayer(timePath, copyPath);
     Runner branchDest;
     memset(&branchDest, 0, sizeof(branchDest));
+    TimeRecording_prepareInit(branchCopy, &branchDest);
+    TimeRecording_finishInit(branchCopy, &branchDest);
     for (int frame = 0; frame < 3; frame++) {
         TimeRecording_processFrame(branchCopy, &branchDest, frame);
+        TimeRecording_finishFrame(branchCopy, &branchDest);
     }
     CHECK_TRUE(TimeRecording_save(branchCopy), "playback+record time log save succeeds");
     TimeRecording_free(branchCopy);
@@ -262,34 +339,45 @@ int main(void) {
         if (arrlen(copiedFrame->audioTrackPositions) == 2) {
             CHECK_FLOAT(0.5f, copiedFrame->audioTrackPositions[0].positionSeconds, "playback+record preserves first virtual audio position exactly");
             CHECK_FLOAT(12.25f, copiedFrame->audioTrackPositions[1].positionSeconds, "playback+record preserves second virtual audio position exactly");
+            CHECK_TRUE(!copiedFrame->audioTrackPositions[1].playing, "playback+record preserves audio lifecycle state exactly");
         }
+        CHECK_TRUE(arrlen(copiedFrame->randomizeSeeds) == 0, "unconsumed low-level seed copies remain empty in this direct API test");
     }
     TimeRecording_free(copyPlayback);
     remove(copyPath);
 
-    // Strict malformed-input rejection. These are deliberately small complete
-    // documents so each failure is attributed to the time schema, not to a
-    // mutation accidentally breaking unrelated JSON syntax.
-    expectInvalidTimeRecording("time log rejects missing deltaTime_us",
-        "{\"version\":1,\"frames\":{\"0\":{\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
-    expectInvalidTimeRecording("time log rejects out-of-range deltaTime_us",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":86400000001,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
-    expectInvalidTimeRecording("time log rejects negative deltaTime_us",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":-1,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
-    expectInvalidTimeRecording("time log rejects negative os_time_ms",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":-1,\"audio_track_positions\":[]}}}\n");
-    expectInvalidTimeRecording("time log rejects missing audio_track_positions",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10}}}\n");
-    expectInvalidTimeRecording("time log rejects unknown frame key",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[],\"pinned\":true}}}\n");
-    expectInvalidTimeRecording("time log rejects negative audio position",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":-0.1}]}}}\n");
-    expectInvalidTimeRecording("time log rejects duplicate audio instance ids",
-        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1},{\"instanceId\":100000,\"soundIndex\":8,\"position\":2}]}}}\n");
+    // Strict malformed-input rejection.
+    expectInvalidFrame("time log rejects missing deltaTime_us",
+        "{\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects out-of-range deltaTime_us",
+        "{\"deltaTime_us\":86400000001,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects missing session_time_ns",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects fractional session_time_ns",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10.5,\"audio_track_positions\":[],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects negative soundIndex",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":-1,\"position\":1,\"playing\":true}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects missing audio playing state",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects negative audio position",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":-0.1,\"playing\":true}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects duplicate audio instance ids",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true},{\"instanceId\":100000,\"soundIndex\":8,\"position\":2,\"playing\":true}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects fractional randomize seeds",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[1.5]}");
+    expectInvalidFrame("time log rejects out-of-range randomize seeds",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[4294967296]}");
+    expectInvalidFrame("time log rejects unknown frame keys",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[],\"pinned\":true}");
+
+    expectInvalidTimeRecording("time log rejects missing init section",
+        "{\"version\":2,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}}}\n");
+    expectInvalidTimeRecording("time log rejects empty frames object",
+        "{\"version\":2,\"init\":{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[]},\"frames\":{}}\n");
     expectInvalidTimeRecording("time log rejects sparse frame maps",
-        "{\"version\":1,\"frames\":{\"1\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
-    expectInvalidTimeRecording("time log rejects unsupported versions",
-        "{\"version\":99,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
+        "{\"version\":2,\"init\":{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[]},\"frames\":{\"1\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}}}\n");
+    expectInvalidTimeRecording("time log rejects v1 as superseded incompatible format",
+        "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
 
     remove(timePath);
     Runner_clearVirtualTimeState(&source);

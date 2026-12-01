@@ -1022,6 +1022,7 @@ static int32_t maGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPo
             outPositions[count].instanceId = inst->instanceId;
             outPositions[count].soundIndex = inst->soundIndex;
             outPositions[count].positionSeconds = maSoundTrackPosition(ma, inst);
+            outPositions[count].playing = isInstancePlaying(inst);
         }
         count++;
     }
