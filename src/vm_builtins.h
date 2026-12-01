@@ -291,5 +291,10 @@ bool VMBuiltins_isInstanceScopedBuiltinVar(int16_t builtinVarId);
 void VMBuiltins_checkIfBuiltinVarTableIsSorted(void);
 RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVarId, const char* name, int32_t arrayIndex);
 void VMBuiltins_setVariable(VMContext* ctx, Instance* inst, int16_t builtinVarId, const char* name, RValue val, int32_t arrayIndex);
+// Test-only helper that performs a real ini_open/ini_read_string/ini_close
+// sequence through the interactive runner's real INI state and filesystem.
+// The returned string is heap-owned by the caller. Used by restore integration
+// tests to prove post-handback file bytes are observed by engine code.
+char* VMBuiltins_testProbeIniReadString(struct Runner* runner, const char* path, const char* section, const char* key);
 
 #endif /* _BS_VM_BUILTINS_H_ */

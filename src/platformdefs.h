@@ -136,6 +136,16 @@ typedef struct {
     const char* restoreHandshakePath;
     // Internal orchestrator budget for the engine-side ack wait, milliseconds.
     int32_t restoreAckTimeoutMs;
+    // Test-only post-handback probes. They are valid only together with
+    // --restore-slot and exist so integration tests can prove that the live
+    // interactive engine (not the Python orchestrator) observes restored file
+    // bytes and responds to post-handback input. All null/negative means off.
+    const char* testRestoreIniProbeFile;
+    const char* testRestoreIniProbeSection;
+    const char* testRestoreIniProbeKey;
+    int32_t testPostHandbackInputKey;
+    int32_t testPostHandbackInputStartFrame;
+    int32_t testPostHandbackInputHoldFrames;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

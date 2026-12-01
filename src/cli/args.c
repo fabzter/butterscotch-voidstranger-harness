@@ -157,6 +157,12 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"meta-visibility", required_argument, nullptr, 1007},
         {"restore-handshake", required_argument, nullptr, 1008},
         {"restore-ack-timeout-ms", required_argument, nullptr, 1009},
+        {"test-restore-ini-probe-file", required_argument, nullptr, 1010},
+        {"test-restore-ini-probe-section", required_argument, nullptr, 1011},
+        {"test-restore-ini-probe-key", required_argument, nullptr, 1012},
+        {"test-post-handback-input-key", required_argument, nullptr, 1013},
+        {"test-post-handback-input-start-frame", required_argument, nullptr, 1014},
+        {"test-post-handback-input-hold-frames", required_argument, nullptr, 1015},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -189,6 +195,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->restoreSlot = -1;
     args->metaVisibility = META_VISIBILITY_INVISIBLE;
     args->restoreAckTimeoutMs = 15000;
+    args->testPostHandbackInputKey = -1;
+    args->testPostHandbackInputStartFrame = -1;
+    args->testPostHandbackInputHoldFrames = 0;
 #ifdef ENABLE_VM_TRACING
     args->traceBytecodeAfterFrame = 0;
 #endif
@@ -491,6 +500,45 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 args->restoreAckTimeoutMs = (int32_t) timeout;
                 break;
             }
+            case 1010:
+                args->testRestoreIniProbeFile = optarg;
+                break;
+            case 1011:
+                args->testRestoreIniProbeSection = optarg;
+                break;
+            case 1012:
+                args->testRestoreIniProbeKey = optarg;
+                break;
+            case 1013: {
+                char* endPtr;
+                long key = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || key < 0 || key > 255) {
+                    logError("Invalid key '%s' for --test-post-handback-input-key (expected 0..255)\n", optarg);
+                    exit(1);
+                }
+                args->testPostHandbackInputKey = (int32_t) key;
+                break;
+            }
+            case 1014: {
+                char* endPtr;
+                long frame = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || frame < 0 || frame > 1000000L) {
+                    logError("Invalid frame '%s' for --test-post-handback-input-start-frame (expected 0..1000000)\n", optarg);
+                    exit(1);
+                }
+                args->testPostHandbackInputStartFrame = (int32_t) frame;
+                break;
+            }
+            case 1015: {
+                char* endPtr;
+                long frames = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || frames <= 0 || frames > 1000000L) {
+                    logError("Invalid frame count '%s' for --test-post-handback-input-hold-frames (expected 1..1000000)\n", optarg);
+                    exit(1);
+                }
+                args->testPostHandbackInputHoldFrames = (int32_t) frames;
+                break;
+            }
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -639,6 +687,39 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     }
     if (metaVisibilityExplicit && args->restoreSlot < 0) {
         logError("--meta-visibility requires --restore-slot\n");
+        exit(1);
+    }
+
+    int iniProbePartCount = 0;
+    if (args->testRestoreIniProbeFile != nullptr) iniProbePartCount++;
+    if (args->testRestoreIniProbeSection != nullptr) iniProbePartCount++;
+    if (args->testRestoreIniProbeKey != nullptr) iniProbePartCount++;
+    if (iniProbePartCount != 0 && iniProbePartCount != 3) {
+        logError("--test-restore-ini-probe-file, --test-restore-ini-probe-section, and --test-restore-ini-probe-key must be used together\n");
+        exit(1);
+    }
+    if (iniProbePartCount == 3) {
+        if (args->restoreSlot < 0) {
+            logError("--test-restore-ini-probe-file requires --restore-slot\n");
+            exit(1);
+        }
+        if (args->testRestoreIniProbeFile[0] == '\0' || args->testRestoreIniProbeSection[0] == '\0' || args->testRestoreIniProbeKey[0] == '\0') {
+            logError("test restore INI probe file, section, and key must be nonempty\n");
+            exit(1);
+        }
+    }
+    bool inputProbePartial = args->testPostHandbackInputKey >= 0
+        || args->testPostHandbackInputStartFrame >= 0
+        || args->testPostHandbackInputHoldFrames > 0;
+    bool inputProbeComplete = args->testPostHandbackInputKey >= 0
+        && args->testPostHandbackInputStartFrame >= 0
+        && args->testPostHandbackInputHoldFrames > 0;
+    if (inputProbePartial && !inputProbeComplete) {
+        logError("--test-post-handback-input-key, --test-post-handback-input-start-frame, and --test-post-handback-input-hold-frames must be used together\n");
+        exit(1);
+    }
+    if (inputProbeComplete && args->restoreSlot < 0) {
+        logError("--test-post-handback-input-key requires --restore-slot\n");
         exit(1);
     }
 

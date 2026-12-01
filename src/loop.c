@@ -2,6 +2,7 @@
 
 #include "data_win.h"
 #include "vm.h"
+#include "vm_builtins.h"
 #include "loop.h"
 
 #include "platformdefs.h"
@@ -1296,6 +1297,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         uint64_t lastFrameTime = nowNanos();
         uint64_t lastFrameStartTime = lastFrameTime; // for delta_time
         bool shouldWindowClose = false;
+        int32_t restoreHandbackRecordingFrame = -1;
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
                 // GameMaker fires the "End of Game" event (Other_3) when the game ends,
@@ -1371,9 +1373,44 @@ int loop(CommandLineArgs args, const char *argv0) {
 
                 if (restoreFastForwardActive && restorePlaybackExhausted()) {
                     if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime)) exit(1);
+                    if (args.testRestoreIniProbeFile != nullptr) {
+                        // Read through the same builtin INI implementation immediately
+                        // after handback invalidation. This proves engine-side file
+                        // bytes are observable post-handback without delaying the proof
+                        // behind a synthetic input step.
+                        char* probeValue = VMBuiltins_testProbeIniReadString(
+                            runner,
+                            args.testRestoreIniProbeFile,
+                            args.testRestoreIniProbeSection,
+                            args.testRestoreIniProbeKey
+                        );
+                        logInfo("Restore test INI probe: file='%s' section='%s' key='%s' value='%s' frame=%d\n",
+                            args.testRestoreIniProbeFile,
+                            args.testRestoreIniProbeSection,
+                            args.testRestoreIniProbeKey,
+                            probeValue,
+                            runner->frameCount);
+                        free(probeValue);
+                    }
                     // The recording ended inside this iteration; because the
                     // draw pipeline stayed simulation-faithful throughout the
                     // fast-forward, only buffer presentation resumes here.
+                    restoreHandbackRecordingFrame = recordingFrameNumber;
+                }
+
+                if (restoreHandbackRecordingFrame >= 0 && args.testPostHandbackInputKey >= 0) {
+                    int32_t elapsedSinceHandback = recordingFrameNumber - restoreHandbackRecordingFrame;
+                    if (elapsedSinceHandback == args.testPostHandbackInputStartFrame) {
+                        RunnerKeyboard_simulatePress(runner->keyboard, args.testPostHandbackInputKey);
+                        logInfo("Restore test input probe: pressed key %d at frame %d\n",
+                            args.testPostHandbackInputKey, runner->frameCount);
+                    }
+                    int64_t releaseFrameOffset = (int64_t) args.testPostHandbackInputStartFrame + args.testPostHandbackInputHoldFrames;
+                    if ((int64_t) elapsedSinceHandback == releaseFrameOffset) {
+                        RunnerKeyboard_simulateRelease(runner->keyboard, args.testPostHandbackInputKey);
+                        logInfo("Restore test input probe: released key %d at frame %d\n",
+                            args.testPostHandbackInputKey, runner->frameCount);
+                    }
                 }
             }
 

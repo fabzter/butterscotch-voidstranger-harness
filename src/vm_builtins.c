@@ -9562,6 +9562,42 @@ static RValue builtin_ini_close(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE
     return RValue_makeOwnedString(serialized); // takes ownership of serialized
 }
 
+static RValue builtin_ini_read_string(VMContext* ctx, RValue* args, int32_t argCount);
+
+char* VMBuiltins_testProbeIniReadString(Runner* runner, const char* path, const char* section, const char* key) {
+    if (runner == nullptr || runner->fileSystem == nullptr || path == nullptr || section == nullptr || key == nullptr) {
+        return safeStrdup("");
+    }
+
+    // Probe through the interactive runner's real INI state and filesystem.
+    // Restore invokes this only at the exact post-invalidation boundary, so a
+    // stale current/cached INI would be observed here exactly as game code
+    // would observe it. After the probe closes its own handle, drop that probe
+    // cache so the first interactive frame starts from the same clean state.
+    VMContext probeCtx = {0};
+    probeCtx.runner = runner;
+    probeCtx.dataWin = runner->dataWin;
+
+    RValue openArgs[1] = { RValue_makeString(path) };
+    RValue openResult = builtin_ini_open(&probeCtx, openArgs, 1);
+    RValue_free(&openResult);
+
+    RValue readArgs[3] = {
+        RValue_makeString(section),
+        RValue_makeString(key),
+        RValue_makeString("<missing>")
+    };
+    RValue readResult = builtin_ini_read_string(&probeCtx, readArgs, 3);
+    const char* readString = (readResult.type == RVALUE_STRING && readResult.string != nullptr) ? readResult.string : "";
+    char* result = safeStrdup(readString);
+    RValue_free(&readResult);
+
+    RValue closeResult = builtin_ini_close(&probeCtx, nullptr, 0);
+    RValue_free(&closeResult);
+    discardIniCache(runner);
+    return result;
+}
+
 static RValue builtin_ini_read_string(VMContext* ctx, RValue* args, int32_t argCount) {
     Runner* runner = ctx->runner;
     REQUIRE_ARGC_AT_LEAST("ini_read_string", 3, RValue_makeOwnedString(safeStrdup("")));
