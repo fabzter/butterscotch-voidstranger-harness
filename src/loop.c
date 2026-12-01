@@ -516,6 +516,7 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args)
     }
 
     restoreFastForwardActive = false;
+    Runner_rebaseVirtualTimeRelease(runner);
     restoreNeutralizeInput(runner);
     // Pump once after playback is inactive so polled gamepad state can already
     // reflect live hardware on the first interactive frame.

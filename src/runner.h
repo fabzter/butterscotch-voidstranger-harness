@@ -1069,6 +1069,10 @@ void Runner_setVirtualTimeEnvironment(Runner* runner, double deltaTimeUs, double
     uint64_t sessionTimeNanos, const AudioTrackPosition* positions, size_t positionCount,
     const uint32_t* randomizeSeeds, size_t randomizeSeedCount);
 void Runner_releaseVirtualTimeFrame(Runner* runner);
+// Restore handback uses this to exclude parent-side file-lineage commit latency
+// from the game's perceived clock: virtual time resumes at interactive handback,
+// not at the earlier playback-exhaustion boundary inside the engine loop.
+void Runner_rebaseVirtualTimeRelease(Runner* runner);
 bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds);
 bool Runner_virtualAudioIsPlaying(const Runner* runner, int32_t soundOrInstance, bool* outPlaying);
 void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float positionSeconds);

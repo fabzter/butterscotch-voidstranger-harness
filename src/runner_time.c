@@ -107,6 +107,12 @@ void Runner_releaseVirtualTimeFrame(Runner* runner) {
     runner->virtualRandomizeSeedCursor = 0;
 }
 
+void Runner_rebaseVirtualTimeRelease(Runner* runner) {
+    if (runner == nullptr || !runner->virtualTimeEnabled || runner->virtualTimeFrameLocked) return;
+    runner->virtualTimeReleaseRealtimeNanos = nowRealtimeNanos();
+    runner->virtualTimeReleaseMonotonicNanos = nowNanos();
+}
+
 bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive) return false;
 
