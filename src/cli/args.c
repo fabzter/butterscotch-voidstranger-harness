@@ -75,6 +75,8 @@ static void printUsage(const char *argv0) {
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
+        "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
+        "    --meta-visibility <mode>               - Restore lineage visibility: invisible or authentic\n"
         "    --renderer <renderer>                  - Set the rendering API\n"
         "    --lazy-rooms                           - Lazily load rooms, increases load times but reduces memory usage\n"
         "    --fullscreen                           - Launch in fullscreen mode\n"
@@ -151,6 +153,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"record-inputs", required_argument, nullptr, 'I'},
         {"playback-inputs", required_argument, nullptr, 'P'},
         {"time-log", required_argument, nullptr, 1005},
+        {"restore-slot", required_argument, nullptr, 1006},
+        {"meta-visibility", required_argument, nullptr, 1007},
+        {"restore-handshake", required_argument, nullptr, 1008},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -180,6 +185,8 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->screenshotFrames = nullptr;
 #endif
     args->exitAtFrame = -1;
+    args->restoreSlot = -1;
+    args->metaVisibility = META_VISIBILITY_INVISIBLE;
 #ifdef ENABLE_VM_TRACING
     args->traceBytecodeAfterFrame = 0;
 #endif
@@ -203,6 +210,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
 
     // We need this if we run the parseCommandLineArgs on the same process twice
     optind = 0;
+    bool metaVisibilityExplicit = false;
     int opt;
     while ((opt = getopt_long(argc, argv, "", longOptions, nullptr)) != -1) {
         switch (opt) {
@@ -447,6 +455,30 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1005:
                 args->timeLogPath = optarg;
                 break;
+            case 1006: {
+                char* endPtr;
+                int slot = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || slot < 0) {
+                    logError("Invalid slot number '%s' for --restore-slot\n", optarg);
+                    exit(1);
+                }
+                args->restoreSlot = slot;
+                break;
+            }
+            case 1007:
+                if (strcmp(optarg, "invisible") == 0) {
+                    args->metaVisibility = META_VISIBILITY_INVISIBLE;
+                } else if (strcmp(optarg, "authentic") == 0) {
+                    args->metaVisibility = META_VISIBILITY_AUTHENTIC;
+                } else {
+                    logError("Invalid --meta-visibility value '%s' (expected invisible or authentic)\n", optarg);
+                    exit(1);
+                }
+                metaVisibilityExplicit = true;
+                break;
+            case 1008:
+                args->restoreHandshakePath = optarg;
+                break;
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -568,6 +600,27 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         }
     } else {
         args->dataWinPath = argv[optind];
+    }
+
+    if (args->restoreSlot >= 0) {
+        if (args->playbackInputsPath == nullptr || args->timeLogPath == nullptr) {
+            logError("--restore-slot requires --playback-inputs and --time-log\n");
+            exit(1);
+        }
+    }
+    if (args->restoreHandshakePath != nullptr) {
+        if (args->restoreSlot < 0) {
+            logError("--restore-handshake requires --restore-slot\n");
+            exit(1);
+        }
+        if (args->restoreHandshakePath[0] == '\0') {
+            logError("--restore-handshake requires a nonempty path prefix\n");
+            exit(1);
+        }
+    }
+    if (metaVisibilityExplicit && args->restoreSlot < 0) {
+        logError("--meta-visibility requires --restore-slot\n");
+        exit(1);
     }
 
 #ifdef ENABLE_SCREENSHOTS

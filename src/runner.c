@@ -2552,6 +2552,8 @@ Runner* Runner_create(DataWin* dataWin, VMContext* vm, Renderer* renderer, FileS
     runner->random = Random_create(randomSeed);
     runner->paused = false;
     runner->drawEnabled = true;
+    runner->audioOutputSuppressed = false;
+    runner->requestedMasterGain = 1.0f;
 
     repeat(MAX_SURFACES, i) {
         runner->surfaceStack[i] = -1;

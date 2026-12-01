@@ -69,6 +69,11 @@ typedef struct {
 #define ENABLE_SCREENSHOTS
 #endif
 
+
+typedef enum {
+    META_VISIBILITY_INVISIBLE = 0,
+    META_VISIBILITY_AUTHENTIC = 1,
+} MetaVisibilityMode;
 typedef struct {
     const char* dataWinPath;
     const char* saveFolder; // null = default to the directory containing dataWinPath
@@ -121,6 +126,14 @@ typedef struct {
     // in input-playback mode it is read and virtualized. Playback+record loads
     // it first and may rewrite it with the observed continuation at shutdown.
     const char* timeLogPath;
+    // Opt-in stage-1 save-state restore. restoreSlot is metadata for the
+    // orchestrating session layer; -1 means the vanilla interactive path.
+    int restoreSlot;
+    MetaVisibilityMode metaVisibility;
+    // Internal orchestration handshake prefix. When set, the engine writes
+    // "<prefix>.ready" at the exact first unrecorded frame and waits for
+    // "<prefix>.ack" before stepping it, so the parent can commit file lineage.
+    const char* restoreHandshakePath;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

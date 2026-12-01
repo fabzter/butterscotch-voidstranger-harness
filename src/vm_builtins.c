@@ -9088,7 +9088,9 @@ static RValue builtin_audio_master_gain(VMContext* ctx, RValue* args, MAYBE_UNUS
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeUndefined();
     float gain = (float) RValue_toReal(args[0]);
-    audio->vtable->setMasterGain(audio, gain);
+    ctx->runner->requestedMasterGain = gain;
+    float effectiveGain = ctx->runner->audioOutputSuppressed ? 0.0f : gain;
+    audio->vtable->setMasterGain(audio, effectiveGain);
     return RValue_makeUndefined();
 }
 

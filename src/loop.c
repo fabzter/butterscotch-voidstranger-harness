@@ -408,6 +408,132 @@ static void dumpAllSurfaces(GLRenderer* gl, const char* filenamePattern, int fra
 InputRecording* globalInputRecording = nullptr;
 TimeRecording* globalTimeRecording = nullptr;
 
+// Restore fast-forward is orchestration state, not part of normal input
+// playback: while active the sim runs as quickly as possible without presenting
+// video/audio, then exactly one handshake commits external file lineage before
+// the first unrecorded interactive frame.
+static bool restoreFastForwardActive = false;
+
+static bool restoreFileExists(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    fclose(file);
+    return true;
+}
+
+static bool restoreWriteReadyFile(const char* prefix, int32_t frame, double virtualTimeBaseMs) {
+    size_t prefixLen = strlen(prefix);
+    size_t readyLen = prefixLen + strlen(".ready") + 1;
+    size_t tempLen = readyLen + strlen(".tmp");
+    char* readyPath = (char*) safeMalloc(readyLen);
+    char* tempPath = (char*) safeMalloc(tempLen);
+    snprintf(readyPath, readyLen, "%s.ready", prefix);
+    snprintf(tempPath, tempLen, "%s.ready.tmp", prefix);
+
+    FILE* file = fopen(tempPath, "wb");
+    bool ok = file != nullptr;
+    if (ok) {
+        int written = fprintf(file, "{\"frame\":%d,\"virtual_time_base_ms\":%.17g}\n",
+            (int) frame, virtualTimeBaseMs);
+        int closeResult = fclose(file);
+        if (written < 0 || closeResult != 0) ok = false;
+    }
+    if (ok && rename(tempPath, readyPath) != 0) {
+        // POSIX rename is atomic. Keep a Windows-style fallback for targets
+        // whose rename does not replace an existing destination.
+        remove(readyPath);
+        ok = rename(tempPath, readyPath) == 0;
+    }
+    if (!ok) remove(tempPath);
+    free(readyPath);
+    free(tempPath);
+    return ok;
+}
+
+static bool restoreWaitForAckFile(const char* prefix) {
+    size_t ackLen = strlen(prefix) + strlen(".ack") + 1;
+    char* ackPath = (char*) safeMalloc(ackLen);
+    snprintf(ackPath, ackLen, "%s.ack", prefix);
+
+    // Ten seconds is generous for the parent's atomic content-store write and
+    // small sandbox replacement, while still failing hard if orchestration died.
+    uint64_t deadline = nowNanos() + 10000000000ULL;
+    bool ok = false;
+    while (nowNanos() < deadline) {
+        if (restoreFileExists(ackPath)) {
+            ok = true;
+            break;
+        }
+        if (platformHandleEvents()) {
+            logError("Restore: window closed while waiting for handback acknowledgement\n");
+            break;
+        }
+        platformSleepUntil(nowNanos() + 1000000ULL);
+    }
+    if (!ok && nowNanos() >= deadline) {
+        logError("Restore: timed out waiting for handback acknowledgement '%s'\n", ackPath);
+    }
+    free(ackPath);
+    return ok;
+}
+
+static void restoreNeutralizeInput(Runner* runner) {
+    // Playback ends by no longer applying recorded frames. Without this step a
+    // key/button held in the final recorded frame could remain synthetically
+    // stuck forever. Physical keys already held through the hidden fast-forward
+    // cannot be reconstructed portably; that edge is accepted because the user
+    // is not meant to interact before handback. Gamepads are repolled live on
+    // the next platform pump once playback is inactive.
+    RunnerKeyboard_clear(runner->keyboard, VK_ANYKEY);
+    RunnerMouse_clear(runner->mouse, GML_MB_ANY);
+    runner->mouse->lastButton = GML_MB_NONE;
+    runner->mouse->wheelUp = false;
+    runner->mouse->wheelDown = false;
+    repeat(MAX_GAMEPADS, slotIndex) {
+        GamepadSlot* slot = runner->gamepads->slots + slotIndex;
+        memset(slot->buttonDownPrev, 0, sizeof(slot->buttonDownPrev));
+        memset(slot->buttonDown, 0, sizeof(slot->buttonDown));
+        memset(slot->buttonPressed, 0, sizeof(slot->buttonPressed));
+        memset(slot->buttonReleased, 0, sizeof(slot->buttonReleased));
+        memset(slot->buttonValue, 0, sizeof(slot->buttonValue));
+        memset(slot->axisValue, 0, sizeof(slot->axisValue));
+    }
+}
+
+static bool restorePlaybackExhausted(void) {
+    return globalInputRecording != nullptr && globalInputRecording->isPlayback && globalInputRecording->playbackEnded
+        && globalTimeRecording != nullptr && globalTimeRecording->isPlayback && globalTimeRecording->playbackEnded;
+}
+
+static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args) {
+    if (args->restoreHandshakePath != nullptr) {
+        double virtualTimeBaseMs = Runner_virtualTimeBase(runner);
+        if (!restoreWriteReadyFile(args->restoreHandshakePath, runner->frameCount, virtualTimeBaseMs)) {
+            logError("Restore: failed to write handback ready file for prefix '%s'\n", args->restoreHandshakePath);
+            return false;
+        }
+        if (!restoreWaitForAckFile(args->restoreHandshakePath)) return false;
+    }
+
+    restoreFastForwardActive = false;
+    restoreNeutralizeInput(runner);
+    // Pump once after playback is inactive so polled gamepad state can already
+    // reflect live hardware on the first interactive frame.
+    if (platformHandleEvents()) {
+        logError("Restore: window closed during input handback\n");
+        return false;
+    }
+
+    runner->audioOutputSuppressed = false;
+    if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
+        runner->audioSystem->vtable->setMasterGain(runner->audioSystem, runner->requestedMasterGain);
+    }
+    logInfo("Restore: interactive handback at frame %d (slot %d, meta-visibility %s)\n",
+        runner->frameCount, args->restoreSlot,
+        args->metaVisibility == META_VISIBILITY_AUTHENTIC ? "authentic" : "invisible");
+    return true;
+}
+
 #ifndef __wasi__
 
 #if defined(__has_feature)
@@ -1065,6 +1191,15 @@ int loop(CommandLineArgs args, const char *argv0) {
         if (globalInputRecording != nullptr) {
             globalInputRecording->filterDebugKeys = args.debug;
         }
+        restoreFastForwardActive = args.restoreSlot >= 0;
+        if (restoreFastForwardActive) {
+            runner->audioOutputSuppressed = true;
+            runner->requestedMasterGain = 1.0f;
+            if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
+                runner->audioSystem->vtable->setMasterGain(runner->audioSystem, 0.0f);
+            }
+            logInfo("Restore: fast-forwarding recorded tail for slot %d with rendering and audio output suppressed\n", args.restoreSlot);
+        }
         if (globalInputRecording != nullptr || globalTimeRecording != nullptr) {
 #ifndef __wasi__
             installCrashHandlers();
@@ -1185,6 +1320,13 @@ int loop(CommandLineArgs args, const char *argv0) {
                 int32_t recordingFrameNumber = inputFrameCount++;
                 InputRecording_processFrame(globalInputRecording, runner, recordingFrameNumber);
                 TimeRecording_processFrame(globalTimeRecording, runner, recordingFrameNumber);
+
+                if (restoreFastForwardActive && restorePlaybackExhausted()) {
+                    if (!restoreCompleteHandback(runner, &args)) exit(1);
+                    // The recording ended inside this iteration; because the
+                    // draw pipeline stayed simulation-faithful throughout the
+                    // fast-forward, only buffer presentation resumes here.
+                }
             }
 
             // Go to next room
@@ -1552,7 +1694,11 @@ int loop(CommandLineArgs args, const char *argv0) {
 
             // Only present a new frame when we actually rendered one. This includes the first paused frame so the
             // pause overlay can be presented once, and all later paused frames stay frozen without re-swapping.
-            if (runner->pendingRoom == -1 && shouldRender)
+            // Restore fast-forward keeps the full draw pipeline alive (surface
+            // lifecycle and image state are sim-visible in Void Stranger) but
+            // never presents it. The host window therefore stays visually
+            // frozen/blank while the sim runs at unthrottled speed.
+            if (runner->pendingRoom == -1 && shouldRender && !restoreFastForwardActive)
                 platformSwapBuffers();
             if (shouldStep) {
                 Runner_handlePendingRoomChange(runner);
@@ -1570,7 +1716,7 @@ int loop(CommandLineArgs args, const char *argv0) {
 
             // Limit frame rate to room speed (skip in headless mode for max speed!!)
             double effectiveGameSpeed = Runner_getEffectiveGameSpeed(runner);
-            if (!args.headless && effectiveGameSpeed > 0.0) {
+            if (!args.headless && !restoreFastForwardActive && effectiveGameSpeed > 0.0) {
                 bool fastForwardTabNow = RunnerKeyboard_checkPressed(runner->keyboard, VK_TAB);
                 if (args.fastForwardSpeed > 0.0 && fastForwardTabNow && !fastForwardTabPrev) {
                     fastForwardActive = !fastForwardActive;

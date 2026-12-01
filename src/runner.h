@@ -860,6 +860,12 @@ struct Runner {
     // Legacy audio_play_music / audio_stop_music tracking
     int32_t lastMusicInstance;
 
+    // Opt-in restore fast-forward output suppression. The game may rewrite its
+    // preferred master gain while settings load; remember that request while
+    // presenting silence to the host, then reapply it at interactive handback.
+    bool audioOutputSuppressed;
+    float requestedMasterGain;
+
     // INI file state
     IniFile* currentIni;
     char* currentIniPath;
