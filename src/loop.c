@@ -688,6 +688,10 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
     const char* operationName = operation == SAVE_STATE_OPERATION_QUICKSAVE ? "quicksave"
         : operation == SAVE_STATE_OPERATION_QUICKLOAD ? "quickload"
         : "rewind";
+    // The flush is part of the engine-meta pause too. Start the exclusion
+    // clock before it so large artifact writes cannot leak a multi-second
+    // stall into the next interactive frame delta outside Runner_noteMetaPause.
+    uint64_t waitStart = nowNanos();
     if (!saveStateFlushRecordings()) return true;
 
     char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
@@ -719,7 +723,6 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
         runner->audioSystem->vtable->suspend(runner->audioSystem);
     }
 
-    uint64_t waitStart = nowNanos();
     SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName);
     uint64_t waitEnd = nowNanos();
 
@@ -742,9 +745,13 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
         logWarn("SaveState: controller rejected %s; resuming unchanged\n", operationName);
     } else if (result == SAVE_STATE_RESPONSE_CLOSED) {
         logInfo("SaveState: window closed while waiting for %s controller\n", operationName);
-        if (operation == SAVE_STATE_OPERATION_QUICKLOAD || operation == SAVE_STATE_OPERATION_REWIND) {
-            saveStateSuppressShutdownWrites = true;
-        }
+        // Every control operation owns the exact paused boundary while the
+        // controller works. A close during quicksave is just as much a race
+        // with sandbox.capture() as a close during quickload/rewind: shutdown
+        // game-save/recording writes must not mutate files underneath that
+        // capture. Ownership transfers back only after proven handback (or is
+        // irrelevant because this process is exiting for a quicksave close).
+        saveStateSuppressShutdownWrites = true;
     }
     free(controlDir);
     return result != SAVE_STATE_RESPONSE_CLOSED;
