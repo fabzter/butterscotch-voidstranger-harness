@@ -1757,14 +1757,24 @@ int loop(CommandLineArgs args, const char *argv0) {
         // the recorder persists that value in the v2 boot section.
         uint32_t initialRandomSeed = args.seed;
         bool initialSeedFromLog = false;
+        // Seedless playback needs boot provenance before Runner construction.
+        // Parse the playback time log once here and transfer ownership to the
+        // ordinary recording setup below; the former read-seed-then-reload
+        // path synchronously parsed multi-megabyte artifacts twice at startup.
+        TimeRecording* startupTimePlayback = nullptr;
         if (!args.hasSeed && args.playbackInputsPath != nullptr && args.timeLogPath != nullptr) {
             FILE* timeProbe = fopen(args.timeLogPath, "rb");
             bool timeLogExists = timeProbe != nullptr;
             if (timeProbe != nullptr) fclose(timeProbe);
-            uint32_t loggedSeed = 0;
-            if (timeLogExists && TimeRecording_tryReadInitialRandomSeed(args.timeLogPath, &loggedSeed)) {
-                initialRandomSeed = loggedSeed;
-                initialSeedFromLog = true;
+            if (timeLogExists) {
+                startupTimePlayback = TimeRecording_tryCreatePlayer(
+                    args.timeLogPath,
+                    args.recordInputsPath != nullptr ? args.timeLogPath : nullptr
+                );
+                if (startupTimePlayback != nullptr && startupTimePlayback->hasInitialRandomSeed) {
+                    initialRandomSeed = startupTimePlayback->initialRandomSeed;
+                    initialSeedFromLog = true;
+                }
             }
         }
         if (!initialSeedFromLog && !args.hasSeed) {
@@ -1833,10 +1843,15 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // consumes it; when input playback+record is requested, the
                 // in-memory playback log can safely be rewritten at shutdown
                 // with the observed continuation because loading is complete.
-                globalTimeRecording = TimeRecording_createPlayer(
-                    args.timeLogPath,
-                    args.recordInputsPath != nullptr ? args.timeLogPath : nullptr
-                );
+                if (startupTimePlayback != nullptr) {
+                    globalTimeRecording = startupTimePlayback;
+                    startupTimePlayback = nullptr;
+                } else {
+                    globalTimeRecording = TimeRecording_createPlayer(
+                        args.timeLogPath,
+                        args.recordInputsPath != nullptr ? args.timeLogPath : nullptr
+                    );
+                }
             } else if (canPlaybackInputs && args.recordInputsPath == nullptr) {
                 logError("Time log '%s' does not exist for input playback\n", args.timeLogPath);
                 exit(1);
