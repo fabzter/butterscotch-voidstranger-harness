@@ -2075,17 +2075,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // replay one-shot SFX accumulated through fast-forward.
                 AudioTrackPosition* handbackAudioPositions = nullptr;
                 if (restoreFastForwardActive && runner->virtualAudioPositionsActive) {
-                    // The virtual table is a frame-start snapshot. At playback
-                    // exhaustion the first interactive voice starts one frame
-                    // later, so carry cursors and linear gain ramps across the
-                    // terminal frame delta instead of realizing stale positions.
-                    float positionDeltaSeconds = (float) (runner->deltaTime / 1000000.0);
-                    float fadeDeltaSeconds = positionDeltaSeconds > 0.1f ? 0.1f : positionDeltaSeconds;
-                    repeat(arrlen(runner->virtualAudioPositions), audioIndex) {
-                        AudioTrackPosition position = runner->virtualAudioPositions[audioIndex];
-                        AudioTrackPosition_advanceVirtual(&position, positionDeltaSeconds, fadeDeltaSeconds);
-                        arrput(handbackAudioPositions, position);
-                    }
+                    // The virtual table is a frame-start snapshot. The helper
+                    // advances it with the terminal recorded virtual-frame
+                    // delta, never the host fast-forward wall-clock cost that
+                    // this loop iteration wrote into runner->deltaTime.
+                    handbackAudioPositions = TimeRecording_copyHandbackAudioPositions(
+                        globalTimeRecording, runner);
                 }
                 TimeRecording_applyPlaybackFrame(globalTimeRecording, runner, recordingFrameNumber);
 

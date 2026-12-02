@@ -209,6 +209,10 @@ void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner);
 bool TimeRecording_save(TimeRecording* recording);
 bool TimeRecording_isPlaybackActive(TimeRecording* recording);
 
+// Copy the terminal virtual audio table for restore handback, advancing it by
+// the terminal recorded playback delta when one exists. The returned stb_ds
+// array is caller-owned (arrfree); nullptr means no active virtual table.
+AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording* recording, const Runner* runner);
 // Compact newline-delimited frame stream counterparts, used by save-state
 // tooling. Both strict-validate and return false on malformed data.
 bool TimeRecording_writeFrame(FILE* file, const Runner* runner);

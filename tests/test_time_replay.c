@@ -266,6 +266,60 @@ int main(void) {
     CHECK_FLOAT(0.8f, fakeSetGainValues[1], "handback continues toward the recorded fade target");
     CHECK_INT64(1250, fakeSetGainTimesMs[1], "handback preserves only the remaining fade milliseconds");
 
+    // Restore handback must advance the frame-start virtual voice table by the
+    // terminal recorded virtual delta, not by the host fast-forward wall-clock
+    // cost already overwritten into runner->deltaTime. The 500 us host value
+    // versus 16666.5 us recorded value makes this test fail under the R3 bug.
+    Runner handbackAdvanceRunner;
+    memset(&handbackAdvanceRunner, 0, sizeof(handbackAdvanceRunner));
+    handbackAdvanceRunner.deltaTime = 500;
+    handbackAdvanceRunner.virtualAudioPositionsActive = true;
+    AudioTrackPosition handbackAdvanceVoice = {
+        .instanceId = 100010,
+        .soundIndex = 7,
+        .positionSeconds = 2.0f,
+        .playing = true,
+        .looping = true,
+        .gain = 0.7f,
+        .pitch = 1.0f,
+        .fadeStartGain = 0.7f,
+        .fadeTargetGain = 0.1f,
+        .fadeTimeRemainingSeconds = 3.0f,
+        .fadeTotalTimeSeconds = 4.0f,
+    };
+    arrput(handbackAdvanceRunner.virtualAudioPositions, handbackAdvanceVoice);
+    TimeFrame terminalHandbackFrame = {0};
+    terminalHandbackFrame.deltaTimeUs = 16666.5;
+    TimeRecording handbackPlayback = {0};
+    handbackPlayback.isPlayback = true;
+    handbackPlayback.playbackFrames = &terminalHandbackFrame;
+    handbackPlayback.playbackFrameCount = 1;
+    AudioTrackPosition* advanced = TimeRecording_copyHandbackAudioPositions(&handbackPlayback, &handbackAdvanceRunner);
+    CHECK_TRUE(arrlen(advanced) == 1, "handback copy preserves the terminal virtual voice");
+    if (arrlen(advanced) == 1) {
+        CHECK_TRUE(fabsf(advanced[0].positionSeconds - 2.0166665f) < 0.0001f,
+            "handback advancement uses terminal recorded delta rather than host fast-forward delta");
+        CHECK_TRUE(fabsf(advanced[0].fadeTimeRemainingSeconds - 2.9833335f) < 0.0001f,
+            "handback fade advancement uses terminal recorded delta rather than host fast-forward delta");
+    }
+    arrfree(advanced);
+    advanced = TimeRecording_copyHandbackAudioPositions(nullptr, &handbackAdvanceRunner);
+    CHECK_TRUE(arrlen(advanced) == 1, "handback copy fallback still snapshots the virtual voice");
+    if (arrlen(advanced) == 1) {
+        CHECK_TRUE(fabsf(advanced[0].positionSeconds - 2.0005f) < 0.0001f,
+            "non-playback handback fallback uses the nonnegative runner delta");
+    }
+    arrfree(advanced);
+    handbackAdvanceRunner.deltaTime = -1000;
+    advanced = TimeRecording_copyHandbackAudioPositions(nullptr, &handbackAdvanceRunner);
+    CHECK_TRUE(arrlen(advanced) == 1, "negative fallback still snapshots the virtual voice");
+    if (arrlen(advanced) == 1) {
+        CHECK_FLOAT(2.0f, advanced[0].positionSeconds, "negative handback fallback delta clamps to zero");
+        CHECK_FLOAT(3.0f, advanced[0].fadeTimeRemainingSeconds, "negative handback fallback fade delta clamps to zero");
+    }
+    arrfree(advanced);
+    Runner_clearVirtualTimeState(&handbackAdvanceRunner);
+
     static const double deltaSequence[3] = { 16666.25, 33333.5, 123456.75 };
     static const double osSequence[3] = {
         1764480000000.125,

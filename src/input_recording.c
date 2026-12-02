@@ -1791,6 +1791,32 @@ void TimeRecording_finishInit(TimeRecording* recording, Runner* runner) {
     Runner_clearObservedRandomizeSeeds(runner);
 }
 
+AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording* recording, const Runner* runner) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return nullptr;
+
+    // At the playback-exhaustion iteration runner->deltaTime has already been
+    // overwritten with the host wall-clock cost of fast-forwarding the prior
+    // frame. The terminal recorded TimeFrame is the only authoritative virtual
+    // frame delta for advancing the frame-start virtual voice table to the
+    // interactive handback boundary. Non-playback/test lanes retain the runner
+    // fallback, clamped nonnegative.
+    double deltaTimeUs = (double) runner->deltaTime;
+    if (recording != nullptr && recording->isPlayback && recording->playbackFrameCount > 0) {
+        deltaTimeUs = recording->playbackFrames[recording->playbackFrameCount - 1].deltaTimeUs;
+    }
+    if (!isfinite(deltaTimeUs) || deltaTimeUs < 0.0) deltaTimeUs = 0.0;
+
+    float positionDeltaSeconds = (float) (deltaTimeUs / 1000000.0);
+    float fadeDeltaSeconds = positionDeltaSeconds > 0.1f ? 0.1f : positionDeltaSeconds;
+    AudioTrackPosition* positions = nullptr;
+    repeat(arrlen(runner->virtualAudioPositions), audioIndex) {
+        AudioTrackPosition position = runner->virtualAudioPositions[audioIndex];
+        AudioTrackPosition_advanceVirtual(&position, positionDeltaSeconds, fadeDeltaSeconds);
+        arrput(positions, position);
+    }
+    return positions;
+}
+
 static void TimeRecording_applyDeterministicContinuation(TimeRecording* recording, Runner* runner) {
     if (recording == nullptr || runner == nullptr || recording->playbackFrameCount <= 0) return;
 
