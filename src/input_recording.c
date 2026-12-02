@@ -997,11 +997,25 @@ void InputRecording_reapplyPlaybackMouse(InputRecording* recording, Runner* runn
     if (recording == nullptr || runner == nullptr || !recording->isPlayback) return;
     int32_t frame = recording->lastAppliedPlaybackFrame;
     if (frame < 0 || frame >= recording->playbackFrameCount) return;
-    // Views/cameras can move during Runner_step. Mouse x/y observed by draw
-    // still belongs to the same recorded frame boundary, so restore the mouse
-    // channel immediately before draw instead of deriving it from a mutated
-    // camera or from the host cursor.
-    InputFrame_applyMouse(&recording->playbackFrames[frame], runner);
+    // Views/cameras can move during Runner_step, and game code may legally call
+    // mouse_clear(). Draw needs only the cursor-position channel restored: the
+    // recorded screen/normalized coordinates remain the input authority, while
+    // room coordinates must be recomputed through the CURRENT post-step camera
+    // geometry. Button/down/edge/wheel state is deliberately not reapplied;
+    // resurrecting it here would erase mouse_clear() mutations made by the step.
+    const InputFrame* playbackFrame = &recording->playbackFrames[frame];
+    if (!playbackFrame->hasMouse || runner->mouse == nullptr) return;
+    RunnerMouseState* mouse = runner->mouse;
+    mouse->screenX = playbackFrame->mouseScreenX;
+    mouse->screenY = playbackFrame->mouseScreenY;
+    mouse->normalizedX = playbackFrame->mouseNormalizedX;
+    mouse->normalizedY = playbackFrame->mouseNormalizedY;
+    GMLReal roomX = (GMLReal) playbackFrame->mouseX;
+    GMLReal roomY = (GMLReal) playbackFrame->mouseY;
+    if (RunnerMouseMapping_computeRoomPosition(runner, mouse, &roomX, &roomY)) {
+        mouse->roomX = roomX;
+        mouse->roomY = roomY;
+    }
 }
 
 void InputRecording_captureFrame(InputRecording* recording, Runner* runner) {

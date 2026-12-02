@@ -313,6 +313,40 @@ int main(void) {
     CHECK_TRUE(!containerDest.gamepads->slots[0].buttonPressed[0], "v2 frame 1 gamepad press edge does not refire");
     CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].description, "Test Controller") == 0, "v2 frame 1 gamepad metadata persists without duplication");
     CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].guid, "test-guid-0123456789") == 0, "v2 frame 1 gamepad GUID persists without duplication");
+
+    // Pre-Draw mouse reapplication is positional-only. It must recompute room
+    // coordinates through the post-step camera while preserving mouse_clear()
+    // mutations made by game code during the step.
+    Room containerRoom = {0};
+    containerRoom.width = 256;
+    containerRoom.height = 128;
+    containerDest.currentRoom = &containerRoom;
+    containerDest.renderGameW = 256;
+    containerDest.renderGameH = 128;
+    containerDest.viewsEnabled = true;
+    containerDest.views[0].enabled = true;
+    containerDest.views[0].portX = 0;
+    containerDest.views[0].portY = 0;
+    containerDest.views[0].portWidth = 256;
+    containerDest.views[0].portHeight = 128;
+    containerDest.views[0].cameraId = 0;
+    containerDest.views[0].surfaceId = -1;
+    containerDest.defaultCameras[0].allocated = true;
+    containerDest.defaultCameras[0].viewX = 349.0f; // camera moved +16 during the step
+    containerDest.defaultCameras[0].viewY = -166.0f;
+    containerDest.defaultCameras[0].viewWidth = 256;
+    containerDest.defaultCameras[0].viewHeight = 128;
+    containerDest.defaultCameras[0].viewAngle = 0.0f;
+    containerDest.mouse->screenX = 1.0;
+    containerDest.mouse->screenY = 2.0;
+    RunnerMouse_clear(containerDest.mouse, GML_MB_LEFT);
+    InputRecording_reapplyPlaybackMouse(v2Playback, &containerDest);
+    CHECK_DOUBLE(123.5, containerDest.mouse->screenX, "pre-Draw mouse reapply restores recorded screen X");
+    CHECK_DOUBLE(87.25, containerDest.mouse->screenY, "pre-Draw mouse reapply restores recorded screen Y");
+    CHECK_DOUBLE(472.5, containerDest.mouse->roomX, "pre-Draw mouse reapply recomputes room X through post-step camera");
+    CHECK_DOUBLE(-78.75, containerDest.mouse->roomY, "pre-Draw mouse reapply recomputes room Y through post-step camera");
+    CHECK_TRUE(!containerDest.mouse->buttonDown[GML_MB_LEFT - 1], "pre-Draw mouse reapply preserves mouse_clear button state");
+    CHECK_TRUE(!containerDest.mouse->buttonPressed[GML_MB_LEFT - 1], "pre-Draw mouse reapply does not resurrect press edges");
     InputRecording_free(v2Playback);
     freeRunner(&containerDest);
 
