@@ -17,6 +17,7 @@ static Runner *g_runner;
 static SDL_Surface* scr;
 static SDL_Window *window;
 static SDL_GameController* openControllers[MAX_GAMEPADS];
+static bool gamepadHardwareIsolated = false;
 
 static SDL_Window *tryOpenWindow(int reqW, int reqH, const char* title, Uint32 flags) {
     if (gfx == SOFTWARE) {
@@ -206,8 +207,14 @@ static void platformSetWindowFullscreen(bool fullscreen) {
 }
 
 bool platformInit(int reqW, int reqH, const char *title, bool headless, bool fullscreen) {
-    // Init SDL
-    if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER|SDL_INIT_GAMECONTROLLER)) {
+    // Hermetic/headless lanes must never observe host input hardware. SDL's
+    // gamecontroller subsystem is therefore interactive-only; windowed behavior
+    // is unchanged, while headless playback/continuation cannot open or poll a
+    // physical controller even after recorded gamepad ownership ends.
+    gamepadHardwareIsolated = headless;
+    Uint32 initFlags = SDL_INIT_VIDEO|SDL_INIT_TIMER;
+    if (!headless) initFlags |= SDL_INIT_GAMECONTROLLER;
+    if (SDL_Init(initFlags)) {
         logError("Failed to initialize SDL\n");
         return false;
     }
@@ -268,12 +275,14 @@ bool platformInit(int reqW, int reqH, const char *title, bool headless, bool ful
     platformSetWindowSize(reqW, reqH);
 
 #if !defined(PLATFORM_VITA) && !defined(PLATFORM_SWITCH)
-    // init gamepad mappings
-    const char* dbPath = "gamecontrollerdb.txt";
-    if (SDL_GameControllerAddMappingsFromFile(dbPath) >= 0) {
-        logInfo("Gamepad: Loaded SDL gamecontroller mappings successfully\n");
-    } else {
-        logWarn("Gamepad: SDL gamecontrollerdb.txt not found at %s or failed to load, using defaults\n", dbPath);
+    // init gamepad mappings only when physical gamepads are part of the lane
+    if (!gamepadHardwareIsolated) {
+        const char* dbPath = "gamecontrollerdb.txt";
+        if (SDL_GameControllerAddMappingsFromFile(dbPath) >= 0) {
+            logInfo("Gamepad: Loaded SDL gamecontroller mappings successfully\n");
+        } else {
+            logWarn("Gamepad: SDL gamecontrollerdb.txt not found at %s or failed to load, using defaults\n", dbPath);
+        }
     }
 #endif
 
@@ -580,6 +589,10 @@ bool platformHandleEvents(void) {
                 break;
             case SDL_CONTROLLERDEVICEADDED:
             case SDL_CONTROLLERDEVICEREMOVED:
+                // Headless lanes are hermetic: host controller hotplug is not
+                // input evidence even if an event is injected or SDL emits one
+                // despite the subsystem being interactive-only.
+                if (gamepadHardwareIsolated) continue;
                 // v2 playback keeps hotplug bookkeeping live (but not polling)
                 // so controllers can be polled normally once playback hands
                 // control back. v1 playback predates recorded gamepads: suppress
@@ -622,11 +635,13 @@ bool platformHandleEvents(void) {
                     scr = SDL_GetWindowSurface(window);
                 break;
             case SDL_CONTROLLERDEVICEADDED: {
-                int device_index = e.cdevice.which;
-                for (int i = 0; i < MAX_GAMEPADS; i++) {
-                    if (openControllers[i] == NULL) {
-                        openControllers[i] = SDL_GameControllerOpen(device_index);
-                        break;
+                if (!gamepadHardwareIsolated) {
+                    int device_index = e.cdevice.which;
+                    for (int i = 0; i < MAX_GAMEPADS; i++) {
+                        if (openControllers[i] == NULL) {
+                            openControllers[i] = SDL_GameControllerOpen(device_index);
+                            break;
+                        }
                     }
                 }
                 break;
@@ -664,7 +679,7 @@ bool platformHandleEvents(void) {
         g_runner->gamepads->connectedCount = 0;
         for (int slotIdx = 0; slotIdx < MAX_GAMEPADS; slotIdx++) {
             GamepadSlot* slot = g_runner->gamepads->slots + slotIdx;
-            SDL_GameController* gc = openControllers[slotIdx];
+            SDL_GameController* gc = gamepadHardwareIsolated ? NULL : openControllers[slotIdx];
 
             memcpy(slot->buttonDownPrev, slot->buttonDown, sizeof(slot->buttonDown));
             memset(slot->buttonDown, 0, sizeof(slot->buttonDown));
