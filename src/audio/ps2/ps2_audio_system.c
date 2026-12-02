@@ -1442,6 +1442,9 @@ static int32_t ps2GetTrackPositions(AudioSystem* audio, AudioTrackPosition* outP
             outPositions[count].soundIndex = inst->soundIndex;
             outPositions[count].positionSeconds = ps2GetTrackPosition(audio, inst->instanceId);
             outPositions[count].playing = !inst->paused;
+            outPositions[count].looping = inst->loop;
+            outPositions[count].gain = inst->currentGain;
+            outPositions[count].pitch = inst->pitch;
         }
         count++;
     }
@@ -1453,6 +1456,9 @@ static int32_t ps2GetTrackPositions(AudioSystem* audio, AudioTrackPosition* outP
             outPositions[count].soundIndex = stream->soundIndex;
             outPositions[count].positionSeconds = ps2GetTrackPosition(audio, stream->instanceId);
             outPositions[count].playing = !stream->paused;
+            outPositions[count].looping = stream->loop;
+            outPositions[count].gain = stream->currentGain;
+            outPositions[count].pitch = stream->pitch;
         }
         count++;
     }

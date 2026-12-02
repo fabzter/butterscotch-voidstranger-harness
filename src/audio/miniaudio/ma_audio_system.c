@@ -1038,6 +1038,8 @@ static int32_t maGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPo
             outPositions[count].positionSeconds = maSoundTrackPosition(ma, inst);
             outPositions[count].playing = isInstancePlaying(inst);
             outPositions[count].looping = ma_sound_is_looping(&inst->maSound);
+            outPositions[count].gain = inst->currentGain;
+            outPositions[count].pitch = ma_sound_get_pitch(&inst->maSound);
         }
         count++;
     }
@@ -1054,15 +1056,20 @@ static int32_t maPlaySoundWithInstanceId(AudioSystem* audio, int32_t soundIndex,
     repeat(MAX_SOUND_INSTANCES, i) {
         if (ma->instances[i].active && ma->instances[i].instanceId == instanceId) return -1;
     }
+    // The temporary allocation below is an implementation detail of explicit-id
+    // realization, not a new voice in the uninterrupted deterministic lane. Keep
+    // the counter value the lane had reached before handback so the next genuine
+    // post-handback play receives the same id it would have received without a
+    // restore. If the virtual table carries a handle beyond that counter (for a
+    // checkpoint-seeded lane), move forward just enough to avoid collisions.
+    int32_t counterBeforeAllocation = ma->nextInstanceCounter;
     int32_t allocatedId = maPlaySound(audio, soundIndex, priority, loop);
     if (allocatedId < 0) return -1;
     SoundInstance* inst = findInstanceById(ma, allocatedId);
     if (inst == nullptr) return -1;
-    // The allocated id is internal until this function returns. Rewriting it
-    // here preserves the exact GML handle the virtual voice table carried
-    // through fast-forward, so audio_is_playing/stop/seek keeps working after
-    // handback instead of desynchronizing onto a fresh id.
     inst->instanceId = instanceId;
+    ma->nextInstanceCounter = AudioSystem_reconcileNextInstanceCounterAfterRealization(
+        counterBeforeAllocation, instanceId, SOUND_INSTANCE_ID_BASE);
     return instanceId;
 }
 

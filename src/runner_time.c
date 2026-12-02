@@ -206,9 +206,92 @@ void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float posi
     (void) found;
 }
 
+static bool Runner_virtualAudioHandleIsInstance(int32_t soundOrInstance) {
+    return soundOrInstance >= AUDIO_SYSTEM_INSTANCE_ID_BASE &&
+        soundOrInstance < AUDIO_SYSTEM_STREAM_INDEX_BASE;
+}
+
+static bool Runner_virtualAudioFindFirst(const Runner* runner, int32_t soundOrInstance, int32_t* outIndex) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return false;
+    bool exactHandle = Runner_virtualAudioHandleIsInstance(soundOrInstance);
+    repeat(arrlen(runner->virtualAudioPositions), i) {
+        const AudioTrackPosition* position = &runner->virtualAudioPositions[i];
+        if ((exactHandle && position->instanceId == soundOrInstance) ||
+            (!exactHandle && position->soundIndex == soundOrInstance)) {
+            if (outIndex != nullptr) *outIndex = (int32_t) i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Runner_virtualAudioGetGain(const Runner* runner, int32_t soundOrInstance, float* outGain) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return false;
+    int32_t index = -1;
+    if (Runner_virtualAudioFindFirst(runner, soundOrInstance, &index)) {
+        float gain = runner->virtualAudioPositions[index].gain;
+        if (!isfinite((double) gain)) return false; // legacy log: scalar state unknown
+        if (outGain != nullptr) *outGain = gain;
+        return true;
+    }
+    // Backend semantics for absent handles/assets are observational too: gain
+    // reads produce 0 even though no voice exists. Presence in the virtual table
+    // is authoritative, so do not leak a stale best-effort physical voice here.
+    if (outGain != nullptr) *outGain = 0.0f;
+    return true;
+}
+
+bool Runner_virtualAudioGetPitch(const Runner* runner, int32_t soundOrInstance, float* outPitch) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return false;
+    int32_t index = -1;
+    if (Runner_virtualAudioFindFirst(runner, soundOrInstance, &index)) {
+        float pitch = runner->virtualAudioPositions[index].pitch;
+        if (!isfinite((double) pitch)) return false; // legacy log: scalar state unknown
+        if (outPitch != nullptr) *outPitch = pitch;
+        return true;
+    }
+    if (outPitch != nullptr) *outPitch = 1.0f;
+    return true;
+}
+
+void Runner_virtualAudioSetGain(Runner* runner, int32_t soundOrInstance, float gain) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return;
+    bool exactHandle = Runner_virtualAudioHandleIsInstance(soundOrInstance);
+    repeat(arrlen(runner->virtualAudioPositions), i) {
+        AudioTrackPosition* position = &runner->virtualAudioPositions[i];
+        if ((exactHandle && position->instanceId == soundOrInstance) ||
+            (!exactHandle && position->soundIndex == soundOrInstance)) {
+            position->gain = gain;
+        }
+    }
+}
+
+void Runner_virtualAudioSetPitch(Runner* runner, int32_t soundOrInstance, float pitch) {
+    if (runner == nullptr || !runner->virtualAudioPositionsActive) return;
+    bool exactHandle = Runner_virtualAudioHandleIsInstance(soundOrInstance);
+    repeat(arrlen(runner->virtualAudioPositions), i) {
+        AudioTrackPosition* position = &runner->virtualAudioPositions[i];
+        if ((exactHandle && position->instanceId == soundOrInstance) ||
+            (!exactHandle && position->soundIndex == soundOrInstance)) {
+            position->pitch = pitch;
+        }
+    }
+}
+
 
 void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds, bool looping) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive || instanceId < 0) return;
+    float defaultGain = 1.0f;
+    float defaultPitch = 1.0f;
+    AudioSystem* audio = runner->audioSystem;
+    if (audio != nullptr && soundIndex >= AUDIO_SYSTEM_STREAM_INDEX_BASE && audio->vtable != nullptr) {
+        if (audio->vtable->getSoundGain != nullptr) defaultGain = audio->vtable->getSoundGain(audio, soundIndex);
+        if (audio->vtable->getSoundPitch != nullptr) defaultPitch = audio->vtable->getSoundPitch(audio, soundIndex);
+    } else if (audio != nullptr && audio->dw != nullptr && soundIndex >= 0 &&
+        (uint32_t) soundIndex < audio->dw->sond.count) {
+        defaultGain = audio->dw->sond.sounds[soundIndex].volume;
+        defaultPitch = audio->dw->sond.sounds[soundIndex].pitch;
+    }
     repeat(arrlen(runner->virtualAudioPositions), i) {
         AudioTrackPosition* position = &runner->virtualAudioPositions[i];
         if (position->instanceId == instanceId) {
@@ -216,6 +299,8 @@ void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t
             position->positionSeconds = positionSeconds;
             position->playing = true;
             position->looping = looping;
+            if (!isfinite((double) position->gain)) position->gain = defaultGain;
+            if (!isfinite((double) position->pitch)) position->pitch = defaultPitch;
             return;
         }
     }
@@ -225,6 +310,8 @@ void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t
         .positionSeconds = positionSeconds,
         .playing = true,
         .looping = looping,
+        .gain = defaultGain,
+        .pitch = defaultPitch,
     };
     arrput(runner->virtualAudioPositions, position);
 }

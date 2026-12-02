@@ -9,6 +9,10 @@
 #include "file_system.h"
 #include "utils.h"
 
+// Native-runner handle spaces shared by the desktop audio backends.
+#define AUDIO_SYSTEM_INSTANCE_ID_BASE 100000
+#define AUDIO_SYSTEM_STREAM_INDEX_BASE 300000
+
 typedef struct {
     float current;
     float start;
@@ -31,6 +35,11 @@ typedef struct {
     float positionSeconds;
     bool playing;
     bool looping;
+    // Per-voice scalar state as observable through audio_sound_get_gain/pitch.
+    // Older v2 time logs may omit these fields; parsers preserve that absence as
+    // NaN so handback can fall back to resource defaults instead of inventing 1.0.
+    float gain;
+    float pitch;
 } AudioTrackPosition;
 
 typedef struct {
@@ -136,6 +145,17 @@ static inline void AudioSystem_setGroupGain(AudioSystem* audio, int32_t groupInd
     group->totalTime = (float)timeMs / 1000.0f;
     group->timeRemaining = group->totalTime;
     if (timeMs == 0) group->current = gain;
+}
+
+// Reconcile the id allocator after materializing a voice whose GML-visible id
+// was assigned earlier by the deterministic virtual lane. The ordinary play
+// path consumes two counter values per realized voice; an explicit-id voice must
+// not consume an additional fresh id, but the allocator must still move far
+// enough forward that future ids cannot collide with the materialized handle.
+static inline int32_t AudioSystem_reconcileNextInstanceCounterAfterRealization(
+    int32_t counterBeforeAllocation, int32_t realizedInstanceId, int32_t instanceIdBase) {
+    int32_t requiredCounter = realizedInstanceId - instanceIdBase + 2;
+    return requiredCounter > counterBeforeAllocation ? requiredCounter : counterBeforeAllocation;
 }
 
 static inline bool AudioSystem_updateGroupGains(AudioSystem* audio, float deltaTime) {

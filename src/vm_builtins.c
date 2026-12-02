@@ -8894,7 +8894,13 @@ static RValue builtin_audio_play_sound_on(VMContext* ctx, RValue* args, int32_t 
                                     (float)emitter->falloffRef, (float)emitter->falloffMax, (float)emitter->falloffFactor);
     if (argCount > 4 && args[4].type != RVALUE_UNDEFINED) {
         float gain = (float)GMLReal_fmax(0, RValue_toReal(args[4]));
-        audio->vtable->setSoundGain(audio, instanceId, audio->vtable->getSoundGain(audio, instanceId) * gain, 0);
+        float baseGain = 0.0f;
+        if (!Runner_virtualAudioGetGain(ctx->runner, instanceId, &baseGain)) {
+            baseGain = audio->vtable->getSoundGain(audio, instanceId);
+        }
+        float scaledGain = baseGain * gain;
+        Runner_virtualAudioSetGain(ctx->runner, instanceId, scaledGain);
+        audio->vtable->setSoundGain(audio, instanceId, scaledGain, 0);
     }
     if (argCount > 5 && args[5].type != RVALUE_UNDEFINED) {
         float offset = (float)GMLReal_fmax(0, RValue_toReal(args[5]));
@@ -8902,7 +8908,13 @@ static RValue builtin_audio_play_sound_on(VMContext* ctx, RValue* args, int32_t 
     }
     if (argCount > 6 && args[6].type != RVALUE_UNDEFINED) {
         float pitch = (float)GMLReal_fmax((GMLReal)FLT_MIN, RValue_toReal(args[6]));
-        audio->vtable->setSoundPitch(audio, instanceId, audio->vtable->getSoundPitch(audio, instanceId) * pitch);
+        float basePitch = 1.0f;
+        if (!Runner_virtualAudioGetPitch(ctx->runner, instanceId, &basePitch)) {
+            basePitch = audio->vtable->getSoundPitch(audio, instanceId);
+        }
+        float scaledPitch = basePitch * pitch;
+        Runner_virtualAudioSetPitch(ctx->runner, instanceId, scaledPitch);
+        audio->vtable->setSoundPitch(audio, instanceId, scaledPitch);
     }
     return RValue_makeReal((GMLReal)instanceId);
 }
@@ -8965,6 +8977,7 @@ static RValue builtin_sound_volume(VMContext* ctx, RValue* args, MAYBE_UNUSED in
     float volume = (float) RValue_toReal(args[1]);
 
     // Set timeMs to 0 for immediate change
+    Runner_virtualAudioSetGain(ctx->runner, soundIndex, volume);
     audio->vtable->setSoundGain(audio, soundIndex, volume, 0);
 
     return RValue_makeUndefined();
@@ -9060,6 +9073,7 @@ static RValue builtin_audio_sound_gain(VMContext* ctx, RValue* args, MAYBE_UNUSE
     int32_t soundOrInstance = RValue_toInt32(args[0]);
     float gain = (float) RValue_toReal(args[1]);
     uint32_t timeMs = (uint32_t) RValue_toInt32(args[2]);
+    Runner_virtualAudioSetGain(ctx->runner, soundOrInstance, gain);
     audio->vtable->setSoundGain(audio, soundOrInstance, gain, timeMs);
     return RValue_makeUndefined();
 }
@@ -9069,6 +9083,7 @@ static RValue builtin_audio_sound_pitch(VMContext* ctx, RValue* args, MAYBE_UNUS
     if (audio == nullptr) return RValue_makeUndefined();
     int32_t soundOrInstance = RValue_toInt32(args[0]);
     float pitch = (float) RValue_toReal(args[1]);
+    Runner_virtualAudioSetPitch(ctx->runner, soundOrInstance, pitch);
     audio->vtable->setSoundPitch(audio, soundOrInstance, pitch);
     return RValue_makeUndefined();
 }
@@ -9077,6 +9092,10 @@ static RValue builtin_audio_sound_get_gain(VMContext* ctx, RValue* args, MAYBE_U
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeReal(0.0);
     int32_t soundOrInstance = RValue_toInt32(args[0]);
+    float virtualGain = 0.0f;
+    if (Runner_virtualAudioGetGain(ctx->runner, soundOrInstance, &virtualGain)) {
+        return RValue_makeReal((GMLReal) virtualGain);
+    }
     float gain = audio->vtable->getSoundGain(audio, soundOrInstance);
     return RValue_makeReal((GMLReal) gain);
 }
@@ -9085,6 +9104,10 @@ static RValue builtin_audio_sound_get_pitch(VMContext* ctx, RValue* args, MAYBE_
     AudioSystem* audio = ctx->runner->audioSystem;
     if (audio == nullptr) return RValue_makeReal(1.0);
     int32_t soundOrInstance = RValue_toInt32(args[0]);
+    float virtualPitch = 1.0f;
+    if (Runner_virtualAudioGetPitch(ctx->runner, soundOrInstance, &virtualPitch)) {
+        return RValue_makeReal((GMLReal) virtualPitch);
+    }
     float pitch = audio->vtable->getSoundPitch(audio, soundOrInstance);
     return RValue_makeReal((GMLReal) pitch);
 }
@@ -9176,6 +9199,7 @@ static RValue builtin_audio_music_gain(VMContext* ctx, RValue* args, MAYBE_UNUSE
     if (runner->lastMusicInstance >= 0) {
         float gain = (float) RValue_toReal(args[0]);
         uint32_t timeMs = (uint32_t) RValue_toInt32(args[1]);
+        Runner_virtualAudioSetGain(runner, runner->lastMusicInstance, gain);
         audio->vtable->setSoundGain(audio, runner->lastMusicInstance, gain, timeMs);
     }
     return RValue_makeUndefined();

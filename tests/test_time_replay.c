@@ -72,6 +72,21 @@ static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* out
         { false, false },
         { true, true },
     };
+    static const bool looping[3][2] = {
+        { true, false },
+        { false, false },
+        { true, true },
+    };
+    static const float gains[3][2] = {
+        { 0.8f, 0.4f },
+        { 0.6f, 0.0f },
+        { 0.7f, 0.5f },
+    };
+    static const float pitches[3][2] = {
+        { 1.0f, 0.75f },
+        { 1.1f, 0.0f },
+        { 0.9f, 1.25f },
+    };
     static const int32_t counts[3] = { 2, 1, 2 };
     int frame = fakeAudioFrame;
     if (frame < 0) frame = 0;
@@ -83,6 +98,9 @@ static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* out
             outPositions[i].soundIndex = 7 + i;
             outPositions[i].positionSeconds = positions[frame][i];
             outPositions[i].playing = playing[frame][i];
+            outPositions[i].looping = looping[frame][i];
+            outPositions[i].gain = gains[frame][i];
+            outPositions[i].pitch = pitches[frame][i];
         }
     }
     return count;
@@ -198,6 +216,16 @@ static void expectSeeds(Runner* runner, const uint32_t* expected, int count, con
 }
 
 int main(void) {
+    // Explicit-id handback realization must preserve the uninterrupted lane's
+    // allocator value. The first ids exercise the exact +2/voice invariant;
+    // a future handle only advances the counter when collision avoidance requires it.
+    CHECK_INT64(6, AudioSystem_reconcileNextInstanceCounterAfterRealization(6, 100004, 100000),
+        "explicit voice realization preserves the uninterrupted next-instance counter");
+    CHECK_INT64(20, AudioSystem_reconcileNextInstanceCounterAfterRealization(20, 100000, 100000),
+        "explicit realization does not consume a fresh id even for the first virtual voice");
+    CHECK_INT64(42, AudioSystem_reconcileNextInstanceCounterAfterRealization(20, 100040, 100000),
+        "explicit realization advances the counter only enough to avoid collisions");
+
     static const double deltaSequence[3] = { 16666.25, 33333.5, 123456.75 };
     static const double osSequence[3] = {
         1764480000000.125,
@@ -309,6 +337,8 @@ int main(void) {
         CHECK_TRUE(strstr(validLog, "\"init\"") != nullptr, "time log writes the init/bootstrap time frame");
         CHECK_TRUE(strstr(validLog, "\"session_time_ns\"") != nullptr, "time log writes exact session time");
         CHECK_TRUE(strstr(validLog, "\"playing\"") != nullptr, "time log writes audio lifecycle state");
+        CHECK_TRUE(strstr(validLog, "\"gain\"") != nullptr, "time log writes per-voice gain state");
+        CHECK_TRUE(strstr(validLog, "\"pitch\"") != nullptr, "time log writes per-voice pitch state");
         CHECK_TRUE(strstr(validLog, "\"randomize_seeds\"") != nullptr, "time log writes randomize entropy events");
         free(validLog);
     }
@@ -344,6 +374,17 @@ int main(void) {
         if (frame == 0) {
             static const uint32_t seeds[] = { 111 };
             expectSeeds(&dest, seeds, 1, "frame-zero randomize seed is available");
+            float scalar = 0.0f;
+            CHECK_TRUE(Runner_virtualAudioGetGain(&dest, 100000, &scalar), "virtual per-voice gain is authoritative");
+            CHECK_FLOAT(0.8f, scalar, "recorded per-voice gain round-trips exactly");
+            CHECK_TRUE(Runner_virtualAudioGetPitch(&dest, 100000, &scalar), "virtual per-voice pitch is authoritative");
+            CHECK_FLOAT(1.0f, scalar, "recorded per-voice pitch round-trips exactly");
+            Runner_virtualAudioSetGain(&dest, 100000, 0.33f);
+            Runner_virtualAudioSetPitch(&dest, 7, 1.5f);
+            CHECK_TRUE(Runner_virtualAudioGetGain(&dest, 100000, &scalar), "mutated virtual gain remains readable");
+            CHECK_FLOAT(0.33f, scalar, "instance-handle gain mutation updates the virtual table");
+            CHECK_TRUE(Runner_virtualAudioGetPitch(&dest, 100000, &scalar), "mutated virtual pitch remains readable");
+            CHECK_FLOAT(1.5f, scalar, "sound-asset pitch mutation reaches the matching virtual voice");
         } else if (frame == 1) {
             expectSeeds(&dest, nullptr, 0, "frame without randomize has no entropy events");
 
@@ -479,6 +520,8 @@ int main(void) {
             CHECK_FLOAT(0.5f, copiedFrame->audioTrackPositions[0].positionSeconds, "playback+record preserves first virtual audio position exactly");
             CHECK_FLOAT(12.25f, copiedFrame->audioTrackPositions[1].positionSeconds, "playback+record preserves second virtual audio position exactly");
             CHECK_TRUE(!copiedFrame->audioTrackPositions[1].playing, "playback+record preserves audio lifecycle state exactly");
+            CHECK_FLOAT(0.8f, copiedFrame->audioTrackPositions[0].gain, "playback+record preserves per-voice gain exactly");
+            CHECK_FLOAT(0.75f, copiedFrame->audioTrackPositions[1].pitch, "playback+record preserves per-voice pitch exactly");
         }
         CHECK_TRUE(arrlen(copiedFrame->randomizeSeeds) == 0, "unconsumed low-level seed copies remain empty in this direct API test");
     }
@@ -502,6 +545,10 @@ int main(void) {
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":-0.1,\"playing\":true}],\"randomize_seeds\":[]}");
     expectInvalidFrame("time log rejects duplicate audio instance ids",
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true},{\"instanceId\":100000,\"soundIndex\":8,\"position\":2,\"playing\":true}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects non-numeric audio gain",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"gain\":true}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects out-of-range audio pitch",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"pitch\":1000001}],\"randomize_seeds\":[]}");
     expectInvalidFrame("time log rejects fractional randomize seeds",
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[1.5]}");
     expectInvalidFrame("time log rejects out-of-range randomize seeds",

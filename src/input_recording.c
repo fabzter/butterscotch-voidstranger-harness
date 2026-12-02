@@ -1191,6 +1191,10 @@ static void TimeFrame_writeJson(const TimeFrame* frame, JsonWriter* writer) {
         JsonWriter_propertyDouble(writer, "position", (double) position->positionSeconds);
         JsonWriter_propertyBool(writer, "playing", position->playing);
         JsonWriter_propertyBool(writer, "looping", position->looping);
+        // gain/pitch are optional in legacy logs. NaN is the internal "unknown"
+        // sentinel and is deliberately not emitted because it is not valid JSON.
+        if (isfinite((double) position->gain)) JsonWriter_propertyDouble(writer, "gain", (double) position->gain);
+        if (isfinite((double) position->pitch)) JsonWriter_propertyDouble(writer, "pitch", (double) position->pitch);
         JsonWriter_endObject(writer);
     }
     JsonWriter_endArray(writer);
@@ -1269,7 +1273,7 @@ static bool strictTimeBoolField(JsonValue* object, const char* key, const char* 
 }
 
 static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* out) {
-    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing", "looping"};
+    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing", "looping", "gain", "pitch"};
     JsonValue* positions = timeRequiredField(frameObject, "audio_track_positions", "time frame");
     if (positions == nullptr) return false;
     if (!JsonReader_isArray(positions)) return timeSchemaFail("audio_track_positions", "expected array");
@@ -1280,7 +1284,7 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
     repeat(count, entryIndex) {
         JsonValue* entry = JsonReader_getArrayElement(positions, entryIndex);
         if (!JsonReader_isObject(entry)) return timeSchemaFail("audio_track_positions entry", "expected object");
-        if (!timeValidateObjectKeys(entry, entryKeys, 5, "audio_track_positions entry")) return false;
+        if (!timeValidateObjectKeys(entry, entryKeys, 7, "audio_track_positions entry")) return false;
 
         int64_t instanceId = 0;
         int64_t soundIndex = 0;
@@ -1299,6 +1303,26 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             if (!JsonReader_isBool(loopingValue)) return timeSchemaFail("looping", "expected boolean");
             looping = JsonReader_getBool(loopingValue);
         }
+        float gain = NAN;
+        JsonValue* gainValue = JsonReader_getJsonValueByKey(entry, "gain");
+        if (gainValue != nullptr) {
+            if (!JsonReader_isNumber(gainValue) || !isfinite(JsonReader_getDouble(gainValue))) {
+                return timeSchemaFail("gain", "expected finite number");
+            }
+            double gainNumber = JsonReader_getDouble(gainValue);
+            if (gainNumber < -1000000.0 || gainNumber > 1000000.0) return timeSchemaFail("gain", "number out of range");
+            gain = (float) gainNumber;
+        }
+        float pitch = NAN;
+        JsonValue* pitchValue = JsonReader_getJsonValueByKey(entry, "pitch");
+        if (pitchValue != nullptr) {
+            if (!JsonReader_isNumber(pitchValue) || !isfinite(JsonReader_getDouble(pitchValue))) {
+                return timeSchemaFail("pitch", "expected finite number");
+            }
+            double pitchNumber = JsonReader_getDouble(pitchValue);
+            if (pitchNumber < -1000000.0 || pitchNumber > 1000000.0) return timeSchemaFail("pitch", "number out of range");
+            pitch = (float) pitchNumber;
+        }
 
         repeat(arrlen(out->audioTrackPositions), prior) {
             if (out->audioTrackPositions[prior].instanceId == (int32_t) instanceId) {
@@ -1312,6 +1336,8 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             .positionSeconds = (float) positionSeconds,
             .playing = playing,
             .looping = looping,
+            .gain = gain,
+            .pitch = pitch,
         };
         arrput(out->audioTrackPositions, position);
     }

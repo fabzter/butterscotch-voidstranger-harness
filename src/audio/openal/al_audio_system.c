@@ -1480,6 +1480,9 @@ static int32_t alGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPo
             outPositions[count].soundIndex = inst->soundIndex;
             outPositions[count].positionSeconds = maGetTrackPosition(audio, inst->instanceId);
             outPositions[count].playing = isInstancePlaying(inst);
+            outPositions[count].looping = alSourceIsLooping(inst->alSource);
+            outPositions[count].gain = inst->currentGain;
+            outPositions[count].pitch = maGetSoundPitch(audio, inst->instanceId);
         }
         count++;
     }

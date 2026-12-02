@@ -1028,19 +1028,39 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
         if (audioVtable->playSoundWithInstanceId != nullptr && handbackAudioPositions != nullptr) {
             repeat(handbackAudioPositionCount, positionIndex) {
                 const AudioTrackPosition* position = &handbackAudioPositions[positionIndex];
-                bool isMusicHandle = runner->lastMusicInstance >= 0 && position->instanceId == runner->lastMusicInstance;
-                if (!position->playing || (!position->looping && !isMusicHandle)) continue;
+                // Every voice present in the terminal virtual table was alive in
+                // the uninterrupted lane, including paused voices and ordinary
+                // non-looping music/rhythm handles. runner->lastMusicInstance is
+                // dead legacy state in modern WADs and must not decide what is
+                // allowed to exist. A still-playing non-looping voice whose
+                // virtual cursor is already beyond its known duration is the
+                // only table entry that no longer corresponds to a live voice.
+                if (!position->looping && position->playing && audioVtable->getSoundLength != nullptr) {
+                    float lengthSeconds = audioVtable->getSoundLength(runner->audioSystem, position->soundIndex);
+                    if (lengthSeconds > 0.0f && position->positionSeconds >= lengthSeconds) continue;
+                }
                 int32_t realized = audioVtable->playSoundWithInstanceId(
                     runner->audioSystem,
                     position->soundIndex,
                     0,
-                    position->looping || isMusicHandle,
+                    position->looping,
                     position->instanceId
                 );
-                if (realized == position->instanceId && audioVtable->setTrackPosition != nullptr) {
-                    audioVtable->setTrackPosition(runner->audioSystem, position->instanceId, position->positionSeconds);
+                if (realized == position->instanceId) {
+                    if (audioVtable->setTrackPosition != nullptr) {
+                        audioVtable->setTrackPosition(runner->audioSystem, position->instanceId, position->positionSeconds);
+                    }
+                    if (isfinite((double) position->gain) && audioVtable->setSoundGain != nullptr) {
+                        audioVtable->setSoundGain(runner->audioSystem, position->instanceId, position->gain, 0);
+                    }
+                    if (isfinite((double) position->pitch) && audioVtable->setSoundPitch != nullptr) {
+                        audioVtable->setSoundPitch(runner->audioSystem, position->instanceId, position->pitch);
+                    }
+                    if (!position->playing && audioVtable->pauseSound != nullptr) {
+                        audioVtable->pauseSound(runner->audioSystem, position->instanceId);
+                    }
                 } else if (realized < 0) {
-                    logWarn("Restore: could not realize looping/music voice instance %d (sound %d) at handback\n",
+                    logWarn("Restore: could not realize active voice instance %d (sound %d) at handback\n",
                         position->instanceId, position->soundIndex);
                 }
             }
