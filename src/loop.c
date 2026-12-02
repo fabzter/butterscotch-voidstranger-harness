@@ -910,10 +910,17 @@ static bool restoreWaitForAckFile(const char* prefix, int32_t timeoutMs, Runner*
 }
 
 static void restoreCaptureHeldInput(Runner* runner, bool keyWasDown[GML_KEY_COUNT],
-    bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT]) {
+    bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT],
+    bool gamepadButtonWasDown[MAX_GAMEPADS][GP_BUTTON_COUNT]) {
     memcpy(keyWasDown, runner->keyboard->keyDown, sizeof(runner->keyboard->keyDown));
     repeat(GML_MOUSE_BUTTON_COUNT, button) {
         mouseButtonWasDown[button] = runner->mouse->buttonDown[button];
+    }
+    repeat(MAX_GAMEPADS, slotIndex) {
+        GamepadSlot* slot = runner->gamepads->slots + slotIndex;
+        repeat(GP_BUTTON_COUNT, button) {
+            gamepadButtonWasDown[slotIndex][button] = slot->buttonDown[button];
+        }
     }
 }
 
@@ -941,7 +948,8 @@ static void restoreNeutralizeInput(Runner* runner) {
 }
 
 static void restoreEmitNeutralizedReleases(Runner* runner, const bool keyWasDown[GML_KEY_COUNT],
-    const bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT]) {
+    const bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT],
+    const bool gamepadButtonWasDown[MAX_GAMEPADS][GP_BUTTON_COUNT]) {
     // Keyboard playback is transition-only. A key held by frame N-1 but absent
     // after neutralization must carry a release edge in frame N, or every
     // child-branch replay would keep it stuck down forever.
@@ -958,9 +966,27 @@ static void restoreEmitNeutralizedReleases(Runner* runner, const bool keyWasDown
             runner->mouse->buttonReleased[button] = true;
         }
     }
+    // Gamepad recording is absolute: a second-generation replay derives the
+    // handback transition from terminal-frame down=true followed by live-frame
+    // down=false. SDL live polling normally cannot produce that edge here
+    // because neutralization zeroes buttonDown before line-copying it into
+    // buttonDownPrev. Reconcile the live surface to the same transition truth:
+    // playback-held buttons keep previous-down provenance, continuous physical
+    // holds do not refire pressed, and absent holds emit exactly one release.
+    repeat(MAX_GAMEPADS, slotIndex) {
+        GamepadSlot* slot = runner->gamepads->slots + slotIndex;
+        repeat(GP_BUTTON_COUNT, button) {
+            bool wasDown = gamepadButtonWasDown[slotIndex][button];
+            if (!wasDown) continue;
+            slot->buttonDownPrev[button] = true;
+            slot->buttonPressed[button] = false;
+            slot->buttonReleased[button] = !slot->buttonDown[button];
+        }
+    }
 }
 
-static bool neutralizeEndedPlaybackInput(Runner* runner) {
+static bool neutralizeEndedPlaybackInput(Runner* runner, const CommandLineArgs* args,
+    SaveStateOperation* outOperation) {
     // Ordinary playback continuation has the same truth problem as restore
     // handback: once no recorded frame applies, a transition-only key held by
     // playback would otherwise remain synthetically stuck even when the physical
@@ -968,12 +994,21 @@ static bool neutralizeEndedPlaybackInput(Runner* runner) {
     // it, pump live input once, then emit truthful release edges for inputs
     // that did not come back. Physical keys held through playback cannot be
     // reconstructed portably; this is the documented conservative handoff.
+    if (outOperation != nullptr) *outOperation = SAVE_STATE_OPERATION_NONE;
     bool keyWasDown[GML_KEY_COUNT] = {0};
     bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT] = {0};
-    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown);
+    bool gamepadButtonWasDown[MAX_GAMEPADS][GP_BUTTON_COUNT] = {0};
+    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown, gamepadButtonWasDown);
     restoreNeutralizeInput(runner);
+    int32_t keyboardLastKeyBeforePlatformEvents = runner->keyboard->lastKey;
     bool closeRequested = platformHandleEvents();
-    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown);
+    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown, gamepadButtonWasDown);
+    // This second live pump is input-facing just like restore handback. Run it
+    // through the same meta-key filter so F9-F11 neither leak into game/debug
+    // input nor resurrect as synthesized playback-release edges.
+    SaveStateOperation operation = saveStateFilterHotkeys(
+        runner, args, true, keyboardLastKeyBeforePlatformEvents);
+    if (outOperation != nullptr) *outOperation = operation;
     return closeRequested;
 }
 
@@ -1005,7 +1040,8 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
     Runner_rebaseVirtualTimeRelease(runner);
     bool keyWasDown[GML_KEY_COUNT] = {0};
     bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT] = {0};
-    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown);
+    bool gamepadButtonWasDown[MAX_GAMEPADS][GP_BUTTON_COUNT] = {0};
+    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown, gamepadButtonWasDown);
     restoreNeutralizeInput(runner);
     // Pump once after playback is inactive so polled gamepad state can already
     // reflect live hardware on the first interactive frame.
@@ -1013,7 +1049,7 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
         logError("Restore: window closed during input handback\n");
         return false;
     }
-    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown);
+    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown, gamepadButtonWasDown);
 
     runner->audioOutputSuppressed = false;
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
@@ -2002,9 +2038,13 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // ordinary playback continuation must still not leave final-frame
                 // playback-held inputs stuck forever after the recording ends.
                 if (inputPlaybackJustEnded && !restoreFastForwardActive) {
-                    if (neutralizeEndedPlaybackInput(runner)) {
+                    SaveStateOperation playbackBoundaryOperation = SAVE_STATE_OPERATION_NONE;
+                    if (neutralizeEndedPlaybackInput(runner, &args, &playbackBoundaryOperation)) {
                         shouldWindowClose = true;
                         continue;
+                    }
+                    if (playbackBoundaryOperation != SAVE_STATE_OPERATION_NONE) {
+                        pendingSaveStateOperation = playbackBoundaryOperation;
                     }
                 }
 

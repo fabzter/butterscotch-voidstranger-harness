@@ -273,8 +273,11 @@ int main(void) {
     RunnerMouse_beginFrame(source.mouse);
     RunnerGamepad_beginFrame(source.gamepads);
     InputRecording_processFrame(recorder, &source, 1);
-    // A third dense frame lets the duplicate-key negative test exercise the
-    // explicit duplicate check (keys 0,1,0), which runs before density validation.
+    // A third dense frame releases the gamepad face button. Absolute gamepad
+    // recording must reconstruct exactly that release edge on playback; this is
+    // the same transition truth restore handback reconciles for live input.
+    source.gamepads->slots[0].buttonDown[0] = false;
+    source.gamepads->slots[0].buttonValue[0] = 0.0f;
     InputRecording_processFrame(recorder, &source, 2);
     CHECK_TRUE(InputRecording_save(recorder), "v2 InputRecording_save succeeds");
     InputRecording_free(recorder);
@@ -313,6 +316,15 @@ int main(void) {
     CHECK_TRUE(!containerDest.gamepads->slots[0].buttonPressed[0], "v2 frame 1 gamepad press edge does not refire");
     CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].description, "Test Controller") == 0, "v2 frame 1 gamepad metadata persists without duplication");
     CHECK_TRUE(strcmp(containerDest.gamepads->slots[0].guid, "test-guid-0123456789") == 0, "v2 frame 1 gamepad GUID persists without duplication");
+
+    RunnerKeyboard_beginFrame(containerDest.keyboard);
+    RunnerMouse_beginFrame(containerDest.mouse);
+    RunnerGamepad_beginFrame(containerDest.gamepads);
+    InputRecording_processFrame(v2Playback, &containerDest, 2);
+    CHECK_TRUE(!containerDest.gamepads->slots[0].buttonDown[0], "v2 frame 2 gamepad button is up");
+    CHECK_TRUE(containerDest.gamepads->slots[0].buttonDownPrev[0], "v2 frame 2 gamepad previous-down provenance is retained");
+    CHECK_TRUE(containerDest.gamepads->slots[0].buttonReleased[0], "v2 frame 2 gamepad release edge reconstructs");
+    CHECK_TRUE(!containerDest.gamepads->slots[0].buttonPressed[0], "v2 frame 2 gamepad release does not refire press");
 
     // Pre-Draw mouse reapplication is positional-only. It must recompute room
     // coordinates through the post-step camera while preserving mouse_clear()
