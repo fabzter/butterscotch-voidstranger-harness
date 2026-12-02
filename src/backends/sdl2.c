@@ -570,20 +570,24 @@ bool platformHandleEvents(void) {
 #else
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
+        bool playbackActive = InputRecording_isPlaybackActive(globalInputRecording);
         switch (e.type) {
-            default:
-                if (InputRecording_isPlaybackActive(globalInputRecording)) continue;
             case SDL_WINDOWEVENT:
             case SDL_QUIT:
-            // v2 playback keeps hotplug bookkeeping live (but not polling) so
-            // controllers can be polled normally once playback hands control
-            // back. v1 playback predates recorded gamepads: suppress hotplug
-            // exactly as the pinned baseline did, preserving byte-identical
-            // keyboard-only-suite replay even when physical hardware changes.
+                // Window lifecycle events are never game input. Even v1
+                // keyboard-only playback must observe close/resize; treating
+                // them as suppressible input made SDL_QUIT unreachable.
+                break;
             case SDL_CONTROLLERDEVICEADDED:
             case SDL_CONTROLLERDEVICEREMOVED:
-                if (InputRecording_isPlaybackActive(globalInputRecording)
-                    && !InputRecording_playbackHasGamepads(globalInputRecording)) continue;
+                // v2 playback keeps hotplug bookkeeping live (but not polling)
+                // so controllers can be polled normally once playback hands
+                // control back. v1 playback predates recorded gamepads: suppress
+                // hotplug exactly as the pinned baseline did.
+                if (playbackActive && !InputRecording_playbackHasGamepads(globalInputRecording)) continue;
+                break;
+            default:
+                if (playbackActive) continue;
                 break;
         }
         switch(e.type) {

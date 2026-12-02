@@ -274,6 +274,16 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
         sound = &dw->sond.sounds[soundIndex];
     }
 
+    if (ma->voiceAllocationSuppressed) {
+        // Preserve the backend's externally visible id sequence exactly (the
+        // real allocation path advances nextInstanceCounter twice) while
+        // consuming no mixer slot. The runner's virtual voice table is the
+        // authoritative GML-observable state during restore fast-forward.
+        int32_t instanceId = SOUND_INSTANCE_ID_BASE + ma->nextInstanceCounter++;
+        ma->nextInstanceCounter++;
+        return instanceId;
+    }
+
     SoundInstance* slot = findFreeSlot(ma);
     if (slot == nullptr) {
         logWarn("Audio: No free sound slots for sound %d\n", soundIndex);
@@ -373,6 +383,10 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
 static int32_t maPlayEncoded(AudioSystem* audio, const uint8_t* data, size_t bytes, bool loop) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
     if (!data || !bytes || !ma_engine_get_sample_rate(&ma->engine)) return -1;
+    if (ma->voiceAllocationSuppressed) {
+        int32_t instanceId = SOUND_INSTANCE_ID_BASE + ma->nextInstanceCounter++;
+        return instanceId;
+    }
     SoundInstance* slot = findFreeSlot(ma);
     ma_decoder_config config = ma_decoder_config_init_default();
     if (!slot || ma_decoder_init_memory(data, bytes, &config, &slot->decoder) != MA_SUCCESS) return -1;
@@ -1023,10 +1037,33 @@ static int32_t maGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPo
             outPositions[count].soundIndex = inst->soundIndex;
             outPositions[count].positionSeconds = maSoundTrackPosition(ma, inst);
             outPositions[count].playing = isInstancePlaying(inst);
+            outPositions[count].looping = ma_sound_is_looping(&inst->maSound);
         }
         count++;
     }
     return count;
+}
+
+static void maSetVoiceAllocationSuppressed(AudioSystem* audio, bool suppressed) {
+    ((MaAudioSystem*) audio)->voiceAllocationSuppressed = suppressed;
+}
+
+static int32_t maPlaySoundWithInstanceId(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop, int32_t instanceId) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (instanceId < SOUND_INSTANCE_ID_BASE || instanceId >= AUDIO_STREAM_INDEX_BASE) return -1;
+    repeat(MAX_SOUND_INSTANCES, i) {
+        if (ma->instances[i].active && ma->instances[i].instanceId == instanceId) return -1;
+    }
+    int32_t allocatedId = maPlaySound(audio, soundIndex, priority, loop);
+    if (allocatedId < 0) return -1;
+    SoundInstance* inst = findInstanceById(ma, allocatedId);
+    if (inst == nullptr) return -1;
+    // The allocated id is internal until this function returns. Rewriting it
+    // here preserves the exact GML handle the virtual voice table carried
+    // through fast-forward, so audio_is_playing/stop/seek keeps working after
+    // handback instead of desynchronizing onto a fresh id.
+    inst->instanceId = instanceId;
+    return instanceId;
 }
 
 // ===[ Vtable ]===
@@ -1071,6 +1108,8 @@ MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     maAudioSystemVtable.destroyStream = maDestroyStream;
     maAudioSystemVtable.playEncoded = maPlayEncoded;
     maAudioSystemVtable.getTrackPositions = maGetTrackPositions;
+    maAudioSystemVtable.setVoiceAllocationSuppressed = maSetVoiceAllocationSuppressed;
+    maAudioSystemVtable.playSoundWithInstanceId = maPlaySoundWithInstanceId;
     ma->base.vtable = &maAudioSystemVtable;
     return ma;
 }

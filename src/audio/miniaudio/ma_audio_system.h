@@ -47,6 +47,9 @@ typedef struct {
     AudioStreamEntry streams[MAX_AUDIO_STREAMS];
     ma_sound_group listenerGroups[MAX_LISTENERS];
     float listenerGains[MAX_LISTENERS];
+    // Restore fast-forward mode: GML-visible instance ids keep advancing, but
+    // no finite realtime mixer voice is allocated until interactive handback.
+    bool voiceAllocationSuppressed;
 } MaAudioSystem;
 
 MaAudioSystem* MaAudioSystem_create(DataWin* dataWin);

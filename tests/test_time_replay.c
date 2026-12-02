@@ -99,6 +99,15 @@ static void initTimeSourceRunner(Runner* runner, AudioSystem* audio) {
     runner->virtualTimeFrameLocked = true;
 }
 
+static void checkRandomMatchesSeed(const Runner* runner, uint32_t seed, const char* message) {
+    Random expected = Random_create(seed);
+    CHECK_INT64((int64_t) seed, (int64_t) runner->initialRandomSeed, message);
+    CHECK_TRUE(memcmp(runner->random.state, expected.state, sizeof(expected.state)) == 0,
+        "runner random state is exactly reseeded from boot provenance");
+    CHECK_INT64((int64_t) expected.index, (int64_t) runner->random.index,
+        "runner random index is exactly reseeded from boot provenance");
+}
+
 static char* readTextFile(const char* path) {
     FILE* file = fopen(path, "rb");
     if (file == nullptr) return nullptr;
@@ -216,6 +225,9 @@ int main(void) {
 
     Runner source;
     initTimeSourceRunner(&source, &audio);
+    static const uint32_t bootRandomSeed = 424242u;
+    source.initialRandomSeed = bootRandomSeed;
+    source.random = Random_create(bootRandomSeed);
 
     // Standalone newline-delimited frame API. Values intentionally jump
     // discontinuously; replay must treat them as data rather than deriving them
@@ -291,12 +303,21 @@ int main(void) {
     CHECK_TRUE(validLog != nullptr, "time log reads back");
     if (validLog != nullptr) {
         CHECK_TRUE(strstr(validLog, "\"version\":2") != nullptr, "time log is version 2");
+        CHECK_TRUE(strstr(validLog, "\"boot\"") != nullptr, "time log writes boot RNG provenance");
+        CHECK_TRUE(strstr(validLog, "\"initial_rng_seed\":424242") != nullptr,
+            "time log boot provenance contains the exact initial random seed");
         CHECK_TRUE(strstr(validLog, "\"init\"") != nullptr, "time log writes the init/bootstrap time frame");
         CHECK_TRUE(strstr(validLog, "\"session_time_ns\"") != nullptr, "time log writes exact session time");
         CHECK_TRUE(strstr(validLog, "\"playing\"") != nullptr, "time log writes audio lifecycle state");
         CHECK_TRUE(strstr(validLog, "\"randomize_seeds\"") != nullptr, "time log writes randomize entropy events");
         free(validLog);
     }
+
+    uint32_t roundTripBootSeed = 0;
+    CHECK_TRUE(TimeRecording_tryReadInitialRandomSeed(timePath, &roundTripBootSeed),
+        "startup boot-seed probe accepts the recorded v2 boot section");
+    CHECK_INT64((int64_t) bootRandomSeed, (int64_t) roundTripBootSeed,
+        "startup boot-seed probe round-trips the exact seed");
 
     TimeRecording* playback = TimeRecording_createPlayer(timePath, nullptr);
     CHECK_TRUE(TimeRecording_isPlaybackActive(playback), "time playback starts active");
@@ -307,6 +328,9 @@ int main(void) {
     // Game Start regression: before frame zero, the init environment is already
     // virtualized and its entropy event is authoritative.
     TimeRecording_prepareInit(playback, &dest);
+    checkRandomMatchesSeed(&dest, bootRandomSeed,
+        "playback reseeds the runner from boot RNG provenance before Game Start");
+    CHECK_TRUE(dest.randomizeEntropyEnabled, "v2 boot provenance enables live randomize replay semantics");
     CHECK_DOUBLE(initDelta, (double) dest.deltaTime, "init delta is virtualized before Game Start");
     CHECK_DOUBLE(initOsTime, Runner_osTimeMs(&dest), "init os time is virtualized before Game Start");
     CHECK_INT64(0, (int64_t) Runner_sessionTimeNanos(&dest), "init session time starts at the recorded zero base");
@@ -376,6 +400,54 @@ int main(void) {
     TimeRecording_free(playback);
     Runner_clearVirtualTimeState(&dest);
 
+    // `--seed` remains exact upstream-compatibility mode: even when replaying a
+    // new v2 artifact that carries boot provenance, fixed-seed playback does not
+    // reseed from the log and does not revive randomize().
+    TimeRecording* fixedPlayback = TimeRecording_createPlayer(timePath, nullptr);
+    CHECK_TRUE(fixedPlayback != nullptr, "fixed-seed compatibility playback opens the v2 log");
+    if (fixedPlayback != nullptr) {
+        static const uint32_t explicitSeed = 1337u;
+        Runner fixedDest;
+        memset(&fixedDest, 0, sizeof(fixedDest));
+        fixedDest.initialRandomSeed = explicitSeed;
+        fixedDest.random = Random_create(explicitSeed);
+        fixedDest.fixedSeedMode = true;
+        fixedDest.randomizeEntropyEnabled = false;
+        TimeRecording_prepareInit(fixedPlayback, &fixedDest);
+        checkRandomMatchesSeed(&fixedDest, explicitSeed,
+            "--seed playback keeps the explicit fixed boot seed instead of log provenance");
+        CHECK_TRUE(!fixedDest.randomizeEntropyEnabled, "--seed playback keeps randomize dead");
+        TimeRecording_finishInit(fixedPlayback, &fixedDest);
+        TimeRecording_free(fixedPlayback);
+        Runner_clearVirtualTimeState(&fixedDest);
+    }
+
+    // Legacy seedless v2 logs genuinely recorded dead-randomize behavior. Replay
+    // must preserve that environment rather than inventing a boot seed or
+    // enabling entropy their artifacts do not contain.
+    const char* legacySeedlessPath = "test_time_recording_legacy_seedless.json";
+    CHECK_TRUE(writeTextFile(legacySeedlessPath,
+        "{\"version\":2,\"init\":{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[]},\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":17,\"session_time_ns\":16000,\"audio_track_positions\":[],\"randomize_seeds\":[]}}}\n"),
+        "legacy seedless fixture write succeeds");
+    TimeRecording* legacyPlayback = TimeRecording_createPlayer(legacySeedlessPath, nullptr);
+    CHECK_TRUE(legacyPlayback != nullptr, "legacy seedless playback opens");
+    if (legacyPlayback != nullptr) {
+        static const uint32_t hostSeed = 987654u;
+        Runner legacyDest;
+        memset(&legacyDest, 0, sizeof(legacyDest));
+        legacyDest.initialRandomSeed = hostSeed;
+        legacyDest.random = Random_create(hostSeed);
+        legacyDest.randomizeEntropyEnabled = true;
+        TimeRecording_prepareInit(legacyPlayback, &legacyDest);
+        checkRandomMatchesSeed(&legacyDest, hostSeed,
+            "legacy seedless playback does not invent boot RNG provenance");
+        CHECK_TRUE(!legacyDest.randomizeEntropyEnabled, "legacy seedless playback keeps randomize dead");
+        TimeRecording_finishInit(legacyPlayback, &legacyDest);
+        TimeRecording_free(legacyPlayback);
+        Runner_clearVirtualTimeState(&legacyDest);
+    }
+    remove(legacySeedlessPath);
+
     // Playback+record copies the authoritative virtual audio channel rather
     // than re-reading the best-effort physical backend.
     const char* copyPath = "test_time_recording_copy.json";
@@ -391,6 +463,12 @@ int main(void) {
     CHECK_TRUE(TimeRecording_save(branchCopy), "playback+record time log save succeeds");
     TimeRecording_free(branchCopy);
     Runner_clearVirtualTimeState(&branchDest);
+
+    uint32_t copiedBootSeed = 0;
+    CHECK_TRUE(TimeRecording_tryReadInitialRandomSeed(copyPath, &copiedBootSeed),
+        "playback+record branch artifact preserves boot RNG provenance");
+    CHECK_INT64((int64_t) bootRandomSeed, (int64_t) copiedBootSeed,
+        "playback+record branch artifact preserves the exact initial random seed");
 
     TimeRecording* copyPlayback = TimeRecording_createPlayer(copyPath, nullptr);
     CHECK_TRUE(copyPlayback != nullptr && copyPlayback->playbackFrameCount == 3, "playback+record time log round-trips its frame count");

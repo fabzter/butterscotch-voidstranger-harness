@@ -2550,6 +2550,9 @@ Runner* Runner_create(DataWin* dataWin, VMContext* vm, Renderer* renderer, FileS
     runner->viewportW = 1;
     runner->viewportH = 1;
     runner->random = Random_create(randomSeed);
+    runner->initialRandomSeed = randomSeed;
+    runner->fixedSeedMode = false;
+    runner->randomizeEntropyEnabled = true;
     runner->paused = false;
     runner->drawEnabled = true;
     runner->audioOutputSuppressed = false;

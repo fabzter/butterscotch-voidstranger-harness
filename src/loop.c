@@ -419,6 +419,43 @@ TimeRecording* globalTimeRecording = nullptr;
 // the first unrecorded interactive frame.
 static bool restoreFastForwardActive = false;
 
+// A quickload/rewind control operation transfers ownership of the live branch
+// to the Python orchestrator. If the old window is closed while it is parked
+// for that operation, the old engine must disappear quietly: running the
+// game's End-of-Game handlers or flushing its stale in-memory logs would race
+// the replacement engine that already owns sandbox/ and live/.
+static bool saveStateSuppressShutdownWrites = false;
+
+static uint32_t generateInitialRandomSeed(void) {
+    uint32_t seed = 0;
+#ifdef _WIN32
+    if (rand_s(&seed) == 0 && seed != 0) return seed;
+#else
+    FILE* entropy = fopen("/dev/urandom", "rb");
+    if (entropy != nullptr) {
+        size_t bytesRead = fread(&seed, 1, sizeof(seed), entropy);
+        fclose(entropy);
+        if (bytesRead == sizeof(seed) && seed != 0) return seed;
+    }
+#endif
+    // Fallback is still process/host entropy rather than a constant: mix two
+    // independent clocks, the process id, and an ASLR-sensitive address.
+    uint64_t a = nowNanos();
+    uint64_t b = nowRealtimeNanos();
+#ifdef _WIN32
+    uint64_t pid = (uint64_t) GetCurrentProcessId();
+#else
+    uint64_t pid = (uint64_t) getpid();
+#endif
+    uint64_t addr = (uint64_t) (uintptr_t) &seed;
+    uint64_t mixed = a ^ (b << 1) ^ (pid << 32) ^ addr;
+    mixed ^= mixed >> 33;
+    mixed *= 0xff51afd7ed558ccdULL;
+    mixed ^= mixed >> 33;
+    seed = (uint32_t) mixed;
+    return seed != 0 ? seed : 1u;
+}
+
 static bool restoreFileExists(const char* path) {
     FILE* file = fopen(path, "rb");
     if (file == nullptr) return false;
@@ -705,9 +742,58 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
         logWarn("SaveState: controller rejected %s; resuming unchanged\n", operationName);
     } else if (result == SAVE_STATE_RESPONSE_CLOSED) {
         logInfo("SaveState: window closed while waiting for %s controller\n", operationName);
+        if (operation == SAVE_STATE_OPERATION_QUICKLOAD || operation == SAVE_STATE_OPERATION_REWIND) {
+            saveStateSuppressShutdownWrites = true;
+        }
     }
     free(controlDir);
     return result != SAVE_STATE_RESPONSE_CLOSED;
+}
+
+// Reserve and consume F9-F11 at exactly one input boundary. Filtering is a
+// separate helper because restore handback performs a second live platform
+// pump after playback ends; that pump must pass through the same meta-key
+// filter before any legacy debug handler or recording capture can observe it.
+static SaveStateOperation saveStateFilterHotkeys(Runner* runner, const CommandLineArgs* args,
+    bool inputLive, int32_t keyboardLastKeyBeforePlatformEvents) {
+    if (args->saveStateDir == nullptr) return SAVE_STATE_OPERATION_NONE;
+
+    bool f9Pressed = inputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F9);
+    bool f10Pressed = inputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F10);
+    bool f11Pressed = inputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F11);
+    SaveStateOperation pending = SAVE_STATE_OPERATION_NONE;
+    if (f9Pressed) pending = SAVE_STATE_OPERATION_QUICKSAVE;
+    else if (f10Pressed) pending = SAVE_STATE_OPERATION_QUICKLOAD;
+    else if (f11Pressed) pending = SAVE_STATE_OPERATION_REWIND;
+
+    bool saveStateKeyActive = false;
+    repeat(3, keyIndex) {
+        int32_t key = VK_F9 + keyIndex;
+        saveStateKeyActive = saveStateKeyActive || runner->keyboard->keyDown[key]
+            || runner->keyboard->keyPressed[key] || runner->keyboard->keyReleased[key];
+    }
+    if (!saveStateKeyActive) return pending;
+
+    repeat(3, keyIndex) {
+        RunnerKeyboard_clear(runner->keyboard, VK_F9 + keyIndex);
+    }
+    // Do not roll back lastKey unconditionally: a gameplay key pressed in the
+    // same pump as F9-F11 is still game input. Only erase the meta key itself,
+    // then reconstruct the latest non-meta press in platform-event order.
+    if (runner->keyboard->lastKey == VK_F9 || runner->keyboard->lastKey == VK_F10 ||
+        runner->keyboard->lastKey == VK_F11) {
+        int32_t reconstructedLastKey = keyboardLastKeyBeforePlatformEvents;
+        bool nonMetaPressedThisFrame = false;
+        repeat(GML_KEY_COUNT, key) {
+            if (key == VK_F9 || key == VK_F10 || key == VK_F11) continue;
+            if (runner->keyboard->keyPressed[key]) nonMetaPressedThisFrame = true;
+        }
+        if (nonMetaPressedThisFrame) {
+            reconstructedLastKey = runner->keyboard->lastNonSaveStateKey;
+        }
+        runner->keyboard->lastKey = reconstructedLastKey;
+    }
+    return pending;
 }
 
 static double restoreProgressFraction(int32_t completedFrames) {
@@ -823,13 +909,21 @@ static bool restoreWaitForAckFile(const char* prefix, int32_t timeoutMs, Runner*
     return ok;
 }
 
+static void restoreCaptureHeldInput(Runner* runner, bool keyWasDown[GML_KEY_COUNT],
+    bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT]) {
+    memcpy(keyWasDown, runner->keyboard->keyDown, sizeof(runner->keyboard->keyDown));
+    repeat(GML_MOUSE_BUTTON_COUNT, button) {
+        mouseButtonWasDown[button] = runner->mouse->buttonDown[button];
+    }
+}
+
 static void restoreNeutralizeInput(Runner* runner) {
     // Playback ends by no longer applying recorded frames. Without this step a
     // key/button held in the final recorded frame could remain synthetically
     // stuck forever. Physical keys already held through the hidden fast-forward
-    // cannot be reconstructed portably; that edge is accepted because the user
-    // is not meant to interact before handback. Gamepads are repolled live on
-    // the next platform pump once playback is inactive.
+    // cannot be reconstructed portably; handback therefore starts from a
+    // neutral input surface and then records truthful release edges for the
+    // playback-held inputs that do not come back from the first live pump.
     RunnerKeyboard_clear(runner->keyboard, VK_ANYKEY);
     RunnerMouse_clear(runner->mouse, GML_MB_ANY);
     runner->mouse->lastButton = GML_MB_NONE;
@@ -846,12 +940,50 @@ static void restoreNeutralizeInput(Runner* runner) {
     }
 }
 
+static void restoreEmitNeutralizedReleases(Runner* runner, const bool keyWasDown[GML_KEY_COUNT],
+    const bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT]) {
+    // Keyboard playback is transition-only. A key held by frame N-1 but absent
+    // after neutralization must carry a release edge in frame N, or every
+    // child-branch replay would keep it stuck down forever.
+    repeat(GML_KEY_COUNT, key) {
+        if (keyWasDown[key] && !runner->keyboard->keyDown[key]) {
+            runner->keyboard->keyReleased[key] = true;
+        }
+    }
+    // Mouse frames are absolute, but their pressed/released masks are explicit
+    // because a physical click can begin and end inside one frame. Preserve the
+    // same truth for a playback-held button neutralized at handback.
+    repeat(GML_MOUSE_BUTTON_COUNT, button) {
+        if (mouseButtonWasDown[button] && !runner->mouse->buttonDown[button]) {
+            runner->mouse->buttonReleased[button] = true;
+        }
+    }
+}
+
+static bool neutralizeEndedPlaybackInput(Runner* runner) {
+    // Ordinary playback continuation has the same truth problem as restore
+    // handback: once no recorded frame applies, a transition-only key held by
+    // playback would otherwise remain synthetically stuck even when the physical
+    // input surface is neutral. Capture the playback-held surface, neutralize
+    // it, pump live input once, then emit truthful release edges for inputs
+    // that did not come back. Physical keys held through playback cannot be
+    // reconstructed portably; this is the documented conservative handoff.
+    bool keyWasDown[GML_KEY_COUNT] = {0};
+    bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT] = {0};
+    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown);
+    restoreNeutralizeInput(runner);
+    bool closeRequested = platformHandleEvents();
+    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown);
+    return closeRequested;
+}
+
 static bool restorePlaybackExhausted(void) {
     return globalInputRecording != nullptr && globalInputRecording->isPlayback && globalInputRecording->playbackEnded
         && globalTimeRecording != nullptr && globalTimeRecording->isPlayback && globalTimeRecording->playbackEnded;
 }
 
-static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args, uint64_t* lastFrameStartTime) {
+static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args, uint64_t* lastFrameStartTime,
+    const AudioTrackPosition* handbackAudioPositions, size_t handbackAudioPositionCount) {
     uint64_t interactiveBaseTime = 0;
     if (args->restoreHandshakePath != nullptr) {
         double virtualTimeBaseMs = Runner_virtualTimeBase(runner);
@@ -871,6 +1003,9 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
 
     restoreFastForwardActive = false;
     Runner_rebaseVirtualTimeRelease(runner);
+    bool keyWasDown[GML_KEY_COUNT] = {0};
+    bool mouseButtonWasDown[GML_MOUSE_BUTTON_COUNT] = {0};
+    restoreCaptureHeldInput(runner, keyWasDown, mouseButtonWasDown);
     restoreNeutralizeInput(runner);
     // Pump once after playback is inactive so polled gamepad state can already
     // reflect live hardware on the first interactive frame.
@@ -878,10 +1013,39 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
         logError("Restore: window closed during input handback\n");
         return false;
     }
+    restoreEmitNeutralizedReleases(runner, keyWasDown, mouseButtonWasDown);
 
     runner->audioOutputSuppressed = false;
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
-        runner->audioSystem->vtable->setMasterGain(runner->audioSystem, runner->requestedMasterGain);
+        AudioSystemVtable* audioVtable = runner->audioSystem->vtable;
+        if (audioVtable->setVoiceAllocationSuppressed != nullptr) {
+            audioVtable->setVoiceAllocationSuppressed(runner->audioSystem, false);
+        }
+        // No real voices were allocated during fast-forward, but stop-all is
+        // deliberately harmless insurance for launch-time/backend edge cases:
+        // an accumulated pre-restore voice must not erupt over handback.
+        audioVtable->stopAll(runner->audioSystem);
+        if (audioVtable->playSoundWithInstanceId != nullptr && handbackAudioPositions != nullptr) {
+            repeat(handbackAudioPositionCount, positionIndex) {
+                const AudioTrackPosition* position = &handbackAudioPositions[positionIndex];
+                bool isMusicHandle = runner->lastMusicInstance >= 0 && position->instanceId == runner->lastMusicInstance;
+                if (!position->playing || (!position->looping && !isMusicHandle)) continue;
+                int32_t realized = audioVtable->playSoundWithInstanceId(
+                    runner->audioSystem,
+                    position->soundIndex,
+                    0,
+                    position->looping || isMusicHandle,
+                    position->instanceId
+                );
+                if (realized == position->instanceId && audioVtable->setTrackPosition != nullptr) {
+                    audioVtable->setTrackPosition(runner->audioSystem, position->instanceId, position->positionSeconds);
+                } else if (realized < 0) {
+                    logWarn("Restore: could not realize looping/music voice instance %d (sound %d) at handback\n",
+                        position->instanceId, position->soundIndex);
+                }
+            }
+        }
+        audioVtable->setMasterGain(runner->audioSystem, runner->requestedMasterGain);
     }
 
     if (interactiveBaseTime == 0) interactiveBaseTime = nowNanos();
@@ -905,6 +1069,10 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
     logInfo("Restore: interactive handback at frame %d (slot %d, meta-visibility %s)\n",
         runner->frameCount, args->restoreSlot,
         args->metaVisibility == META_VISIBILITY_AUTHENTIC ? "authentic" : "invisible");
+    // Ownership transfer is complete only now. Interactive shutdown after this
+    // point may flush the continuation normally; every earlier close/crash was
+    // a cancelled restore and stayed quiet.
+    saveStateSuppressShutdownWrites = false;
     return true;
 }
 
@@ -928,6 +1096,7 @@ static volatile sig_atomic_t crashSaveInProgress = 0;
 static void saveRecordingOnCrash(void) {
     if (crashSaveInProgress) return;
     crashSaveInProgress = 1;
+    if (saveStateSuppressShutdownWrites) return;
     if (globalInputRecording != nullptr && globalInputRecording->isRecording) {
         InputRecording_save(globalInputRecording);
     }
@@ -958,16 +1127,24 @@ static void installCrashHandlers(void) {
 #endif
 
 void saveInputRecording() {
-    // Save input/time recordings if active, then free them as a pair.
+    // Save input/time recordings if active, then free them as a pair. A
+    // superseded quickload/rewind engine owns no live files: its branch tip
+    // was archived before restore and the replacement process is already
+    // recording the continuation, so flushing here would be cross-generation
+    // corruption rather than crash recovery.
+    bool suppressWrites = saveStateSuppressShutdownWrites;
+    if (suppressWrites) {
+        logInfo("SaveState: superseded engine exiting without flushing stale recordings\n");
+    }
     if (globalInputRecording != nullptr) {
-        if (globalInputRecording->isRecording) {
+        if (globalInputRecording->isRecording && !suppressWrites) {
             InputRecording_save(globalInputRecording);
         }
         InputRecording_free(globalInputRecording);
         globalInputRecording = nullptr;
     }
     if (globalTimeRecording != nullptr) {
-        if (globalTimeRecording->isRecording) {
+        if (globalTimeRecording->isRecording && !suppressWrites) {
             TimeRecording_save(globalTimeRecording);
         }
         TimeRecording_free(globalTimeRecording);
@@ -1507,8 +1684,31 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
         }
 
+        // Initialize the runner. `--seed` is the exact upstream-compatibility
+        // mode and therefore wins over every other provenance source. Without
+        // it, replay consumes the recorded boot seed when present; seedless
+        // interactive runs draw genuine host entropy and the recorder persists
+        // that value in the v2 boot section.
+        uint32_t initialRandomSeed = args.seed;
+        bool initialSeedFromLog = false;
+        if (!args.hasSeed && args.playbackInputsPath != nullptr && args.timeLogPath != nullptr) {
+            FILE* timeProbe = fopen(args.timeLogPath, "rb");
+            bool timeLogExists = timeProbe != nullptr;
+            if (timeProbe != nullptr) fclose(timeProbe);
+            uint32_t loggedSeed = 0;
+            if (timeLogExists && TimeRecording_tryReadInitialRandomSeed(args.timeLogPath, &loggedSeed)) {
+                initialRandomSeed = loggedSeed;
+                initialSeedFromLog = true;
+            }
+        }
+        if (!initialSeedFromLog && !args.hasSeed) {
+            initialRandomSeed = generateInitialRandomSeed();
+        }
+
         // Initialize the runner
-        Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
+        Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, initialRandomSeed);
+        runner->fixedSeedMode = args.hasSeed;
+        if (args.hasSeed) runner->randomizeEntropyEnabled = false;
 
         if (!args.lazyTextures) {
             repeat(runner->dataWin->txtr.count, i) {
@@ -1599,9 +1799,17 @@ int loop(CommandLineArgs args, const char *argv0) {
         }
         restoreFastForwardActive = args.restoreSlot >= 0;
         if (restoreFastForwardActive) {
+            // Until handback proves ownership, a close/crash of this replacement
+            // is a cancelled restore, not a branch tip. The immutable slot and
+            // the archived pre-restore tip are the recovery artifacts; a partial
+            // in-memory fast-forward flush must never overwrite them.
+            saveStateSuppressShutdownWrites = true;
             runner->audioOutputSuppressed = true;
             runner->requestedMasterGain = 1.0f;
             if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
+                if (runner->audioSystem->vtable->setVoiceAllocationSuppressed != nullptr) {
+                    runner->audioSystem->vtable->setVoiceAllocationSuppressed(runner->audioSystem, true);
+                }
                 runner->audioSystem->vtable->setMasterGain(runner->audioSystem, 0.0f);
             }
             logInfo("Restore: fast-forwarding recorded tail for slot %d with rendering and audio output suppressed\n", args.restoreSlot);
@@ -1656,6 +1864,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         TimeRecording_finishInit(globalTimeRecording, runner);
 
         // Main loop
+        const bool legacyDebugKeysEnabled = runner->debugMode || args.testLegacyDebugKeys;
         bool debugShowCollisionMasks = false;
         size_t overlayCachedMemBytes = 0;
         uint64_t overlayLastMemCheck = 0;
@@ -1687,7 +1896,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // including when the player closes the window. This triggers the game's own
                 // handlers (obj_inventory calls exit_game, which saves game + settings).
                 // Skip if game_end() already fired it (runner->shouldExit was set there).
-                if (shouldWindowClose && !runner->shouldExit) {
+                if (shouldWindowClose && !runner->shouldExit && !saveStateSuppressShutdownWrites) {
                     Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_END_OF_GAME);
                 }
                 actuallyShuttingDown = true;
@@ -1724,62 +1933,17 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
             if (shieldLiveInput) InputLiveStateSnapshot_restore(&liveInputSnapshot, runner);
 
-            SaveStateOperation pendingSaveStateOperation = SAVE_STATE_OPERATION_NONE;
-            if (args.saveStateDir != nullptr) {
-                // Reserve F9-F11 whenever the save-state surface is active, not
-                // only on stepped frames. Otherwise a paused press would fall
-                // through to F10/F11's legacy debug handlers. Playback never
-                // owns these controls: restore fast-forward is input-shielded
-                // and InputFrame_apply drops meta keys from recorded frames.
-                bool saveStateInputLive = !restoreFastForwardActive;
-                bool f9Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F9);
-                bool f10Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F10);
-                bool f11Pressed = saveStateInputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F11);
-                if (f9Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKSAVE;
-                else if (f10Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_QUICKLOAD;
-                else if (f11Pressed) pendingSaveStateOperation = SAVE_STATE_OPERATION_REWIND;
+            SaveStateOperation pendingSaveStateOperation = saveStateFilterHotkeys(
+                runner, &args, !restoreFastForwardActive, keyboardLastKeyBeforePlatformEvents);
 
-                bool saveStateKeyActive = false;
-                repeat(3, keyIndex) {
-                    int32_t key = VK_F9 + keyIndex;
-                    saveStateKeyActive = saveStateKeyActive || runner->keyboard->keyDown[key]
-                        || runner->keyboard->keyPressed[key] || runner->keyboard->keyReleased[key];
-                }
-                if (saveStateKeyActive) {
-                    repeat(3, keyIndex) {
-                        RunnerKeyboard_clear(runner->keyboard, VK_F9 + keyIndex);
-                    }
-                    // Do not roll back lastKey unconditionally: a gameplay key
-                    // pressed in the same pump as F9-F11 is still game input.
-                    // Only erase the meta key itself, then reconstruct the
-                    // latest non-meta press in actual platform-event order.
-                    if (runner->keyboard->lastKey == VK_F9 || runner->keyboard->lastKey == VK_F10 ||
-                        runner->keyboard->lastKey == VK_F11) {
-                        int32_t reconstructedLastKey = keyboardLastKeyBeforePlatformEvents;
-                        bool nonMetaPressedThisFrame = false;
-                        repeat(GML_KEY_COUNT, key) {
-                            if (key == VK_F9 || key == VK_F10 || key == VK_F11) continue;
-                            if (runner->keyboard->keyPressed[key]) nonMetaPressedThisFrame = true;
-                        }
-                        if (nonMetaPressedThisFrame) {
-                            // RunnerKeyboard_onKeyDown updates this in actual
-                            // platform-event order, unlike a post-hoc scan of
-                            // the pressed array (which has no ordering data).
-                            reconstructedLastKey = runner->keyboard->lastNonSaveStateKey;
-                        }
-                        runner->keyboard->lastKey = reconstructedLastKey;
-                    }
-                }
-            }
-
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
                 bool isPaused = Runner_isPaused(runner);
                 Runner_setPaused(runner, !isPaused);
             }
             bool enteringPause = runner->paused && !wasPaused;
             bool shouldStep = !runner->paused;
             bool shouldRender = !runner->paused || enteringPause;
-            if (runner->debugMode && runner->paused) {
+            if (legacyDebugKeysEnabled && runner->paused) {
                 shouldStep = RunnerKeyboard_checkPressed(runner->keyboard, 'O');
                 if (shouldStep) {
                     shouldRender = true;
@@ -1796,15 +1960,51 @@ int loop(CommandLineArgs args, const char *argv0) {
                     logInfo("Frame %d (Start)\n", runner->frameCount);
                 }
 
-                // Process input/time recording/playback after platform events and
-                // before Runner_step. Time playback runs after input playback and
-                // replaces the wall-derived delta with the recorded frame's data.
+                // Apply recorded input/time first. On the exact handback frame
+                // the restore transition must then finish BEFORE either recording
+                // captures frame N: frame N is the first interactive frame, not a
+                // falsified hybrid of fast-forward playback and post-handback sim.
                 int32_t recordingFrameNumber = inputFrameCount++;
-                InputRecording_processFrame(globalInputRecording, runner, recordingFrameNumber);
-                TimeRecording_processFrame(globalTimeRecording, runner, recordingFrameNumber);
+                bool inputPlaybackWasEnded = globalInputRecording != nullptr && globalInputRecording->playbackEnded;
+                InputRecording_applyPlaybackFrame(globalInputRecording, runner, recordingFrameNumber);
+                bool inputPlaybackJustEnded = globalInputRecording != nullptr && globalInputRecording->isPlayback &&
+                    !inputPlaybackWasEnded && globalInputRecording->playbackEnded;
+                // Restore fast-forward has its own handback transition below;
+                // ordinary playback continuation must still not leave final-frame
+                // playback-held inputs stuck forever after the recording ends.
+                if (inputPlaybackJustEnded && !restoreFastForwardActive) {
+                    if (neutralizeEndedPlaybackInput(runner)) {
+                        shouldWindowClose = true;
+                        continue;
+                    }
+                }
+
+                // Time playback exhaustion releases/clears the virtual audio
+                // table before restoreCompleteHandback runs. Snapshot the
+                // terminal authoritative table here; handback uses it only to
+                // materialize still-playing looping/music voices, never to
+                // replay one-shot SFX accumulated through fast-forward.
+                AudioTrackPosition* handbackAudioPositions = nullptr;
+                if (restoreFastForwardActive && runner->virtualAudioPositionsActive) {
+                    repeat(arrlen(runner->virtualAudioPositions), audioIndex) {
+                        arrput(handbackAudioPositions, runner->virtualAudioPositions[audioIndex]);
+                    }
+                }
+                TimeRecording_applyPlaybackFrame(globalTimeRecording, runner, recordingFrameNumber);
 
                 if (restoreFastForwardActive && restorePlaybackExhausted()) {
-                    if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime)) exit(1);
+                    if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime,
+                            handbackAudioPositions, (size_t) arrlen(handbackAudioPositions))) exit(1);
+
+                    // restoreCompleteHandback performs the first unshielded live
+                    // platform pump. F9-F11 arriving in that pump are save-state
+                    // control input, never game input or legacy debug input.
+                    SaveStateOperation handbackOperation = saveStateFilterHotkeys(
+                        runner, &args, true, VK_NOKEY);
+                    if (handbackOperation != SAVE_STATE_OPERATION_NONE) {
+                        pendingSaveStateOperation = handbackOperation;
+                    }
+
                     if (args.testRestoreIniProbeFile != nullptr) {
                         // Read through the same builtin INI implementation immediately
                         // after handback invalidation. This proves engine-side file
@@ -1829,6 +2029,10 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // fast-forward, only buffer presentation resumes here.
                     restoreHandbackRecordingFrame = recordingFrameNumber;
                 }
+
+                InputRecording_captureFrame(globalInputRecording, runner);
+                TimeRecording_captureFrame(globalTimeRecording, runner);
+                arrfree(handbackAudioPositions);
 
                 if (restoreHandbackRecordingFrame >= 0 && args.testPostHandbackInputKey >= 0) {
                     int32_t elapsedSinceHandback = recordingFrameNumber - restoreHandbackRecordingFrame;
@@ -1861,7 +2065,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Go to next room
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEUP)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEUP)) {
                 DataWin* dw = runner->dataWin;
                 if ((int32_t) dw->gen8.roomOrderCount > runner->currentRoomOrderPosition + 1) {
                     int32_t nextIdx = dw->gen8.roomOrder[runner->currentRoomOrderPosition + 1];
@@ -1872,7 +2076,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Go to previous room
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEDOWN)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEDOWN)) {
                 DataWin* dw = runner->dataWin;
                 if (runner->currentRoomOrderPosition > 0) {
                     int32_t prevIdx = dw->gen8.roomOrder[runner->currentRoomOrderPosition - 1];
@@ -1883,12 +2087,12 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Dump runner state to console
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F12)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F12)) {
                 logDebug("Dumping runner state at frame %d\n", runner->frameCount);
                 Runner_dumpState(runner);
             }
 
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F11)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F11)) {
                 logDebug("Dumping runner state at frame %d\n", runner->frameCount);
                 char* json = Runner_dumpStateJson(runner);
 
@@ -1920,21 +2124,21 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Toggle the debug overlay
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F1)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F1)) {
                 showDebugOverlay = !showDebugOverlay;
                 shouldRender = true;
                 logDebug("Debug overlay %s!\n", showDebugOverlay ? "enabled" : "disabled");
             }
 
             // Toggle the collision mask debug overlay
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F2)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F2)) {
                 debugShowCollisionMasks = !debugShowCollisionMasks;
                 shouldRender = true;
                 logDebug("Collision mask overlay %s!\n", debugShowCollisionMasks ? "enabled" : "disabled");
             }
 
             // Enable free cam
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F3)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F3)) {
                 runner->freeCamPanX = 0.0f;
                 runner->freeCamPanY = 0.0f;
                 runner->freeCamZoom = 1.0f;
@@ -1963,7 +2167,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
 
             // Reset global interact state because I HATE when I get stuck while moving through rooms
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_F10)) {
+            if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F10)) {
                 int32_t interactVarId = shget(runner->vmContext->varNameMap, "interact");
 
                 Instance_setSelfVar(runner->vmContext->globalScopeInstance, interactVarId, RValue_makeInt32(0));
@@ -2123,7 +2327,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // legacy live-cursor behavior.
                 bool useRecordedMouse = InputRecording_isPlaybackActive(globalInputRecording)
                     && InputRecording_playbackHasMouse(globalInputRecording);
-                if (!useRecordedMouse) {
+                if (useRecordedMouse) {
+                    InputRecording_reapplyPlaybackMouse(globalInputRecording, runner);
+                } else {
                     double mx, my;
                     platformGetMousePos(&mx, &my);
                     Runner_updateMousePosition(runner, winW, winH, mx, my);
@@ -2279,7 +2485,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             // Attribute all entropy through the end of the iteration to the
             // frame that the sim just executed, rather than only to Runner_step.
             TimeRecording_finishFrame(globalTimeRecording, runner);
-            if (shouldStep && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
+            if (shouldStep && !restoreFastForwardActive && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
                 repeat(testControlRequestCount, requestIndex) {
                     if (testControlBoundaries[requestIndex] == inputFrameCount) {
                         // This is deliberately a direct control-plane trigger,

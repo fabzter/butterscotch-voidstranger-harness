@@ -30,6 +30,7 @@ typedef struct {
     int32_t soundIndex;
     float positionSeconds;
     bool playing;
+    bool looping;
 } AudioTrackPosition;
 
 typedef struct {
@@ -75,6 +76,12 @@ typedef struct {
     // that do not implement this hook simply expose no positions to the time
     // recorder; the hook must not mutate playback state.
     int32_t (*getTrackPositions)(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions);
+    // Optional restore-fast-forward controls. Suppressed allocation returns the
+    // same deterministic instance-id sequence without touching finite mixer
+    // voices; realizeVoice materializes one virtual voice at handback with its
+    // original GML-visible instance id where the backend supports it.
+    void (*setVoiceAllocationSuppressed)(AudioSystem* audio, bool suppressed);
+    int32_t (*playSoundWithInstanceId)(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop, int32_t instanceId);
 } AudioSystemVtable;
 
 // ===[ AudioSystem Base Struct ]===

@@ -15,6 +15,14 @@
 
 #include "stb_ds.h"
 
+#ifdef _WIN32
+#include <process.h>
+#define bsGetProcessId() ((int) _getpid())
+#else
+#include <unistd.h>
+#define bsGetProcessId() ((int) getpid())
+#endif
+
 // ===[ InputFrame helpers ]===
 
 static void InputFrame_destroy(InputFrame* frame) {
@@ -117,6 +125,39 @@ static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys,
     return frame;
 }
 
+static void InputFrame_applyMouse(const InputFrame* frame, Runner* runner) {
+    if (frame == nullptr || runner == nullptr) return;
+    RunnerMouseState* mouse = runner->mouse;
+    if (mouse == nullptr || !frame->hasMouse) return;
+
+    bool previousDown[GML_MOUSE_BUTTON_COUNT];
+    memcpy(previousDown, mouse->buttonDown, sizeof(previousDown));
+
+    repeat(GML_MOUSE_BUTTON_COUNT, button) {
+        bool down = (frame->mouseButtonMask & ((uint32_t) 1u << button)) != 0;
+        bool pressed = frame->hasMouseButtonEdges
+            ? (frame->mouseButtonPressedMask & ((uint32_t) 1u << button)) != 0
+            : down && !previousDown[button];
+        bool released = frame->hasMouseButtonEdges
+            ? (frame->mouseButtonReleasedMask & ((uint32_t) 1u << button)) != 0
+            : !down && previousDown[button];
+        mouse->buttonDown[button] = down;
+        mouse->buttonPressed[button] = pressed;
+        mouse->buttonReleased[button] = released;
+    }
+
+    mouse->screenX = frame->mouseScreenX;
+    mouse->screenY = frame->mouseScreenY;
+    mouse->normalizedX = frame->mouseNormalizedX;
+    mouse->normalizedY = frame->mouseNormalizedY;
+    mouse->roomX = frame->mouseX;
+    mouse->roomY = frame->mouseY;
+    mouse->wheelUp = frame->mouseWheelUp;
+    mouse->wheelDown = frame->mouseWheelDown;
+    mouse->currentButton = frame->mouseCurrentButton;
+    mouse->lastButton = frame->mouseLastButton;
+}
+
 static void InputFrame_apply(const InputFrame* frame, Runner* runner, bool filterSaveStateKeys) {
     if (frame == nullptr || runner == nullptr) return;
 
@@ -137,35 +178,7 @@ static void InputFrame_apply(const InputFrame* frame, Runner* runner, bool filte
         }
     }
 
-    RunnerMouseState* mouse = runner->mouse;
-    if (mouse != nullptr && frame->hasMouse) {
-        bool previousDown[GML_MOUSE_BUTTON_COUNT];
-        memcpy(previousDown, mouse->buttonDown, sizeof(previousDown));
-
-        repeat(GML_MOUSE_BUTTON_COUNT, button) {
-            bool down = (frame->mouseButtonMask & ((uint32_t) 1u << button)) != 0;
-            bool pressed = frame->hasMouseButtonEdges
-                ? (frame->mouseButtonPressedMask & ((uint32_t) 1u << button)) != 0
-                : down && !previousDown[button];
-            bool released = frame->hasMouseButtonEdges
-                ? (frame->mouseButtonReleasedMask & ((uint32_t) 1u << button)) != 0
-                : !down && previousDown[button];
-            mouse->buttonDown[button] = down;
-            mouse->buttonPressed[button] = pressed;
-            mouse->buttonReleased[button] = released;
-        }
-
-        mouse->screenX = frame->mouseScreenX;
-        mouse->screenY = frame->mouseScreenY;
-        mouse->normalizedX = frame->mouseNormalizedX;
-        mouse->normalizedY = frame->mouseNormalizedY;
-        mouse->roomX = frame->mouseX;
-        mouse->roomY = frame->mouseY;
-        mouse->wheelUp = frame->mouseWheelUp;
-        mouse->wheelDown = frame->mouseWheelDown;
-        mouse->currentButton = frame->mouseCurrentButton;
-        mouse->lastButton = frame->mouseLastButton;
-    }
+    InputFrame_applyMouse(frame, runner);
 
     RunnerGamepadState* gamepads = runner->gamepads;
     if (gamepads != nullptr && frame->hasGamepads) {
@@ -748,6 +761,7 @@ InputRecording* InputRecording_createRecorder(const char* filePath) {
     InputRecording* rec = (InputRecording *)safeCalloc(1, sizeof(InputRecording));
     rec->isRecording = true;
     rec->recordFilePath = filePath;
+    rec->lastAppliedPlaybackFrame = -1;
     return rec;
 }
 
@@ -855,6 +869,7 @@ InputRecording* InputRecording_tryCreatePlayer(const char* playbackFilePath, con
 
     rec = (InputRecording *)safeCalloc(1, sizeof(InputRecording));
     rec->isPlayback = true;
+    rec->lastAppliedPlaybackFrame = -1;
     rec->playbackFrameCount = maxFrame + 1;
     rec->playbackFormatVersion = formatVersion;
 
@@ -964,28 +979,46 @@ void InputLiveStateSnapshot_restore(const InputLiveStateSnapshot* snapshot, Runn
     }
 }
 
-void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber) {
+void InputRecording_applyPlaybackFrame(InputRecording* recording, Runner* runner, int frameNumber) {
     if (recording == nullptr || runner == nullptr) return;
 
     // Playback: apply the recorded input state for this stepped frame.
-    if (recording->isPlayback) {
-        if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
-            InputFrame_apply(&recording->playbackFrames[frameNumber], runner, recording->filterSaveStateKeys);
-        } else {
-            if (!recording->playbackEnded) {
-                logInfo("InputRecording: Playback ended at frame %d (recorded %d frames)\n", frameNumber, recording->playbackFrameCount);
-                recording->playbackEnded = true;
-            }
-        }
+    if (!recording->isPlayback) return;
+    if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
+        InputFrame_apply(&recording->playbackFrames[frameNumber], runner, recording->filterSaveStateKeys);
+        recording->lastAppliedPlaybackFrame = frameNumber;
+    } else if (!recording->playbackEnded) {
+        logInfo("InputRecording: Playback ended at frame %d (recorded %d frames)\n", frameNumber, recording->playbackFrameCount);
+        recording->playbackEnded = true;
     }
+}
 
-    // Recording: snapshot whatever the current input state is (from real input or playback)
-    if (recording->isRecording) {
-        size_t recordedCount = (size_t) arrlen(recording->recordedFrames);
-        const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1] : nullptr;
-        InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordedCount == 0);
-        arrput(recording->recordedFrames, inputFrame);
-    }
+void InputRecording_reapplyPlaybackMouse(InputRecording* recording, Runner* runner) {
+    if (recording == nullptr || runner == nullptr || !recording->isPlayback) return;
+    int32_t frame = recording->lastAppliedPlaybackFrame;
+    if (frame < 0 || frame >= recording->playbackFrameCount) return;
+    // Views/cameras can move during Runner_step. Mouse x/y observed by draw
+    // still belongs to the same recorded frame boundary, so restore the mouse
+    // channel immediately before draw instead of deriving it from a mutated
+    // camera or from the host cursor.
+    InputFrame_applyMouse(&recording->playbackFrames[frame], runner);
+}
+
+void InputRecording_captureFrame(InputRecording* recording, Runner* runner) {
+    if (recording == nullptr || runner == nullptr || !recording->isRecording) return;
+
+    // Recording snapshots whatever input state is authoritative for the step
+    // about to run. Restore handback callers deliberately invoke this only
+    // after input neutralization and the first live pump have completed.
+    size_t recordedCount = (size_t) arrlen(recording->recordedFrames);
+    const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1] : nullptr;
+    InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordedCount == 0);
+    arrput(recording->recordedFrames, inputFrame);
+}
+
+void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber) {
+    InputRecording_applyPlaybackFrame(recording, runner, frameNumber);
+    InputRecording_captureFrame(recording, runner);
 }
 
 bool InputRecording_save(InputRecording* recording) {
@@ -1016,7 +1049,7 @@ bool InputRecording_save(InputRecording* recording) {
     // direct truncation would make a crash or write failure look like a valid
     // but corrupt branch tip. Keep this in lockstep with TimeRecording_save.
     char tempPath[4096];
-    int tempPathLen = snprintf(tempPath, sizeof(tempPath), "%s.tmp", recording->recordFilePath);
+    int tempPathLen = snprintf(tempPath, sizeof(tempPath), "%s.tmp.%d", recording->recordFilePath, bsGetProcessId());
     if (tempPathLen < 0 || tempPathLen >= (int) sizeof(tempPath)) {
         logWarn("Error: Input recording path too long for atomic temporary file\n");
         JsonWriter_free(&w);
@@ -1157,6 +1190,7 @@ static void TimeFrame_writeJson(const TimeFrame* frame, JsonWriter* writer) {
         JsonWriter_propertyInt(writer, "soundIndex", position->soundIndex);
         JsonWriter_propertyDouble(writer, "position", (double) position->positionSeconds);
         JsonWriter_propertyBool(writer, "playing", position->playing);
+        JsonWriter_propertyBool(writer, "looping", position->looping);
         JsonWriter_endObject(writer);
     }
     JsonWriter_endArray(writer);
@@ -1235,7 +1269,7 @@ static bool strictTimeBoolField(JsonValue* object, const char* key, const char* 
 }
 
 static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* out) {
-    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing"};
+    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing", "looping"};
     JsonValue* positions = timeRequiredField(frameObject, "audio_track_positions", "time frame");
     if (positions == nullptr) return false;
     if (!JsonReader_isArray(positions)) return timeSchemaFail("audio_track_positions", "expected array");
@@ -1246,7 +1280,7 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
     repeat(count, entryIndex) {
         JsonValue* entry = JsonReader_getArrayElement(positions, entryIndex);
         if (!JsonReader_isObject(entry)) return timeSchemaFail("audio_track_positions entry", "expected object");
-        if (!timeValidateObjectKeys(entry, entryKeys, 4, "audio_track_positions entry")) return false;
+        if (!timeValidateObjectKeys(entry, entryKeys, 5, "audio_track_positions entry")) return false;
 
         int64_t instanceId = 0;
         int64_t soundIndex = 0;
@@ -1259,6 +1293,12 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             return timeSchemaFail("position", "number out of range");
         }
         if (!strictTimeBoolField(entry, "playing", "audio position", &playing)) return false;
+        bool looping = false;
+        JsonValue* loopingValue = JsonReader_getJsonValueByKey(entry, "looping");
+        if (loopingValue != nullptr) {
+            if (!JsonReader_isBool(loopingValue)) return timeSchemaFail("looping", "expected boolean");
+            looping = JsonReader_getBool(loopingValue);
+        }
 
         repeat(arrlen(out->audioTrackPositions), prior) {
             if (out->audioTrackPositions[prior].instanceId == (int32_t) instanceId) {
@@ -1271,6 +1311,7 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             .soundIndex = (int32_t) soundIndex,
             .positionSeconds = (float) positionSeconds,
             .playing = playing,
+            .looping = looping,
         };
         arrput(out->audioTrackPositions, position);
     }
@@ -1415,8 +1456,8 @@ TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const
         goto fail;
     }
 
-    static const char* const containerKeys[] = {"version", "init", "frames"};
-    if (!timeValidateObjectKeys(root, containerKeys, 3, "time recording container")) goto fail;
+    static const char* const containerKeys[] = {"version", "boot", "init", "frames"};
+    if (!timeValidateObjectKeys(root, containerKeys, 4, "time recording container")) goto fail;
 
     JsonValue* versionValue = timeRequiredField(root, "version", "time recording container");
     if (versionValue == nullptr) goto fail;
@@ -1430,6 +1471,17 @@ TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const
     if (recordFilePath != nullptr) {
         rec->isRecording = true;
         rec->recordFilePath = recordFilePath;
+    }
+
+    JsonValue* bootValue = JsonReader_getJsonValueByKey(root, "boot");
+    if (bootValue != nullptr) {
+        static const char* const bootKeys[] = {"initial_rng_seed"};
+        if (!JsonReader_isObject(bootValue) ||
+            !timeValidateObjectKeys(bootValue, bootKeys, 1, "time recording boot")) goto fail;
+        int64_t initialSeed = 0;
+        if (!strictTimeIntegerField(bootValue, "initial_rng_seed", "time recording boot", 0, 4294967295LL, &initialSeed)) goto fail;
+        rec->initialRandomSeed = (uint32_t) initialSeed;
+        rec->hasInitialRandomSeed = true;
     }
 
     JsonValue* initValue = timeRequiredField(root, "init", "time recording container");
@@ -1528,6 +1580,20 @@ TimeRecording* TimeRecording_createPlayer(const char* playbackFilePath, const ch
     return rec;
 }
 
+bool TimeRecording_tryReadInitialRandomSeed(const char* playbackFilePath, uint32_t* outSeed) {
+    if (outSeed != nullptr) *outSeed = 0;
+    if (playbackFilePath == nullptr || outSeed == nullptr) return false;
+    // Startup needs this value before Runner construction. Reusing the strict
+    // loader keeps boot provenance and frame validation in one schema; restore
+    // startup already parses the same artifact immediately afterwards.
+    TimeRecording* rec = TimeRecording_tryCreatePlayer(playbackFilePath, nullptr);
+    if (rec == nullptr) return false;
+    bool ok = rec->hasInitialRandomSeed;
+    if (ok) *outSeed = rec->initialRandomSeed;
+    TimeRecording_free(rec);
+    return ok;
+}
+
 void TimeRecording_free(TimeRecording* recording) {
     if (recording == nullptr) return;
 
@@ -1556,14 +1622,45 @@ void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner) {
     runner->timeEventRecordingEnabled = recording->isRecording;
     Runner_clearObservedRandomizeSeeds(runner);
 
+    // Mode-scoped randomize semantics: explicit --seed always selects the
+    // upstream dead-randomize compatibility mode. Otherwise, entropy machinery
+    // is active only for live interactive recordings and for playback logs
+    // carrying v2 boot RNG provenance. Legacy seedless playback logs genuinely
+    // recorded dead-randomize behavior, so replay preserves that behavior
+    // rather than inventing entropy their artifacts do not contain.
+    bool playbackHadInitialRandomSeed = recording->isPlayback && recording->hasInitialRandomSeed;
+    uint32_t playbackInitialRandomSeed = recording->initialRandomSeed;
+    bool entropyEnabled = !runner->fixedSeedMode;
+    if (recording->isPlayback && !playbackHadInitialRandomSeed) entropyEnabled = false;
+    runner->randomizeEntropyEnabled = entropyEnabled;
+
     if (recording->isPlayback && recording->hasPlaybackInitFrame) {
+        if (playbackHadInitialRandomSeed && !runner->fixedSeedMode) {
+            // Boot RNG provenance is replay data, not a host entropy draw. The
+            // first random()/irandom() call must reproduce the source branch
+            // even before any randomize() event occurs.
+            Random_setSeed(&runner->random, playbackInitialRandomSeed);
+            runner->initialRandomSeed = playbackInitialRandomSeed;
+        }
         TimeFrame_apply(&recording->playbackInitFrame, runner);
         if (recording->isRecording) {
             if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
             recording->recordedInitFrame = TimeFrame_copy(&recording->playbackInitFrame);
             recording->hasRecordedInitFrame = true;
+            recording->hasInitialRandomSeed = false;
+            if (entropyEnabled) {
+                recording->initialRandomSeed = playbackHadInitialRandomSeed
+                    ? playbackInitialRandomSeed
+                    : runner->initialRandomSeed;
+                recording->hasInitialRandomSeed = true;
+            }
         }
     } else if (recording->isRecording) {
+        recording->hasInitialRandomSeed = false;
+        if (entropyEnabled) {
+            recording->initialRandomSeed = runner->initialRandomSeed;
+            recording->hasInitialRandomSeed = true;
+        }
         if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
         recording->recordedInitFrame = TimeFrame_capture(runner);
         // Runner_initFirstRoom assigns gameStartTime at the start of init. The
@@ -1627,36 +1724,44 @@ static void TimeRecording_applyDeterministicContinuation(TimeRecording* recordin
     arrfree(frame.audioTrackPositions);
 }
 
-void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber) {
+void TimeRecording_applyPlaybackFrame(TimeRecording* recording, Runner* runner, int frameNumber) {
     if (recording == nullptr || runner == nullptr) return;
     runner->timeEventRecordingEnabled = recording->isRecording;
+    if (!recording->isPlayback) return;
 
-    // Virtualize first: recording below then observes exactly what the sim can
+    // Virtualize first: the later capture observes exactly what the sim can
     // observe this frame, which makes playback+record continuation logs valid.
-    if (recording->isPlayback) {
-        if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
-            TimeFrame_apply(&recording->playbackFrames[frameNumber], runner);
-        } else {
-            if (!recording->playbackEnded) {
-                logInfo("TimeRecording: Playback ended at frame %d (recorded %d frames)%s\n",
-                    frameNumber, recording->playbackFrameCount,
-                    recording->deterministicContinuation ? "; deterministic continuation time enabled" : "");
-                recording->playbackEnded = true;
-                if (!recording->deterministicContinuation) {
-                    Runner_releaseVirtualTimeFrame(runner);
-                }
-            }
-            if (recording->deterministicContinuation) {
-                TimeRecording_applyDeterministicContinuation(recording, runner);
-            }
+    if (frameNumber >= 0 && recording->playbackFrameCount > frameNumber) {
+        TimeFrame_apply(&recording->playbackFrames[frameNumber], runner);
+        return;
+    }
+
+    if (!recording->playbackEnded) {
+        logInfo("TimeRecording: Playback ended at frame %d (recorded %d frames)%s\n",
+            frameNumber, recording->playbackFrameCount,
+            recording->deterministicContinuation ? "; deterministic continuation time enabled" : "");
+        recording->playbackEnded = true;
+        if (!recording->deterministicContinuation) {
+            Runner_releaseVirtualTimeFrame(runner);
         }
     }
-
-    if (recording->isRecording) {
-        TimeFrame timeFrame = TimeFrame_capture(runner);
-        arrput(recording->recordedFrames, timeFrame);
-        recording->frameEntropyPendingFinalize = true;
+    if (recording->deterministicContinuation) {
+        TimeRecording_applyDeterministicContinuation(recording, runner);
     }
+}
+
+void TimeRecording_captureFrame(TimeRecording* recording, Runner* runner) {
+    if (recording == nullptr || runner == nullptr) return;
+    runner->timeEventRecordingEnabled = recording->isRecording;
+    if (!recording->isRecording) return;
+    TimeFrame timeFrame = TimeFrame_capture(runner);
+    arrput(recording->recordedFrames, timeFrame);
+    recording->frameEntropyPendingFinalize = true;
+}
+
+void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber) {
+    TimeRecording_applyPlaybackFrame(recording, runner, frameNumber);
+    TimeRecording_captureFrame(recording, runner);
 }
 
 void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner) {
@@ -1690,6 +1795,12 @@ bool TimeRecording_save(TimeRecording* recording) {
     JsonWriter w = JsonWriter_create();
     JsonWriter_beginObject(&w);
     JsonWriter_propertyInt(&w, "version", TIME_RECORDING_FORMAT_CURRENT);
+    if (recording->hasInitialRandomSeed) {
+        JsonWriter_key(&w, "boot");
+        JsonWriter_beginObject(&w);
+        JsonWriter_propertyInt(&w, "initial_rng_seed", (int64_t) recording->initialRandomSeed);
+        JsonWriter_endObject(&w);
+    }
     JsonWriter_key(&w, "init");
     TimeFrame_writeJson(&recording->recordedInitFrame, &w);
     JsonWriter_key(&w, "frames");
@@ -1710,7 +1821,7 @@ bool TimeRecording_save(TimeRecording* recording) {
     // artifact at shutdown; a crash or write failure must not leave a truncated
     // artifact behind.
     char tempPath[4096];
-    int tempPathLen = snprintf(tempPath, sizeof(tempPath), "%s.tmp", recording->recordFilePath);
+    int tempPathLen = snprintf(tempPath, sizeof(tempPath), "%s.tmp.%d", recording->recordFilePath, bsGetProcessId());
     if (tempPathLen < 0 || tempPathLen >= (int) sizeof(tempPath)) {
         logWarn("Error: Time recording path too long for atomic temporary file\n");
         JsonWriter_free(&w);

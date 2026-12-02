@@ -1024,6 +1024,7 @@ if(PLATFORM STREQUAL "cli")
         src/runner_gamepad.c
         src/runner_keyboard.c
         src/runner_mouse.c
+        src/random.c
         src/string_builder.c
         src/stb_ds.c
     )
@@ -1047,6 +1048,7 @@ if(PLATFORM STREQUAL "cli")
         src/runner_gamepad.c
         src/runner_keyboard.c
         src/runner_mouse.c
+        src/random.c
         src/string_builder.c
         src/stb_ds.c
     )

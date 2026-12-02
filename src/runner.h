@@ -945,6 +945,17 @@ struct Runner {
     uint64_t metaPauseRealtimeNanos;
 
     Random random;
+    // Seed used to construct `random` at process boot. Time recordings persist
+    // this value in their boot section so playback starts from the same RNG
+    // stream even when the original interactive run drew entropy.
+    uint32_t initialRandomSeed;
+    // True when this process was launched with explicit `--seed`: that mode is
+    // byte-compatible with upstream and therefore suppresses randomize().
+    bool fixedSeedMode;
+    // False only for fixed-seed mode or playback of legacy seedless time logs
+    // (which genuinely recorded dead-randomize behavior). Normal seedless
+    // interactive runs leave this true so randomize() draws recorded entropy.
+    bool randomizeEntropyEnabled;
 };
 
 const char* Runner_getEventName(int32_t eventType, int32_t eventSubtype);
@@ -1081,7 +1092,7 @@ void Runner_rebaseVirtualTimeRelease(Runner* runner);
 bool Runner_virtualAudioTrackPosition(const Runner* runner, int32_t soundOrInstance, float* outPositionSeconds);
 bool Runner_virtualAudioIsPlaying(const Runner* runner, int32_t soundOrInstance, bool* outPlaying);
 void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float positionSeconds);
-void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds);
+void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds, bool looping);
 void Runner_virtualAudioSetPlaying(Runner* runner, int32_t soundOrInstance, bool playing);
 void Runner_virtualAudioSetAllPlaying(Runner* runner, bool playing);
 void Runner_virtualAudioStop(Runner* runner, int32_t soundOrInstance);

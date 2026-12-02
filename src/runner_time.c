@@ -199,19 +199,15 @@ void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float posi
         }
     }
 
-    if (!found) {
-        AudioTrackPosition position = {
-            .instanceId = soundOrInstance,
-            .soundIndex = soundOrInstance,
-            .positionSeconds = positionSeconds,
-            .playing = true,
-        };
-        arrput(runner->virtualAudioPositions, position);
-    }
+    // A seek against an absent voice must not invent a voice whose soundIndex
+    // equals the instance handle. GML may legally seek a sound asset with no
+    // active voice (a no-op) or a stale instance handle; synthesizing either
+    // one corrupts the authoritative virtual table.
+    (void) found;
 }
 
 
-void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds) {
+void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds, bool looping) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive || instanceId < 0) return;
     repeat(arrlen(runner->virtualAudioPositions), i) {
         AudioTrackPosition* position = &runner->virtualAudioPositions[i];
@@ -219,6 +215,7 @@ void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t
             position->soundIndex = soundIndex;
             position->positionSeconds = positionSeconds;
             position->playing = true;
+            position->looping = looping;
             return;
         }
     }
@@ -227,6 +224,7 @@ void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t
         .soundIndex = soundIndex,
         .positionSeconds = positionSeconds,
         .playing = true,
+        .looping = looping,
     };
     arrput(runner->virtualAudioPositions, position);
 }

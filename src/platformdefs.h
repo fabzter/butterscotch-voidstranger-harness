@@ -160,6 +160,10 @@ typedef struct {
     // without stepping again. Neither is valid in user-facing interactive runs.
     bool testDeterministicContinuationTime;
     int32_t testOracleFreezeAtFrame;
+    // Test-only compatibility switch for corpus/regression routes recorded
+    // when upstream armed legacy debug keys unconditionally. Unlike --debug,
+    // this does not enable the visual overlay or alter player-mode pause UI.
+    bool testLegacyDebugKeys;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

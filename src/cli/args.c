@@ -69,7 +69,7 @@ static void printUsage(const char *argv0) {
         "    --dump-frame-json-file <file>          - Specify an output file for runner state dumps\n"
         "    --speed <speed>                        - Set a normal speed multiplier\n"
         "    --fast-forward-speed <speed>           - Set a fast-forward speed multiplier\n"
-        "    --seed <seed>                          - Seed for the random number generator\n"
+        "    --seed <seed>                          - Test-only override for the boot random seed (interactive sessions normally use recorded/entropy provenance)\n"
         "    --debug                                - Enable debug mode\n"
         "    --disassemble <script>                 - Disassemble the specified script and print to console (* disassembles all)\n"
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
@@ -77,7 +77,7 @@ static void printUsage(const char *argv0) {
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
         "    --save-state-dir <directory>           - Enable save-state slots/control plane (F9 save, F10 load, F11 rewind)\n"
         "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
-        "    --meta-visibility <mode>               - Restore lineage visibility: invisible or authentic\n"
+        "    --meta-visibility <mode>               - Restore lineage visibility: invisible only in P1a (authentic is deferred to P1b and rejected)\n"
         "    --renderer <renderer>                  - Set the rendering API\n"
         "    --lazy-rooms                           - Lazily load rooms, increases load times but reduces memory usage\n"
         "    --fullscreen                           - Launch in fullscreen mode\n"
@@ -168,6 +168,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-save-state-control-request", required_argument, nullptr, 1017},
         {"test-deterministic-continuation-time", no_argument, nullptr, 1018},
         {"test-oracle-freeze-at-frame", required_argument, nullptr, 1019},
+        {"test-legacy-debug-keys", no_argument, nullptr, 1020},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -485,9 +486,10 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 if (strcmp(optarg, "invisible") == 0) {
                     args->metaVisibility = META_VISIBILITY_INVISIBLE;
                 } else if (strcmp(optarg, "authentic") == 0) {
-                    args->metaVisibility = META_VISIBILITY_AUTHENTIC;
+                    logError("--meta-visibility authentic is deferred to P1b semantic snapshots; use invisible (the P1a default)\n");
+                    exit(1);
                 } else {
-                    logError("Invalid --meta-visibility value '%s' (expected invisible or authentic)\n", optarg);
+                    logError("Invalid --meta-visibility value '%s' (P1a supports only invisible; authentic is deferred to P1b)\n", optarg);
                     exit(1);
                 }
                 metaVisibilityExplicit = true;
@@ -563,7 +565,10 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 args->testOracleFreezeAtFrame = (int32_t) frame;
                 break;
             }
-            case 'q': {
+                        case 1020:
+                args->testLegacyDebugKeys = true;
+                break;
+case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
                 if (*endPtr != '\0' || framesBetween <= 0) {

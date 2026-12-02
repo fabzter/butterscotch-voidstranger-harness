@@ -91,6 +91,10 @@ typedef struct InputRecording {
     int32_t playbackFormatVersion;
     bool playbackHasMouse;
     bool playbackHasGamepads;
+    // Index of the most recent playback frame applied this run. Draw uses it
+    // to re-apply the mouse channel after camera/view mutations inside the
+    // step, preserving the frame-boundary position through the whole frame.
+    int32_t lastAppliedPlaybackFrame;
 } InputRecording;
 
 // Create a recorder that snapshots input state each frame
@@ -107,7 +111,13 @@ InputRecording* InputRecording_tryCreatePlayer(const char* playbackFilePath, con
 // Free all resources
 void InputRecording_free(InputRecording* recording);
 
-// Called each frame: plays back recorded input (if active), then snapshots input state (if recording)
+// Playback application and recording capture are separable for the restore
+// handback boundary: frame N must apply playback, complete handback, and only
+// then capture the first interactive environment. processFrame remains the
+// ordinary combined per-step helper used outside that boundary.
+void InputRecording_applyPlaybackFrame(InputRecording* recording, Runner* runner, int frameNumber);
+void InputRecording_reapplyPlaybackMouse(InputRecording* recording, Runner* runner);
+void InputRecording_captureFrame(InputRecording* recording, Runner* runner);
 void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber);
 
 // Write/read one extended input frame as a compact newline-delimited JSON object.
@@ -175,6 +185,10 @@ typedef struct TimeRecording {
     bool hasRecordedInitFrame;
     TimeFrame playbackInitFrame;
     bool hasPlaybackInitFrame;
+    // Boot RNG provenance. v2 writers always emit it; readers accept old logs
+    // without it for compatibility but new corpus/branch artifacts carry it.
+    uint32_t initialRandomSeed;
+    bool hasInitialRandomSeed;
     TimeFrame* recordedFrames; // stb_ds array
     bool frameEntropyPendingFinalize;
     TimeFrame* playbackFrames; // calloc'd dense array
@@ -184,9 +198,12 @@ typedef struct TimeRecording {
 TimeRecording* TimeRecording_createRecorder(const char* filePath);
 TimeRecording* TimeRecording_createPlayer(const char* playbackFilePath, const char* recordFilePath);
 TimeRecording* TimeRecording_tryCreatePlayer(const char* playbackFilePath, const char* recordFilePath);
+bool TimeRecording_tryReadInitialRandomSeed(const char* playbackFilePath, uint32_t* outSeed);
 void TimeRecording_free(TimeRecording* recording);
 void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner);
 void TimeRecording_finishInit(TimeRecording* recording, Runner* runner);
+void TimeRecording_applyPlaybackFrame(TimeRecording* recording, Runner* runner, int frameNumber);
+void TimeRecording_captureFrame(TimeRecording* recording, Runner* runner);
 void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber);
 void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner);
 bool TimeRecording_save(TimeRecording* recording);
