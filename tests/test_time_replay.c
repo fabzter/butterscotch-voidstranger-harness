@@ -489,6 +489,60 @@ int main(void) {
     }
     remove(legacySeedlessPath);
 
+    // A legacy seedless artifact can still contain recorded randomize entropy:
+    // pre-hardening seedless randomize() was live unless --seed was explicit.
+    // Those seeds are artifact data and must replay in order even though the
+    // artifact carries no boot RNG provenance.
+    const char* legacyRandomizePath = "test_time_recording_legacy_randomize.json";
+    CHECK_TRUE(writeTextFile(legacyRandomizePath,
+        "{\"version\":2,\"init\":{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[411]},\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":17,\"session_time_ns\":16000,\"audio_track_positions\":[],\"randomize_seeds\":[422,433]}}}\n"),
+        "legacy randomize fixture write succeeds");
+    TimeRecording* legacyRandomizePlayback = TimeRecording_createPlayer(legacyRandomizePath, nullptr);
+    CHECK_TRUE(legacyRandomizePlayback != nullptr, "legacy randomize playback opens");
+    if (legacyRandomizePlayback != nullptr) {
+        static const uint32_t hostSeed = 987654u;
+        Runner legacyRandomizeDest;
+        memset(&legacyRandomizeDest, 0, sizeof(legacyRandomizeDest));
+        legacyRandomizeDest.initialRandomSeed = hostSeed;
+        legacyRandomizeDest.random = Random_create(hostSeed);
+        legacyRandomizeDest.randomizeEntropyEnabled = true;
+        TimeRecording_prepareInit(legacyRandomizePlayback, &legacyRandomizeDest);
+        checkRandomMatchesSeed(&legacyRandomizeDest, hostSeed,
+            "legacy randomize playback does not invent boot RNG provenance");
+        CHECK_TRUE(legacyRandomizeDest.randomizeEntropyEnabled,
+            "legacy recorded randomize seeds enable artifact entropy replay");
+        static const uint32_t initSeeds[] = { 411 };
+        expectSeeds(&legacyRandomizeDest, initSeeds, 1,
+            "legacy init randomize seed consumes exactly like the uninterrupted lane");
+        TimeRecording_finishInit(legacyRandomizePlayback, &legacyRandomizeDest);
+        TimeRecording_processFrame(legacyRandomizePlayback, &legacyRandomizeDest, 0);
+        static const uint32_t frameSeeds[] = { 422, 433 };
+        expectSeeds(&legacyRandomizeDest, frameSeeds, 2,
+            "legacy frame randomize seeds consume in recorded order like the uninterrupted lane");
+        TimeRecording_finishFrame(legacyRandomizePlayback, &legacyRandomizeDest);
+        TimeRecording_free(legacyRandomizePlayback);
+        Runner_clearVirtualTimeState(&legacyRandomizeDest);
+    }
+
+    const char* legacyBranchPath = "test_time_recording_legacy_randomize_branch.json";
+    TimeRecording* legacyBranch = TimeRecording_createPlayer(legacyRandomizePath, legacyBranchPath);
+    CHECK_TRUE(legacyBranch != nullptr, "legacy randomize playback+record opens");
+    if (legacyBranch != nullptr) {
+        Runner branchDest;
+        memset(&branchDest, 0, sizeof(branchDest));
+        branchDest.randomizeEntropyEnabled = true;
+        TimeRecording_prepareInit(legacyBranch, &branchDest);
+        CHECK_TRUE(branchDest.randomizeEntropyEnabled,
+            "legacy randomize playback+record keeps artifact entropy replay enabled");
+        CHECK_TRUE(!legacyBranch->hasInitialRandomSeed,
+            "legacy randomize playback+record does not synthesize boot RNG provenance");
+        TimeRecording_finishInit(legacyBranch, &branchDest);
+        TimeRecording_free(legacyBranch);
+        Runner_clearVirtualTimeState(&branchDest);
+    }
+    remove(legacyBranchPath);
+    remove(legacyRandomizePath);
+
     // Playback+record copies the authoritative virtual audio channel rather
     // than re-reading the best-effort physical backend.
     const char* copyPath = "test_time_recording_copy.json";

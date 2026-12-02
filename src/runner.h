@@ -953,8 +953,9 @@ struct Runner {
     // byte-compatible with upstream and therefore suppresses randomize().
     bool fixedSeedMode;
     // False only for fixed-seed mode or playback of legacy seedless time logs
-    // (which genuinely recorded dead-randomize behavior). Normal seedless
-    // interactive runs leave this true so randomize() draws recorded entropy.
+    // with no recorded randomize seeds. A legacy log containing randomize seeds
+    // enables artifact-data entropy replay; normal seedless interactive runs
+    // leave this true so randomize() draws/captures live entropy.
     bool randomizeEntropyEnabled;
 };
 

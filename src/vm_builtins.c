@@ -3627,10 +3627,10 @@ static RValue builtin_choose(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t 
 
 static RValue builtin_randomize(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     // `--seed` is the upstream-compatibility mode and keeps its exact historical
-    // semantics: fixed boot seed plus dead randomize(). Seedless legacy time
-    // logs were recorded in that same dead-randomize environment, so their
-    // playback faithfully reproduces suppression as well. New interactive
-    // recordings carry boot RNG provenance and enable the entropy channel.
+    // semantics: fixed boot seed plus dead randomize(). Seedless legacy playback
+    // with no recorded randomize seeds also keeps randomize dead, while nonempty
+    // recorded seed arrays are replay artifact data and must be consumed. New
+    // interactive recordings carry boot RNG provenance and enable live entropy.
     if (ctx->hasFixedSeed || !ctx->runner->randomizeEntropyEnabled) return RValue_makeUndefined();
     /*
      * nowNanos() can be in multiples of 1000 on some systems, for example when gettimeofday()

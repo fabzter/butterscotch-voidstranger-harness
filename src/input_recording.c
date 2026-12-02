@@ -1657,6 +1657,16 @@ void TimeRecording_free(TimeRecording* recording) {
     free(recording);
 }
 
+static bool TimeRecording_hasPlaybackRandomizeSeeds(const TimeRecording* recording) {
+    if (recording == nullptr || !recording->isPlayback) return false;
+    if (recording->hasPlaybackInitFrame && arrlen(recording->playbackInitFrame.randomizeSeeds) > 0) return true;
+    int32_t playbackFrameCount = recording->playbackFrameCount;
+    repeat(playbackFrameCount, frame) {
+        if (arrlen(recording->playbackFrames[frame].randomizeSeeds) > 0) return true;
+    }
+    return false;
+}
+
 void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner) {
     if (recording == nullptr || runner == nullptr) return;
     runner->timeEventRecordingEnabled = recording->isRecording;
@@ -1664,14 +1674,16 @@ void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner) {
 
     // Mode-scoped randomize semantics: explicit --seed always selects the
     // upstream dead-randomize compatibility mode. Otherwise, entropy machinery
-    // is active only for live interactive recordings and for playback logs
-    // carrying v2 boot RNG provenance. Legacy seedless playback logs genuinely
-    // recorded dead-randomize behavior, so replay preserves that behavior
-    // rather than inventing entropy their artifacts do not contain.
+    // is active for live interactive recordings, for playback logs carrying v2
+    // boot RNG provenance, and for legacy playback logs containing recorded
+    // randomize seeds. Those seeds are replay artifact data, not host entropy.
+    // Legacy playback with no recorded randomize seeds remains dead-randomize
+    // rather than inventing entropy its artifact does not contain.
     bool playbackHadInitialRandomSeed = recording->isPlayback && recording->hasInitialRandomSeed;
     uint32_t playbackInitialRandomSeed = recording->initialRandomSeed;
+    bool playbackHasRecordedRandomizeSeeds = TimeRecording_hasPlaybackRandomizeSeeds(recording);
     bool entropyEnabled = !runner->fixedSeedMode;
-    if (recording->isPlayback && !playbackHadInitialRandomSeed) entropyEnabled = false;
+    if (recording->isPlayback && !playbackHadInitialRandomSeed && !playbackHasRecordedRandomizeSeeds) entropyEnabled = false;
     runner->randomizeEntropyEnabled = entropyEnabled;
 
     if (recording->isPlayback && recording->hasPlaybackInitFrame) {
@@ -1688,10 +1700,12 @@ void TimeRecording_prepareInit(TimeRecording* recording, Runner* runner) {
             recording->recordedInitFrame = TimeFrame_copy(&recording->playbackInitFrame);
             recording->hasRecordedInitFrame = true;
             recording->hasInitialRandomSeed = false;
-            if (entropyEnabled) {
-                recording->initialRandomSeed = playbackHadInitialRandomSeed
-                    ? playbackInitialRandomSeed
-                    : runner->initialRandomSeed;
+            // Playback+record copies boot provenance only when the source
+            // artifact carried it. Enabling legacy recorded randomize seeds does
+            // not turn the deterministic fallback boot seed into invented
+            // provenance.
+            if (entropyEnabled && playbackHadInitialRandomSeed) {
+                recording->initialRandomSeed = playbackInitialRandomSeed;
                 recording->hasInitialRandomSeed = true;
             }
         }
