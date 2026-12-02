@@ -1209,6 +1209,12 @@ static void TimeFrame_writeJson(const TimeFrame* frame, JsonWriter* writer) {
         // sentinel and is deliberately not emitted because it is not valid JSON.
         if (isfinite((double) position->gain)) JsonWriter_propertyDouble(writer, "gain", (double) position->gain);
         if (isfinite((double) position->pitch)) JsonWriter_propertyDouble(writer, "pitch", (double) position->pitch);
+        if (AudioTrackPosition_hasActiveFade(position)) {
+            JsonWriter_propertyDouble(writer, "fade_start_gain", (double) position->fadeStartGain);
+            JsonWriter_propertyDouble(writer, "fade_target_gain", (double) position->fadeTargetGain);
+            JsonWriter_propertyDouble(writer, "fade_time_remaining_seconds", (double) position->fadeTimeRemainingSeconds);
+            JsonWriter_propertyDouble(writer, "fade_total_time_seconds", (double) position->fadeTotalTimeSeconds);
+        }
         JsonWriter_endObject(writer);
     }
     JsonWriter_endArray(writer);
@@ -1286,8 +1292,18 @@ static bool strictTimeBoolField(JsonValue* object, const char* key, const char* 
     return true;
 }
 
+static bool strictTimeNumberValue(JsonValue* value, const char* key, double minimum, double maximum, double* out) {
+    if (!JsonReader_isNumber(value) || !isfinite(JsonReader_getDouble(value))) {
+        return timeSchemaFail(key, "expected finite number");
+    }
+    double number = JsonReader_getDouble(value);
+    if (number < minimum || number > maximum) return timeSchemaFail(key, "number out of range");
+    *out = number;
+    return true;
+}
+
 static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* out) {
-    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing", "looping", "gain", "pitch"};
+    static const char* const entryKeys[] = {"instanceId", "soundIndex", "position", "playing", "looping", "gain", "pitch", "fade_start_gain", "fade_target_gain", "fade_time_remaining_seconds", "fade_total_time_seconds"};
     JsonValue* positions = timeRequiredField(frameObject, "audio_track_positions", "time frame");
     if (positions == nullptr) return false;
     if (!JsonReader_isArray(positions)) return timeSchemaFail("audio_track_positions", "expected array");
@@ -1298,7 +1314,7 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
     repeat(count, entryIndex) {
         JsonValue* entry = JsonReader_getArrayElement(positions, entryIndex);
         if (!JsonReader_isObject(entry)) return timeSchemaFail("audio_track_positions entry", "expected object");
-        if (!timeValidateObjectKeys(entry, entryKeys, 7, "audio_track_positions entry")) return false;
+        if (!timeValidateObjectKeys(entry, entryKeys, 11, "audio_track_positions entry")) return false;
 
         int64_t instanceId = 0;
         int64_t soundIndex = 0;
@@ -1338,6 +1354,44 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             pitch = (float) pitchNumber;
         }
 
+        JsonValue* fadeStartValue = JsonReader_getJsonValueByKey(entry, "fade_start_gain");
+        JsonValue* fadeTargetValue = JsonReader_getJsonValueByKey(entry, "fade_target_gain");
+        JsonValue* fadeRemainingValue = JsonReader_getJsonValueByKey(entry, "fade_time_remaining_seconds");
+        JsonValue* fadeTotalValue = JsonReader_getJsonValueByKey(entry, "fade_total_time_seconds");
+        int fadeFieldCount =
+            (fadeStartValue != nullptr ? 1 : 0) +
+            (fadeTargetValue != nullptr ? 1 : 0) +
+            (fadeRemainingValue != nullptr ? 1 : 0) +
+            (fadeTotalValue != nullptr ? 1 : 0);
+        if (fadeFieldCount != 0 && fadeFieldCount != 4) {
+            return timeSchemaFail("fade fields", "fade state must be complete or absent");
+        }
+        float fadeStartGain = 0.0f;
+        float fadeTargetGain = 0.0f;
+        float fadeTimeRemainingSeconds = 0.0f;
+        float fadeTotalTimeSeconds = 0.0f;
+        if (fadeFieldCount == 4) {
+            // Backend fade times are float seconds derived from uint32 milliseconds.
+            // float32(UINT32_MAX / 1000) rounds upward to 4294967.5, so that exact
+            // representable value is the schema ceiling rather than the decimal ideal.
+            double fadeStartNumber = 0.0;
+            double fadeTargetNumber = 0.0;
+            double fadeRemainingNumber = 0.0;
+            double fadeTotalNumber = 0.0;
+            if (!strictTimeNumberValue(fadeStartValue, "fade_start_gain", -1000000.0, 1000000.0, &fadeStartNumber)) return false;
+            if (!strictTimeNumberValue(fadeTargetValue, "fade_target_gain", -1000000.0, 1000000.0, &fadeTargetNumber)) return false;
+            if (!strictTimeNumberValue(fadeRemainingValue, "fade_time_remaining_seconds", 0.0, 4294967.5, &fadeRemainingNumber)) return false;
+            if (!strictTimeNumberValue(fadeTotalValue, "fade_total_time_seconds", 0.0, 4294967.5, &fadeTotalNumber)) return false;
+            if (fadeTotalNumber <= 0.0) return timeSchemaFail("fade_total_time_seconds", "number out of range");
+            if (fadeRemainingNumber > fadeTotalNumber) {
+                return timeSchemaFail("fade_time_remaining_seconds", "number out of range");
+            }
+            fadeStartGain = (float) fadeStartNumber;
+            fadeTargetGain = (float) fadeTargetNumber;
+            fadeTimeRemainingSeconds = (float) fadeRemainingNumber;
+            fadeTotalTimeSeconds = (float) fadeTotalNumber;
+        }
+
         repeat(arrlen(out->audioTrackPositions), prior) {
             if (out->audioTrackPositions[prior].instanceId == (int32_t) instanceId) {
                 return timeSchemaFail("instanceId", "duplicate audio instance id");
@@ -1352,6 +1406,10 @@ static bool parseAudioTrackPositionsStrict(JsonValue* frameObject, TimeFrame* ou
             .looping = looping,
             .gain = gain,
             .pitch = pitch,
+            .fadeStartGain = fadeStartGain,
+            .fadeTargetGain = fadeTargetGain,
+            .fadeTimeRemainingSeconds = fadeTimeRemainingSeconds,
+            .fadeTotalTimeSeconds = fadeTotalTimeSeconds,
         };
         arrput(out->audioTrackPositions, position);
     }
@@ -1752,21 +1810,22 @@ static void TimeRecording_applyDeterministicContinuation(TimeRecording* recordin
 
     // Audio mutations made by GML during prior continuation frames live in the
     // runner's virtual table. Carry that table forward and advance audible
-    // cursors by the same deterministic delta; absent voices remain absent.
+    // cursors plus gain ramps by the same deterministic delta; absent voices
+    // remain absent. The desktop loop caps per-frame audio integration at
+    // 100 ms, so the virtual clock uses that same cap for fade advancement
+    // while cursor positions keep the full frame delta.
+    float positionDeltaSeconds = (float) (deltaTimeUs / 1000000.0);
+    float fadeDeltaSeconds = positionDeltaSeconds > 0.1f ? 0.1f : positionDeltaSeconds;
     if (runner->virtualAudioPositionsActive) {
         repeat(arrlen(runner->virtualAudioPositions), i) {
             AudioTrackPosition position = runner->virtualAudioPositions[i];
-            if (position.playing) {
-                position.positionSeconds += (float) (deltaTimeUs / 1000000.0);
-            }
+            AudioTrackPosition_advanceVirtual(&position, positionDeltaSeconds, fadeDeltaSeconds);
             arrput(frame.audioTrackPositions, position);
         }
     } else {
         repeat(arrlen(terminal->audioTrackPositions), i) {
             AudioTrackPosition position = terminal->audioTrackPositions[i];
-            if (position.playing) {
-                position.positionSeconds += (float) (deltaTimeUs / 1000000.0);
-            }
+            AudioTrackPosition_advanceVirtual(&position, positionDeltaSeconds, fadeDeltaSeconds);
             arrput(frame.audioTrackPositions, position);
         }
     }

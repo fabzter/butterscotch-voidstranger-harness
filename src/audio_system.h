@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include <math.h>
 #include "data_win.h"
 #include "file_system.h"
 #include "utils.h"
@@ -40,7 +41,55 @@ typedef struct {
     // NaN so handback can fall back to resource defaults instead of inventing 1.0.
     float gain;
     float pitch;
+    // Linear gain-ramp state mirrored from the realtime backend. All times are
+    // seconds. Zero remaining/total time means no active fade; legacy artifacts
+    // omit these fields and therefore retain their pre-fade scalar behavior.
+    float fadeStartGain;
+    float fadeTargetGain;
+    float fadeTimeRemainingSeconds;
+    float fadeTotalTimeSeconds;
 } AudioTrackPosition;
+
+static inline bool AudioTrackPosition_hasActiveFade(const AudioTrackPosition* position) {
+    return position != nullptr &&
+        isfinite((double) position->fadeStartGain) &&
+        isfinite((double) position->fadeTargetGain) &&
+        isfinite((double) position->fadeTimeRemainingSeconds) &&
+        isfinite((double) position->fadeTotalTimeSeconds) &&
+        position->fadeTimeRemainingSeconds > 0.0f &&
+        position->fadeTotalTimeSeconds > 0.0f;
+}
+
+// Advance one virtual voice across a frame boundary. Positions use the full
+// frame delta; fade ramps use the backend's capped audio-update delta. Fade
+// progression is intentionally independent of playing/paused state, matching
+// the realtime backends.
+static inline void AudioTrackPosition_advanceVirtual(AudioTrackPosition* position,
+    float positionDeltaSeconds, float fadeDeltaSeconds) {
+    if (position == nullptr) return;
+    if (position->playing) position->positionSeconds += positionDeltaSeconds;
+    if (!AudioTrackPosition_hasActiveFade(position)) return;
+
+    position->fadeTimeRemainingSeconds -= fadeDeltaSeconds;
+    if (position->fadeTimeRemainingSeconds <= 0.0f) {
+        position->fadeTimeRemainingSeconds = 0.0f;
+        position->gain = position->fadeTargetGain;
+        return;
+    }
+    float t = 1.0f - (position->fadeTimeRemainingSeconds / position->fadeTotalTimeSeconds);
+    position->gain = position->fadeStartGain +
+        (position->fadeTargetGain - position->fadeStartGain) * t;
+}
+
+static inline uint32_t AudioTrackPosition_fadeRemainingMilliseconds(const AudioTrackPosition* position) {
+    if (!AudioTrackPosition_hasActiveFade(position)) return 0;
+    double milliseconds = (double) position->fadeTimeRemainingSeconds * 1000.0;
+    // Clamp before the rounding addition: adding 0.5 near UINT32_MAX would
+    // otherwise carry the double outside the representable uint32 range.
+    if (milliseconds >= 4294967294.0) return UINT32_MAX;
+    uint32_t rounded = (uint32_t) (milliseconds + 0.5);
+    return rounded > 0 ? rounded : 1;
+}
 
 typedef struct {
     void (*init)(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem);
@@ -105,6 +154,20 @@ struct AudioSystem {
     struct FmodSystem* fmodSystem;
     int32_t fmodNextHandle;
 };
+
+// Re-seed one realized handback voice with its virtual scalar gain, then
+// continue any active linear ramp for only its remaining time. Centralized so
+// restore handback and regression tests exercise exactly the same semantics.
+static inline void AudioTrackPosition_applyHandbackGain(AudioSystem* audio, int32_t instanceId,
+    const AudioTrackPosition* position) {
+    if (audio == nullptr || audio->vtable == nullptr || audio->vtable->setSoundGain == nullptr ||
+        position == nullptr || !isfinite((double) position->gain)) return;
+    audio->vtable->setSoundGain(audio, instanceId, position->gain, 0);
+    if (AudioTrackPosition_hasActiveFade(position)) {
+        audio->vtable->setSoundGain(audio, instanceId, position->fadeTargetGain,
+            AudioTrackPosition_fadeRemainingMilliseconds(position));
+    }
+}
 
 static inline int32_t AudioSystem_soundGroup(const AudioSystem* audio, int32_t soundIndex) {
     if (audio == nullptr || audio->dw == nullptr || soundIndex < 0 ||

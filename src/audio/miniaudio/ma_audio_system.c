@@ -245,6 +245,50 @@ static void maUpdate(AudioSystem* audio, float deltaTime) {
     }
 }
 
+// Validate the parts of voice creation that are source/data dependent without
+// allocating a mixer voice. Restore fast-forward must preserve the real load
+// contract: corrupted/missing audio still returns -1 even while positive ids
+// for valid sounds are suppressed.
+static bool maValidateSuppressedSoundSource(MaAudioSystem* ma, bool isStream, const Sound* sound, const char* streamPath) {
+    ma_decoder decoder;
+    ma_decoder_config decoderConfig = ma_decoder_config_init_default();
+    ma_result result;
+
+    if (isStream) {
+        if (streamPath == nullptr || streamPath[0] == '\0') return false;
+        result = ma_decoder_init_file(streamPath, &decoderConfig, &decoder);
+        if (result != MA_SUCCESS) return false;
+        ma_decoder_uninit(&decoder);
+        return true;
+    }
+    if (sound == nullptr) return false;
+
+    bool isRegular = (sound->flags & AUDIO_ENTRY_FLAG_REGULAR) == AUDIO_ENTRY_FLAG_REGULAR;
+    bool isEmbedded = (sound->flags & AUDIO_ENTRY_FLAG_IS_EMBEDDED) != 0;
+    bool isCompressed = (sound->flags & AUDIO_ENTRY_FLAG_IS_COMPRESSED) != 0;
+    bool inAudo = !isRegular || isEmbedded || isCompressed;
+    if (inAudo) {
+        if (sound->audioGroup < 0 || sound->audioGroup >= (int32_t) arrlen(ma->base.audioGroups) ||
+            ma->base.audioGroups[sound->audioGroup] == nullptr) return false;
+        DataWin* audioGroup = ma->base.audioGroups[sound->audioGroup];
+        if (0 > sound->audioFile || (uint32_t) sound->audioFile >= audioGroup->audo.count) return false;
+        DataWin_loadAudoIfNeeded(audioGroup, (uint32_t) sound->audioFile);
+        AudioEntry* entry = &audioGroup->audo.entries[sound->audioFile];
+        result = ma_decoder_init_memory(entry->data, entry->dataSize, &decoderConfig, &decoder);
+        if (result != MA_SUCCESS) return false;
+        ma_decoder_uninit(&decoder);
+        return true;
+    }
+
+    char* path = resolveExternalPath(ma, (Sound*) sound);
+    if (path == nullptr) return false;
+    result = ma_decoder_init_file(path, &decoderConfig, &decoder);
+    free(path);
+    if (result != MA_SUCCESS) return false;
+    ma_decoder_uninit(&decoder);
+    return true;
+}
+
 static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
 
@@ -275,10 +319,13 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
     }
 
     if (ma->voiceAllocationSuppressed) {
+        // Positive suppressed ids are a validation-equivalent contract, not an
+        // unconditional fast-forward shortcut. Perform the same source-index,
+        // path-resolution, and decoder validation as the real branch while
+        // consuming no persistent decoder or mixer slot.
+        if (!maValidateSuppressedSoundSource(ma, isStream, sound, streamPath)) return -1;
         // Preserve the backend's externally visible id sequence exactly (the
-        // real allocation path advances nextInstanceCounter twice) while
-        // consuming no mixer slot. The runner's virtual voice table is the
-        // authoritative GML-observable state during restore fast-forward.
+        // real allocation path advances nextInstanceCounter twice).
         int32_t instanceId = SOUND_INSTANCE_ID_BASE + ma->nextInstanceCounter++;
         ma->nextInstanceCounter++;
         return instanceId;
@@ -384,6 +431,10 @@ static int32_t maPlayEncoded(AudioSystem* audio, const uint8_t* data, size_t byt
     MaAudioSystem* ma = (MaAudioSystem*) audio;
     if (!data || !bytes || !ma_engine_get_sample_rate(&ma->engine)) return -1;
     if (ma->voiceAllocationSuppressed) {
+        ma_decoder validationDecoder;
+        ma_decoder_config validationConfig = ma_decoder_config_init_default();
+        if (ma_decoder_init_memory(data, bytes, &validationConfig, &validationDecoder) != MA_SUCCESS) return -1;
+        ma_decoder_uninit(&validationDecoder);
         int32_t instanceId = SOUND_INSTANCE_ID_BASE + ma->nextInstanceCounter++;
         return instanceId;
     }
@@ -1040,6 +1091,11 @@ static int32_t maGetTrackPositions(AudioSystem* audio, AudioTrackPosition* outPo
             outPositions[count].looping = ma_sound_is_looping(&inst->maSound);
             outPositions[count].gain = inst->currentGain;
             outPositions[count].pitch = ma_sound_get_pitch(&inst->maSound);
+            bool fadeActive = inst->fadeTimeRemaining > 0.0f && inst->fadeTotalTime > 0.0f;
+            outPositions[count].fadeStartGain = fadeActive ? inst->startGain : 0.0f;
+            outPositions[count].fadeTargetGain = fadeActive ? inst->targetGain : 0.0f;
+            outPositions[count].fadeTimeRemainingSeconds = fadeActive ? inst->fadeTimeRemaining : 0.0f;
+            outPositions[count].fadeTotalTimeSeconds = fadeActive ? inst->fadeTotalTime : 0.0f;
         }
         count++;
     }

@@ -3,7 +3,7 @@
 
 #include <math.h>
 #include <stdarg.h>
-#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,13 +101,33 @@ static int32_t fakeGetTrackPositions(AudioSystem* audio, AudioTrackPosition* out
             outPositions[i].looping = looping[frame][i];
             outPositions[i].gain = gains[frame][i];
             outPositions[i].pitch = pitches[frame][i];
+            bool fadeActive = (frame == 0 || frame == 2) && i == 0;
+            outPositions[i].fadeStartGain = fadeActive ? gains[frame][i] : 0.0f;
+            outPositions[i].fadeTargetGain = fadeActive ? (frame == 0 ? 0.2f : 0.1f) : 0.0f;
+            outPositions[i].fadeTimeRemainingSeconds = fadeActive ? (frame == 0 ? 2.0f : 3.0f) : 0.0f;
+            outPositions[i].fadeTotalTimeSeconds = fadeActive ? (frame == 0 ? 2.0f : 4.0f) : 0.0f;
         }
     }
     return count;
 }
 
+static float fakeSetGainValues[8];
+static uint32_t fakeSetGainTimesMs[8];
+static int32_t fakeSetGainCallCount = 0;
+
+static void fakeSetSoundGain(AudioSystem* audio, int32_t soundOrInstance, float gain, uint32_t timeMs) {
+    (void) audio;
+    (void) soundOrInstance;
+    if (fakeSetGainCallCount < 8) {
+        fakeSetGainValues[fakeSetGainCallCount] = gain;
+        fakeSetGainTimesMs[fakeSetGainCallCount] = timeMs;
+    }
+    fakeSetGainCallCount++;
+}
+
 static AudioSystemVtable fakeAudioVtable = {
     .getTrackPositions = fakeGetTrackPositions,
+    .setSoundGain = fakeSetSoundGain,
 };
 
 static void initTimeSourceRunner(Runner* runner, AudioSystem* audio) {
@@ -226,6 +246,26 @@ int main(void) {
     CHECK_INT64(42, AudioSystem_reconcileNextInstanceCounterAfterRealization(20, 100040, 100000),
         "explicit realization advances the counter only enough to avoid collisions");
 
+    // Restore handback reapplies the current scalar gain immediately, then
+    // continues the original linear ramp for only its remaining milliseconds.
+    fakeSetGainCallCount = 0;
+    AudioSystem fakeAudio = { .vtable = &fakeAudioVtable };
+    AudioTrackPosition handbackVoice = {
+        .instanceId = 100000,
+        .soundIndex = 7,
+        .gain = 0.42f,
+        .fadeStartGain = 0.2f,
+        .fadeTargetGain = 0.8f,
+        .fadeTimeRemainingSeconds = 1.25f,
+        .fadeTotalTimeSeconds = 3.0f,
+    };
+    AudioTrackPosition_applyHandbackGain(&fakeAudio, 100000, &handbackVoice);
+    CHECK_INT64(2, fakeSetGainCallCount, "handback gain realization emits current-gain then ramp-target calls");
+    CHECK_FLOAT(0.42f, fakeSetGainValues[0], "handback first restores the advanced current gain");
+    CHECK_INT64(0, fakeSetGainTimesMs[0], "handback current gain is applied immediately");
+    CHECK_FLOAT(0.8f, fakeSetGainValues[1], "handback continues toward the recorded fade target");
+    CHECK_INT64(1250, fakeSetGainTimesMs[1], "handback preserves only the remaining fade milliseconds");
+
     static const double deltaSequence[3] = { 16666.25, 33333.5, 123456.75 };
     static const double osSequence[3] = {
         1764480000000.125,
@@ -340,6 +380,8 @@ int main(void) {
         CHECK_TRUE(strstr(validLog, "\"gain\"") != nullptr, "time log writes per-voice gain state");
         CHECK_TRUE(strstr(validLog, "\"pitch\"") != nullptr, "time log writes per-voice pitch state");
         CHECK_TRUE(strstr(validLog, "\"randomize_seeds\"") != nullptr, "time log writes randomize entropy events");
+        CHECK_TRUE(strstr(validLog, "\"fade_start_gain\"") != nullptr, "time log writes fade ramp start gain");
+        CHECK_TRUE(strstr(validLog, "\"fade_time_remaining_seconds\"") != nullptr, "time log writes fade ramp remaining time");
         free(validLog);
     }
 
@@ -379,12 +421,32 @@ int main(void) {
             CHECK_FLOAT(0.8f, scalar, "recorded per-voice gain round-trips exactly");
             CHECK_TRUE(Runner_virtualAudioGetPitch(&dest, 100000, &scalar), "virtual per-voice pitch is authoritative");
             CHECK_FLOAT(1.0f, scalar, "recorded per-voice pitch round-trips exactly");
-            Runner_virtualAudioSetGain(&dest, 100000, 0.33f);
+            CHECK_TRUE(arrlen(dest.virtualAudioPositions) > 0, "virtual audio table is populated for fade inspection");
+            if (arrlen(dest.virtualAudioPositions) > 0) {
+                AudioTrackPosition* voice = &dest.virtualAudioPositions[0];
+                CHECK_TRUE(AudioTrackPosition_hasActiveFade(voice), "recorded active fade round-trips into the virtual table");
+                CHECK_FLOAT(0.8f, voice->fadeStartGain, "fade start gain round-trips exactly");
+                CHECK_FLOAT(0.2f, voice->fadeTargetGain, "fade target gain round-trips exactly");
+                CHECK_FLOAT(2.0f, voice->fadeTimeRemainingSeconds, "fade remaining time round-trips exactly");
+                CHECK_FLOAT(2.0f, voice->fadeTotalTimeSeconds, "fade total time round-trips exactly");
+            }
+            Runner_virtualAudioSetGain(&dest, 100000, 0.33f, 0);
             Runner_virtualAudioSetPitch(&dest, 7, 1.5f);
             CHECK_TRUE(Runner_virtualAudioGetGain(&dest, 100000, &scalar), "mutated virtual gain remains readable");
             CHECK_FLOAT(0.33f, scalar, "instance-handle gain mutation updates the virtual table");
             CHECK_TRUE(Runner_virtualAudioGetPitch(&dest, 100000, &scalar), "mutated virtual pitch remains readable");
             CHECK_FLOAT(1.5f, scalar, "sound-asset pitch mutation reaches the matching virtual voice");
+            if (arrlen(dest.virtualAudioPositions) > 0) {
+                CHECK_TRUE(!AudioTrackPosition_hasActiveFade(&dest.virtualAudioPositions[0]),
+                    "immediate gain mutation clears a prior virtual fade");
+                Runner_virtualAudioSetGain(&dest, 100000, 0.9f, 1000);
+                AudioTrackPosition* voice = &dest.virtualAudioPositions[0];
+                CHECK_TRUE(AudioTrackPosition_hasActiveFade(voice), "timed gain mutation creates a virtual fade");
+                CHECK_FLOAT(0.33f, voice->fadeStartGain, "timed fade starts at the current scalar gain");
+                CHECK_FLOAT(0.9f, voice->fadeTargetGain, "timed fade target is exact");
+                CHECK_FLOAT(1.0f, voice->fadeTimeRemainingSeconds, "timed fade remaining time starts at full duration");
+                CHECK_FLOAT(1.0f, voice->fadeTotalTimeSeconds, "timed fade total time is exact");
+            }
         } else if (frame == 1) {
             expectSeeds(&dest, nullptr, 0, "frame without randomize has no entropy events");
 
@@ -440,6 +502,45 @@ int main(void) {
     CHECK_TRUE(Runner_sessionTimeNanos(&dest) >= sessionSequence[2], "virtual session clock continues from the recorded base after playback");
     TimeRecording_free(playback);
     Runner_clearVirtualTimeState(&dest);
+
+    // Deterministic continuation carries both the cursor and the fade ramp over
+    // the terminal frame delta. The fade integrator uses the desktop loop's
+    // 100 ms per-frame cap while the cursor uses the full recorded delta.
+    TimeRecording* deterministicPlayback = TimeRecording_createPlayer(timePath, nullptr);
+    CHECK_TRUE(deterministicPlayback != nullptr, "deterministic-continuation playback opens the v2 log");
+    if (deterministicPlayback != nullptr) {
+        Runner continuationDest;
+        memset(&continuationDest, 0, sizeof(continuationDest));
+        continuationDest.audioSystem = &audio;
+        TimeRecording_prepareInit(deterministicPlayback, &continuationDest);
+        TimeRecording_finishInit(deterministicPlayback, &continuationDest);
+        for (int frame = 0; frame < 3; frame++) {
+            TimeRecording_processFrame(deterministicPlayback, &continuationDest, frame);
+            TimeRecording_finishFrame(deterministicPlayback, &continuationDest);
+        }
+        deterministicPlayback->deterministicContinuation = true;
+        TimeRecording_processFrame(deterministicPlayback, &continuationDest, 3);
+        AudioTrackPosition* continuedVoice = nullptr;
+        repeat(arrlen(continuationDest.virtualAudioPositions), voiceIndex) {
+            if (continuationDest.virtualAudioPositions[voiceIndex].instanceId == 100000) {
+                continuedVoice = &continuationDest.virtualAudioPositions[voiceIndex];
+            }
+        }
+        CHECK_TRUE(continuedVoice != nullptr, "terminal virtual voice survives deterministic continuation");
+        if (continuedVoice != nullptr) {
+            float expectedPosition = 3.5f + (float) (deltaSequence[2] / 1000000.0);
+            float expectedGain = 0.7f + (0.1f - 0.7f) * (1.0f - (2.9f / 4.0f));
+            CHECK_TRUE(fabsf(continuedVoice->positionSeconds - expectedPosition) < 0.0001f,
+                "deterministic continuation advances the virtual cursor by the terminal frame delta");
+            CHECK_TRUE(fabsf(continuedVoice->fadeTimeRemainingSeconds - 2.9f) < 0.0001f,
+                "deterministic continuation advances fade time by the capped backend delta");
+            CHECK_TRUE(fabsf(continuedVoice->gain - expectedGain) < 0.0001f,
+                "deterministic continuation linearly advances the fade gain");
+            CHECK_FLOAT(4.0f, continuedVoice->fadeTotalTimeSeconds, "fade total time survives deterministic continuation");
+        }
+        TimeRecording_free(deterministicPlayback);
+        Runner_clearVirtualTimeState(&continuationDest);
+    }
 
     // `--seed` remains exact upstream-compatibility mode: even when replaying a
     // new v2 artifact that carries boot provenance, fixed-seed playback does not
@@ -582,6 +683,29 @@ int main(void) {
     TimeRecording_free(copyPlayback);
     remove(copyPath);
 
+    // The largest representable backend fade duration rounds uint32-millisecond
+    // time through float32. The schema must accept that self-produced value and
+    // handback conversion must clamp rather than overflow.
+    const char* maxFadePath = "test_time_recording_max_fade.json";
+    CHECK_TRUE(writeTextFile(maxFadePath,
+        "{\"version\":2,\"init\":{\"deltaTime_us\":0,\"os_time_ms\":1,\"session_time_ns\":0,\"audio_track_positions\":[],\"randomize_seeds\":[]},\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"gain\":0.5,\"fade_start_gain\":0.5,\"fade_target_gain\":1,\"fade_time_remaining_seconds\":4294967.5,\"fade_total_time_seconds\":4294967.5}],\"randomize_seeds\":[]}}}\n"),
+        "maximum-duration fade fixture write succeeds");
+    TimeRecording* maxFadePlayback = TimeRecording_createPlayer(maxFadePath, nullptr);
+    CHECK_TRUE(maxFadePlayback != nullptr, "maximum float32 uint32-ms fade duration remains schema-valid");
+    if (maxFadePlayback != nullptr) {
+        TimeFrame* maxFadeFrame = &maxFadePlayback->playbackFrames[0];
+        CHECK_TRUE(arrlen(maxFadeFrame->audioTrackPositions) == 1, "maximum fade fixture has one voice");
+        if (arrlen(maxFadeFrame->audioTrackPositions) == 1) {
+            AudioTrackPosition* voice = &maxFadeFrame->audioTrackPositions[0];
+            CHECK_TRUE(AudioTrackPosition_hasActiveFade(voice), "maximum-duration fade is active");
+            CHECK_FLOAT(4294967.5f, voice->fadeTotalTimeSeconds, "maximum fade total round-trips at float32 precision");
+            CHECK_INT64((int64_t) UINT32_MAX, (int64_t) AudioTrackPosition_fadeRemainingMilliseconds(voice),
+                "maximum fade remaining milliseconds clamp exactly to uint32 range");
+        }
+        TimeRecording_free(maxFadePlayback);
+    }
+    remove(maxFadePath);
+
     // Strict malformed-input rejection.
     expectInvalidFrame("time log rejects missing deltaTime_us",
         "{\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[]}");
@@ -603,6 +727,10 @@ int main(void) {
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"gain\":true}],\"randomize_seeds\":[]}");
     expectInvalidFrame("time log rejects out-of-range audio pitch",
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"pitch\":1000001}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects incomplete audio fade state",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"fade_start_gain\":0.1,\"fade_target_gain\":0.2}],\"randomize_seeds\":[]}");
+    expectInvalidFrame("time log rejects fade remaining time beyond total",
+        "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[{\"instanceId\":100000,\"soundIndex\":7,\"position\":1,\"playing\":true,\"fade_start_gain\":0.1,\"fade_target_gain\":0.2,\"fade_time_remaining_seconds\":4,\"fade_total_time_seconds\":3}],\"randomize_seeds\":[]}");
     expectInvalidFrame("time log rejects fractional randomize seeds",
         "{\"deltaTime_us\":16,\"os_time_ms\":10,\"session_time_ns\":10,\"audio_track_positions\":[],\"randomize_seeds\":[1.5]}");
     expectInvalidFrame("time log rejects out-of-range randomize seeds",

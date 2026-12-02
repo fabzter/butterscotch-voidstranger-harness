@@ -254,14 +254,28 @@ bool Runner_virtualAudioGetPitch(const Runner* runner, int32_t soundOrInstance, 
     return true;
 }
 
-void Runner_virtualAudioSetGain(Runner* runner, int32_t soundOrInstance, float gain) {
+void Runner_virtualAudioSetGain(Runner* runner, int32_t soundOrInstance, float gain, uint32_t timeMs) {
     if (runner == nullptr || !runner->virtualAudioPositionsActive) return;
     bool exactHandle = Runner_virtualAudioHandleIsInstance(soundOrInstance);
+    float fadeTotalSeconds = (float) timeMs / 1000.0f;
     repeat(arrlen(runner->virtualAudioPositions), i) {
         AudioTrackPosition* position = &runner->virtualAudioPositions[i];
         if ((exactHandle && position->instanceId == soundOrInstance) ||
             (!exactHandle && position->soundIndex == soundOrInstance)) {
-            position->gain = gain;
+            if (timeMs == 0) {
+                position->gain = gain;
+                position->fadeStartGain = 0.0f;
+                position->fadeTargetGain = 0.0f;
+                position->fadeTimeRemainingSeconds = 0.0f;
+                position->fadeTotalTimeSeconds = 0.0f;
+            } else {
+                float startGain = position->gain;
+                if (!isfinite((double) startGain)) startGain = gain;
+                position->fadeStartGain = startGain;
+                position->fadeTargetGain = gain;
+                position->fadeTimeRemainingSeconds = fadeTotalSeconds;
+                position->fadeTotalTimeSeconds = fadeTotalSeconds;
+            }
         }
     }
 }
@@ -301,6 +315,10 @@ void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t
             position->looping = looping;
             if (!isfinite((double) position->gain)) position->gain = defaultGain;
             if (!isfinite((double) position->pitch)) position->pitch = defaultPitch;
+            position->fadeStartGain = 0.0f;
+            position->fadeTargetGain = 0.0f;
+            position->fadeTimeRemainingSeconds = 0.0f;
+            position->fadeTotalTimeSeconds = 0.0f;
             return;
         }
     }

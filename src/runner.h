@@ -1095,7 +1095,7 @@ bool Runner_virtualAudioIsPlaying(const Runner* runner, int32_t soundOrInstance,
 bool Runner_virtualAudioGetGain(const Runner* runner, int32_t soundOrInstance, float* outGain);
 bool Runner_virtualAudioGetPitch(const Runner* runner, int32_t soundOrInstance, float* outPitch);
 void Runner_virtualAudioSeek(Runner* runner, int32_t soundOrInstance, float positionSeconds);
-void Runner_virtualAudioSetGain(Runner* runner, int32_t soundOrInstance, float gain);
+void Runner_virtualAudioSetGain(Runner* runner, int32_t soundOrInstance, float gain, uint32_t timeMs);
 void Runner_virtualAudioSetPitch(Runner* runner, int32_t soundOrInstance, float pitch);
 void Runner_virtualAudioVoiceStarted(Runner* runner, int32_t instanceId, int32_t soundIndex, float positionSeconds, bool looping);
 void Runner_virtualAudioSetPlaying(Runner* runner, int32_t soundOrInstance, bool playing);

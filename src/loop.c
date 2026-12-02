@@ -1093,9 +1093,7 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
                     if (audioVtable->setTrackPosition != nullptr) {
                         audioVtable->setTrackPosition(runner->audioSystem, position->instanceId, position->positionSeconds);
                     }
-                    if (isfinite((double) position->gain) && audioVtable->setSoundGain != nullptr) {
-                        audioVtable->setSoundGain(runner->audioSystem, position->instanceId, position->gain, 0);
-                    }
+                    AudioTrackPosition_applyHandbackGain(runner->audioSystem, position->instanceId, position);
                     if (isfinite((double) position->pitch) && audioVtable->setSoundPitch != nullptr) {
                         audioVtable->setSoundPitch(runner->audioSystem, position->instanceId, position->pitch);
                     }
@@ -2077,8 +2075,16 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // replay one-shot SFX accumulated through fast-forward.
                 AudioTrackPosition* handbackAudioPositions = nullptr;
                 if (restoreFastForwardActive && runner->virtualAudioPositionsActive) {
+                    // The virtual table is a frame-start snapshot. At playback
+                    // exhaustion the first interactive voice starts one frame
+                    // later, so carry cursors and linear gain ramps across the
+                    // terminal frame delta instead of realizing stale positions.
+                    float positionDeltaSeconds = (float) (runner->deltaTime / 1000000.0);
+                    float fadeDeltaSeconds = positionDeltaSeconds > 0.1f ? 0.1f : positionDeltaSeconds;
                     repeat(arrlen(runner->virtualAudioPositions), audioIndex) {
-                        arrput(handbackAudioPositions, runner->virtualAudioPositions[audioIndex]);
+                        AudioTrackPosition position = runner->virtualAudioPositions[audioIndex];
+                        AudioTrackPosition_advanceVirtual(&position, positionDeltaSeconds, fadeDeltaSeconds);
+                        arrput(handbackAudioPositions, position);
                     }
                 }
                 TimeRecording_applyPlaybackFrame(globalTimeRecording, runner, recordingFrameNumber);
