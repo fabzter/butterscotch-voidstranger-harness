@@ -70,6 +70,7 @@ static void printUsage(const char *argv0) {
         "    --speed <speed>                        - Set a normal speed multiplier\n"
         "    --fast-forward-speed <speed>           - Set a fast-forward speed multiplier\n"
         "    --seed <seed>                          - Test-only override for the boot random seed (interactive sessions normally use recorded/entropy provenance)\n"
+        "    --playback-fallback-seed <seed>        - Internal deterministic fallback for legacy playback logs without boot RNG provenance\n"
         "    --debug                                - Enable debug mode\n"
         "    --disassemble <script>                 - Disassemble the specified script and print to console (* disassembles all)\n"
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
@@ -149,6 +150,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"speed", required_argument, nullptr, 'M'},
         {"fast-forward-speed", required_argument, nullptr, 'X'},
         {"seed", required_argument, nullptr, 'Z'},
+        {"playback-fallback-seed", required_argument, nullptr, 1021},
         {"debug", no_argument, nullptr, 'D'},
         {"disassemble", required_argument, nullptr, 'A'},
         {"record-inputs", required_argument, nullptr, 'I'},
@@ -461,6 +463,17 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 }
                 args->seed = seedVal;
                 args->hasSeed = true;
+                break;
+            }
+            case 1021: {
+                char* endPtr;
+                long long seedVal = strtoll(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || seedVal < 0 || seedVal > 0xffffffffLL) {
+                    logError("Invalid seed value '%s' for --playback-fallback-seed\n", optarg);
+                    exit(1);
+                }
+                args->playbackFallbackSeed = (int) seedVal;
+                args->hasPlaybackFallbackSeed = true;
                 break;
             }
             case 'I':

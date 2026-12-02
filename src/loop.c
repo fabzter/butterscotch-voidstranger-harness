@@ -1706,9 +1706,12 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         // Initialize the runner. `--seed` is the exact upstream-compatibility
         // mode and therefore wins over every other provenance source. Without
-        // it, replay consumes the recorded boot seed when present; seedless
-        // interactive runs draw genuine host entropy and the recorder persists
-        // that value in the v2 boot section.
+        // it, replay consumes the recorded boot seed when present. Seedless
+        // playback must never draw host entropy: a slot launcher may recover a
+        // pre-hardening slot seed through --playback-fallback-seed, otherwise
+        // the documented constant zero fallback applies. Fresh interactive runs
+        // (including record-only sessions) still draw genuine host entropy and
+        // the recorder persists that value in the v2 boot section.
         uint32_t initialRandomSeed = args.seed;
         bool initialSeedFromLog = false;
         if (!args.hasSeed && args.playbackInputsPath != nullptr && args.timeLogPath != nullptr) {
@@ -1722,7 +1725,13 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
         }
         if (!initialSeedFromLog && !args.hasSeed) {
-            initialRandomSeed = generateInitialRandomSeed();
+            if (args.playbackInputsPath != nullptr) {
+                initialRandomSeed = args.hasPlaybackFallbackSeed
+                    ? (uint32_t) args.playbackFallbackSeed
+                    : 0;
+            } else {
+                initialRandomSeed = generateInitialRandomSeed();
+            }
         }
 
         // Initialize the runner

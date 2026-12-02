@@ -118,6 +118,11 @@ typedef struct {
     double fastForwardSpeed;
     int seed;
     bool hasSeed;
+    // Internal deterministic fallback for legacy playback logs lacking boot RNG
+    // provenance. Unlike --seed, this does not select fixed-seed compatibility
+    // mode or alter randomize() semantics; it only replaces host entropy.
+    int playbackFallbackSeed;
+    bool hasPlaybackFallbackSeed;
     bool debug;
     bool traceEventInherited;
     const char* recordInputsPath;
