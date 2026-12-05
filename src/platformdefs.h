@@ -173,10 +173,17 @@ typedef struct {
     // post-full-frame boundary at the matching frameCount walks the live
     // global/instances/struct/statics/ds-grid object graph, encodes it through
     // the spike graph codec, writes the bytes to spikeGraphDumpPath, and
-    // continues normally. Null/-1 means off. There is intentionally no reader
-    // flag yet; restore-side input is later Phase scope.
+    // continues normally. Null/-1 means off. This writer remains output-only;
+    // the inventory reader below intentionally uses a distinct input flag.
     const char* spikeGraphDumpPath;
     int32_t spikeGraphDumpFrame;
+    // P1b Phase 0 spike: joint builtin reverse-identity + array owner-token
+    // inventory. spikeBuiltinInventoryPath is the JSON OUTPUT path and
+    // spikeGraphInputPath is the existing donor graph INPUT bytes; keeping the
+    // reader flag distinct from spikeGraphDumpPath prevents accidental donor
+    // overwrite. Null means off.
+    const char* spikeBuiltinInventoryPath;
+    const char* spikeGraphInputPath;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

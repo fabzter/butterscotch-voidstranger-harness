@@ -78,6 +78,8 @@ static void printUsage(const char *argv0) {
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
         "    --spike-graph-dump <file>              - P1b spike: write the donor-slice graph dump to a file (requires --spike-graph-dump-frame)\n"
         "    --spike-graph-dump-frame <frame>       - P1b spike: frame whose post-full-frame boundary is dumped (requires --spike-graph-dump)\n"
+        "    --spike-builtin-inventory <file>         - P1b spike: write builtin reverse-identity + owner-token inventory JSON (requires --spike-graph-input)\n"
+        "    --spike-graph-input <file>             - P1b spike: read an existing donor graph dump for inventory (requires --spike-builtin-inventory)\n"
         "    --save-state-dir <directory>           - Enable save-state slots/control plane (F9 save, F10 load, F11 rewind)\n"
         "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
         "    --meta-visibility <mode>               - Restore lineage visibility: invisible only in P1a (authentic is deferred to P1b and rejected)\n"
@@ -175,6 +177,8 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-legacy-debug-keys", no_argument, nullptr, 1020},
         {"spike-graph-dump", required_argument, nullptr, 1022},
         {"spike-graph-dump-frame", required_argument, nullptr, 1023},
+        {"spike-builtin-inventory", required_argument, nullptr, 1024},
+        {"spike-graph-input", required_argument, nullptr, 1025},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -599,7 +603,13 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                 args->spikeGraphDumpFrame = (int32_t) frame;
                 break;
             }
-case 'q': {
+            case 1024:
+                args->spikeBuiltinInventoryPath = optarg;
+                break;
+            case 1025:
+                args->spikeGraphInputPath = optarg;
+                break;
+            case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
                 if (*endPtr != '\0' || framesBetween <= 0) {
@@ -848,6 +858,18 @@ case 'q': {
     }
     if (args->spikeGraphDumpPath != nullptr && args->spikeGraphDumpPath[0] == '\0') {
         logError("--spike-graph-dump requires a nonempty path\n");
+        exit(1);
+    }
+    if ((args->spikeBuiltinInventoryPath != nullptr) != (args->spikeGraphInputPath != nullptr)) {
+        logError("--spike-builtin-inventory and --spike-graph-input must be used together\n");
+        exit(1);
+    }
+    if (args->spikeBuiltinInventoryPath != nullptr && args->spikeBuiltinInventoryPath[0] == '\0') {
+        logError("--spike-builtin-inventory requires a nonempty path\n");
+        exit(1);
+    }
+    if (args->spikeGraphInputPath != nullptr && args->spikeGraphInputPath[0] == '\0') {
+        logError("--spike-graph-input requires a nonempty path\n");
         exit(1);
     }
 
