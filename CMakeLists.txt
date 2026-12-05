@@ -701,9 +701,16 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         set(ENABLE_ASAN_DEFAULT OFF)
     endif()
     set(ENABLE_ASAN ${ENABLE_ASAN_DEFAULT} CACHE BOOL "Enable AddressSanitizer")
+    # ASan compile+link options as an INTERFACE target so host-test targets
+    # (which compile their own copies of engine sources outside the
+    # butterscotch target) can opt into the exact same instrumentation.
+    # Without this, PRIVATE options on butterscotch leave host tests with
+    # zero instrumentation.
+    add_library(butterscotch_asan_opts INTERFACE)
     if(ENABLE_ASAN AND NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
-        target_compile_options(butterscotch PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-        target_link_options(butterscotch PRIVATE -fsanitize=address)
+        target_compile_options(butterscotch_asan_opts INTERFACE -fsanitize=address -fno-omit-frame-pointer)
+        target_link_options(butterscotch_asan_opts INTERFACE -fsanitize=address)
+        target_link_libraries(butterscotch PRIVATE butterscotch_asan_opts)
     endif()
 
     #gamecontrollerdb
@@ -1155,4 +1162,49 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_spike_donor_slice PRIVATE m)
     endif()
     add_test(NAME spike_donor_slice COMMAND test_spike_donor_slice)
+
+    # P1b Phase 0 Task 3 lifecycle spike harness: 10k install/teardown
+    # iterations over a synthetic-but-real-typed runner state population.
+    # Links the same proven host-test closure as test_spike_graph plus ini.c
+    # for real INI state. butterscotch_asan_opts carries the ASan
+    # instrumentation (interface target, populated when ENABLE_ASAN is on);
+    # without it these sources would compile with zero instrumentation.
+    add_executable(test_spike_lifecycle_10k
+        tests/test_spike_lifecycle_10k.c
+        src/snapshot/spike_lifecycle.c
+        src/snapshot/spike_counted_alloc.c
+        src/gml_array.c
+        src/gml_method.c
+        src/instance.c
+        src/int_rvalue_hashmap.c
+        src/ini.c
+        ${PHYSICS_SOURCES}
+        src/log.c
+        src/stb_ds.c
+        src/gettime.c
+    )
+    target_include_directories(test_spike_lifecycle_10k PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    # Exact counting-allocator hook: remap the allocation entry points in
+    # every workload TU to the spike_counted_* wrappers (the wrapper TU itself
+    # #undefs the remap before implementing). See spike_counted_alloc.h.
+    target_compile_definitions(test_spike_lifecycle_10k PRIVATE
+        malloc=spike_counted_malloc
+        calloc=spike_counted_calloc
+        realloc=spike_counted_realloc
+        free=spike_counted_free
+        strdup=spike_counted_strdup
+    )
+    if(TARGET butterscotch_asan_opts)
+        target_link_libraries(test_spike_lifecycle_10k PRIVATE butterscotch_asan_opts)
+    endif()
+    if(ENABLE_PHYSICS)
+        target_link_libraries(test_spike_lifecycle_10k PRIVATE butterscotch_box2d)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(test_spike_lifecycle_10k PRIVATE m)
+    endif()
+    add_test(NAME spike_lifecycle_10k COMMAND test_spike_lifecycle_10k)
 endif()
