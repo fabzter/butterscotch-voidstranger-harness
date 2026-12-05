@@ -1076,4 +1076,28 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_restore_file_state PRIVATE m)
     endif()
     add_test(NAME restore_file_state COMMAND test_restore_file_state)
+
+    add_executable(test_spike_graph
+        tests/test_spike_graph.c
+        src/snapshot/spike_graph.c
+        src/gml_array.c
+        src/gml_method.c
+        src/instance.c
+        src/int_rvalue_hashmap.c
+        ${PHYSICS_SOURCES}
+        src/log.c
+        src/stb_ds.c
+        src/gettime.c
+    )
+    target_include_directories(test_spike_graph PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    if(ENABLE_PHYSICS)
+        target_link_libraries(test_spike_graph PRIVATE butterscotch_box2d)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(test_spike_graph PRIVATE m)
+    endif()
+    add_test(NAME spike_graph COMMAND test_spike_graph)
 endif()
