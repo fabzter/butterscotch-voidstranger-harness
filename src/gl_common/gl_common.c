@@ -335,6 +335,31 @@ uint32_t GLCommon_allocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceTexture
     return newIndex;
 }
 
+void GLCommon_spikeResetSurfaceTable(GLuint** surfaces, GLuint** surfaceTexture, int32_t** surfaceWidth, int32_t** surfaceHeight, uint32_t* count) {
+    if (surfaces == nullptr || surfaceTexture == nullptr || surfaceWidth == nullptr || surfaceHeight == nullptr || count == nullptr) return;
+
+    // Drop GL bindings before deleting objects so a restore never leaves a dangling
+    // FBO/texture name installed in the context. This helper is intentionally not
+    // used by normal gameplay; it is the common half of the save-state spike seam.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    for (uint32_t i = 0; i < *count; i++) {
+        if ((*surfaceTexture)[i] != 0) glDeleteTextures(1, &(*surfaceTexture)[i]);
+        if ((*surfaces)[i] != 0) glDeleteFramebuffers(1, &(*surfaces)[i]);
+    }
+
+    free(*surfaces);
+    free(*surfaceTexture);
+    free(*surfaceWidth);
+    free(*surfaceHeight);
+    *surfaces = nullptr;
+    *surfaceTexture = nullptr;
+    *surfaceWidth = nullptr;
+    *surfaceHeight = nullptr;
+    *count = 0;
+}
+
 // Resolves a surface ID to its FBO handle and dimensions. Returns false for out-of-range or freed surfaces.
 static bool resolveSurfaceFBO(GLuint* surfaces, int32_t* surfaceWidth, int32_t* surfaceHeight, uint32_t count, int32_t id, GLuint* outFbo, int32_t* outW, int32_t* outH) {
     if (0 > id || (uint32_t) id >= count) return false;

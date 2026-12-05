@@ -1207,4 +1207,39 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_spike_lifecycle_10k PRIVATE m)
     endif()
     add_test(NAME spike_lifecycle_10k COMMAND test_spike_lifecycle_10k)
+
+    # P1b Phase 0 Task 4 surface pixel spike. This target intentionally links
+    # the real SDL2 backend and modern-GL renderer rather than mocking surface
+    # storage: the proof must exercise hidden-window GL FBOs, append-only ids,
+    # tombstones, depth-renderbuffer synchronization, and SetPixels Y-flip logic.
+    # Non-SDL2 CLI configurations skip it because platformInit/platformGetProcAddress
+    # are supplied here by the SDL2 backend specifically.
+    if(BACKEND STREQUAL "sdl2")
+        add_executable(test_spike_surface_pixels
+            tests/test_spike_surface_pixels.c
+            src/gl/gl_renderer.c
+            src/gl_common/gl_common.c
+            src/backends/sdl2.c
+            src/default_font/default_font.c
+            src/default_font/jetbrains_mono_extrabold_font.c
+            src/log.c
+            src/gettime.c
+        )
+        target_include_directories(test_spike_surface_pixels PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gl
+            ${CMAKE_SOURCE_DIR}/src/gl_common
+            ${CMAKE_SOURCE_DIR}/src/image
+            ${CMAKE_SOURCE_DIR}/vendor/glad/include
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/image
+            ${SDL2_INCLUDE_DIRS}
+        )
+        target_link_directories(test_spike_surface_pixels PRIVATE ${SDL2_LIBRARY_DIRS})
+        target_link_libraries(test_spike_surface_pixels PRIVATE glad ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(NOT MSVC)
+            target_link_libraries(test_spike_surface_pixels PRIVATE m)
+        endif()
+        add_test(NAME spike_surface_pixels COMMAND test_spike_surface_pixels)
+    endif()
 endif()
