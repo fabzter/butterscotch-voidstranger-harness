@@ -1392,6 +1392,10 @@ static void spikeDonorDiagnoseArray(GMLArray* arr, SpikeDonorDiagnosis* diagnosi
 
 static void spikeDonorDiagnoseStruct(Instance* inst, SpikeDonorDiagnosis* diagnosis) {
     if (inst == nullptr || spikeDonorDiagnoseSeen(diagnosis, inst)) return;
+    // The codec ownership scan treats staticParent as a structural weak edge.
+    // Follow it here as well, otherwise a failure caused only by inherited
+    // static state is invisible to the named diagnostic scan.
+    spikeDonorDiagnoseStruct(inst->staticParent, diagnosis);
     if (inst->physicsBody != nullptr || inst->collisionCells != nullptr) {
         diagnosis->runtimeStateStructCount++;
         if (!diagnosis->reported) {
@@ -1428,6 +1432,37 @@ static void spikeDonorDiagnoseValue(RValue value, SpikeDonorDiagnosis* diagnosis
 #endif
     } else if (value.type == RVALUE_STRUCT) {
         spikeDonorDiagnoseStruct(value.structInst, diagnosis);
+    }
+}
+
+static void spikeGraphQuiescenceHardFail(const char* diagnostic, long actual) {
+    logError("SpikeGraph: QUIESCENCE-%s hard-fail at capture boundary (actual=%ld); dump aborted before serialization\n",
+        diagnostic, actual);
+    abort();
+}
+
+// The donor walk is only meaningful at the inter-frame boundary described by
+// the P1b spec: no bytecode frame, VM operand stack, with-environment, active
+// exception handler, or event-iteration snapshot may still be in flight. These
+// are hard assertions, not validation warnings: violating them means the engine
+// is capturing half a frame and must stop before any bytes are serialized.
+static void spikeGraphAssertCaptureQuiescent(Runner* runner, VMContext* vm) {
+    if (vm->currentCallFrame != nullptr) {
+        spikeGraphQuiescenceHardFail("CURRENT-CALL-FRAME", 1);
+    }
+    if (vm->stack.top != 0) {
+        spikeGraphQuiescenceHardFail("VM-STACK-NONEMPTY", (long) vm->stack.top);
+    }
+    if (vm->envStack != nullptr) {
+        spikeGraphQuiescenceHardFail("ENV-STACK", 1);
+    }
+#ifdef ENABLE_WAD17
+    if (vm->exceptionHandlerStackTop != 0) {
+        spikeGraphQuiescenceHardFail("EXCEPTION-FRAME", (long) vm->exceptionHandlerStackTop);
+    }
+#endif
+    if (arrlen(runner->instanceSnapshots) != 0) {
+        spikeGraphQuiescenceHardFail("EVENT-ITERATION-SNAPSHOT", (long) arrlen(runner->instanceSnapshots));
     }
 }
 
@@ -1535,14 +1570,47 @@ static void spikeGraphWriteDonorSlice(Runner* runner, VMContext* vm, const char*
         root->modern.data[4] = spikeDonorArrayRef(gridsArray);
         repeat(gridSlots, slotIndex) {
             DsGrid* grid = &runner->dsGridPool[slotIndex];
-            int32_t cellCount = grid->freed ? 0 : grid->width * grid->height;
-            if (!grid->freed && grid->items == nullptr) cellCount = 0;
-            GMLArray* entry = spikeDonorCreateArray(runner, &tracking, 4 + cellCount);
+            size_t cellCount = 0;
+            if (!grid->freed) {
+                if (grid->width < 0 || grid->height < 0) {
+                    logError("SpikeGraph: GRID-INCONSISTENT-NEGATIVE-DIMENSIONS slot=%d width=%d height=%d; dump aborted\n",
+                        slotIndex, grid->width, grid->height);
+                    goto teardown;
+                }
+                bool positiveDimensions = grid->width > 0 && grid->height > 0;
+                if (positiveDimensions && grid->items == nullptr) {
+                    logError("SpikeGraph: GRID-INCONSISTENT-NULL-ITEMS slot=%d width=%d height=%d; dump aborted\n",
+                        slotIndex, grid->width, grid->height);
+                    goto teardown;
+                }
+                if (!positiveDimensions && grid->items != nullptr) {
+                    logError("SpikeGraph: GRID-INCONSISTENT-ZERO-DIMENSION-ITEMS slot=%d width=%d height=%d; dump aborted\n",
+                        slotIndex, grid->width, grid->height);
+                    goto teardown;
+                }
+                if (positiveDimensions) {
+                    size_t width = (size_t) grid->width;
+                    size_t height = (size_t) grid->height;
+                    if (width > SIZE_MAX / height) {
+                        logError("SpikeGraph: GRID-INCONSISTENT-CELLCOUNT-OVERFLOW slot=%d width=%d height=%d; dump aborted\n",
+                            slotIndex, grid->width, grid->height);
+                        goto teardown;
+                    }
+                    cellCount = width * height;
+                    if (cellCount > (size_t) INT32_MAX - 4) {
+                        logError("SpikeGraph: GRID-INCONSISTENT-CELLCOUNT-TOO-LARGE slot=%d width=%d height=%d cells=%zu; dump aborted\n",
+                            slotIndex, grid->width, grid->height, cellCount);
+                        goto teardown;
+                    }
+                }
+            }
+            int32_t entryLength = 4 + (int32_t) cellCount;
+            GMLArray* entry = spikeDonorCreateArray(runner, &tracking, entryLength);
             entry->modern.data[0] = RValue_makeInt32(slotIndex);
             entry->modern.data[1] = RValue_makeInt32(grid->width);
             entry->modern.data[2] = RValue_makeInt32(grid->height);
             entry->modern.data[3] = RValue_makeInt32(grid->freed ? 1 : 0);
-            repeat(cellCount, cellIndex) {
+            repeat((int32_t) cellCount, cellIndex) {
                 entry->modern.data[4 + cellIndex] = grid->items[cellIndex];
             }
             gridsArray->modern.data[slotIndex] = spikeDonorArrayRef(entry);
@@ -2900,6 +2968,19 @@ int loop(CommandLineArgs args, const char *argv0) {
             // Attribute all entropy through the end of the iteration to the
             // frame that the sim just executed, rather than only to Runner_step.
             TimeRecording_finishFrame(globalTimeRecording, runner);
+
+            // P1b spike: the canonical post-full-frame boundary. This is
+            // deliberately BEFORE save-state control flush/request/wait below:
+            // spec §2 defines that boundary as the first quiescent inter-frame
+            // point. frameCount has already been incremented by the completed
+            // Runner_step, so N here means frame N has finished. The writer
+            // hard-asserts quiescence before serializing any bytes.
+            if (args.spikeGraphDumpPath != nullptr && args.spikeGraphDumpFrame >= 0 &&
+                !spikeGraphDumpCompleted && runner->frameCount == args.spikeGraphDumpFrame) {
+                spikeGraphDumpCompleted = true;
+                spikeGraphAssertCaptureQuiescent(runner, vm);
+                spikeGraphWriteDonorSlice(runner, vm, args.spikeGraphDumpPath);
+            }
             if (shouldStep && !restoreFastForwardActive && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
                 repeat(testControlRequestCount, requestIndex) {
                     if (testControlBoundaries[requestIndex] == inputFrameCount) {
@@ -2918,16 +2999,6 @@ int loop(CommandLineArgs args, const char *argv0) {
                         &lastFrameStartTime, &lastFrameTime)) {
                     shouldWindowClose = true;
                 }
-            }
-
-            // P1b spike: the post-full-frame boundary. Fires exactly once at
-            // the requested frame while the sim state is quiescent, before the
-            // input oracle freezes. frameCount has already been incremented by
-            // the completed Runner_step, so N here means frame N has finished.
-            if (args.spikeGraphDumpPath != nullptr && args.spikeGraphDumpFrame >= 0 &&
-                !spikeGraphDumpCompleted && runner->frameCount == args.spikeGraphDumpFrame) {
-                spikeGraphDumpCompleted = true;
-                spikeGraphWriteDonorSlice(runner, vm, args.spikeGraphDumpPath);
             }
 
             if (args.testOracleFreezeAtFrame > 0 && runner->frameCount >= args.testOracleFreezeAtFrame) {
