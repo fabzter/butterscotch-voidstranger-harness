@@ -76,6 +76,8 @@ static void printUsage(const char *argv0) {
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
+        "    --spike-graph-dump <file>              - P1b spike: write the donor-slice graph dump to a file (requires --spike-graph-dump-frame)\n"
+        "    --spike-graph-dump-frame <frame>       - P1b spike: frame whose post-full-frame boundary is dumped (requires --spike-graph-dump)\n"
         "    --save-state-dir <directory>           - Enable save-state slots/control plane (F9 save, F10 load, F11 rewind)\n"
         "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
         "    --meta-visibility <mode>               - Restore lineage visibility: invisible only in P1a (authentic is deferred to P1b and rejected)\n"
@@ -171,6 +173,8 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-deterministic-continuation-time", no_argument, nullptr, 1018},
         {"test-oracle-freeze-at-frame", required_argument, nullptr, 1019},
         {"test-legacy-debug-keys", no_argument, nullptr, 1020},
+        {"spike-graph-dump", required_argument, nullptr, 1022},
+        {"spike-graph-dump-frame", required_argument, nullptr, 1023},
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -200,6 +204,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->screenshotFrames = nullptr;
 #endif
     args->exitAtFrame = -1;
+    args->spikeGraphDumpFrame = -1;
     args->restoreSlot = -1;
     args->metaVisibility = META_VISIBILITY_INVISIBLE;
     args->restoreAckTimeoutMs = 15000;
@@ -581,6 +586,19 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                         case 1020:
                 args->testLegacyDebugKeys = true;
                 break;
+            case 1022:
+                args->spikeGraphDumpPath = optarg;
+                break;
+            case 1023: {
+                char* endPtr;
+                long frame = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || frame <= 0 || frame > INT32_MAX) {
+                    logError("Invalid frame '%s' for --spike-graph-dump-frame (expected 1..%d)\n", optarg, INT32_MAX);
+                    exit(1);
+                }
+                args->spikeGraphDumpFrame = (int32_t) frame;
+                break;
+            }
 case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -823,6 +841,15 @@ case 'q': {
         exit(1);
     }
 #endif
+
+    if ((args->spikeGraphDumpPath != nullptr) != (args->spikeGraphDumpFrame >= 0)) {
+        logError("--spike-graph-dump and --spike-graph-dump-frame must be used together\n");
+        exit(1);
+    }
+    if (args->spikeGraphDumpPath != nullptr && args->spikeGraphDumpPath[0] == '\0') {
+        logError("--spike-graph-dump requires a nonempty path\n");
+        exit(1);
+    }
 
     if (args->headless && args->speedMultiplier != 1.0) {
         logError("You can't set the speed multiplier while running in headless mode! Headless mode always run in real time\n");

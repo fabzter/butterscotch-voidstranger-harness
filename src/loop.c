@@ -37,6 +37,10 @@
 #include "runner.h"
 #include "input_recording.h"
 #include "json_reader.h"
+#include "snapshot/spike_graph.h"
+#include "gml_array.h"
+#include "gml_method.h"
+#include "int_rvalue_hashmap.h"
 #include "restore_file_state.h"
 #include "debug_overlay.h"
 #include "default_font/default_font.h"
@@ -1287,6 +1291,324 @@ static bool saveStateParseTestControlRequest(const char* request, SaveStateOpera
 }
 
 // ===[ MAIN ]===
+// ===[ P1b Phase 0 spike: donor-slice graph dump ]===
+//
+// Vertical-slice evidence for the semantic-snapshot object graph. At the
+// post-full-frame boundary the walk reaches the live global scope, every room
+// instance's self variables, the struct registry, the static-struct table, and
+// the ds_grid pool, then encodes that slice through the spike graph codec.
+// Room instances are deliberately represented by identity + self-vars only:
+// live instances carry non-null collisionCells broadphase membership, which
+// the codec rightfully rejects as process runtime state. Struct instances
+// (objectIndex == STRUCT_OBJECT_INDEX) never join the spatial grid, so they
+// encode as whole detached objects.
+//
+// The synthetic container arrays copy live RValues VERBATIM (ownsReference and
+// metadata included) and never incRef them: the copies are read-only views for
+// the encoder, torn down afterwards without decRef. Strengthening weak edges
+// would misrepresent the live ownership topology and hide weak-only closure
+// failures that are exactly what this spike must surface.
+
+typedef struct {
+    int32_t key;
+    RValue value;
+} SpikeDonorSelfVarEntry;
+
+static int spikeDonorCompareSelfVars(const void* lhs, const void* rhs) {
+    const SpikeDonorSelfVarEntry* a = (const SpikeDonorSelfVarEntry*) lhs;
+    const SpikeDonorSelfVarEntry* b = (const SpikeDonorSelfVarEntry*) rhs;
+    if (a->key < b->key) return -1;
+    if (a->key > b->key) return 1;
+    return 0;
+}
+
+// Creates a real modern GML array owned by the walk (never the sim) and tracks
+// it for memory-only teardown.
+static GMLArray* spikeDonorCreateArray(Runner* runner, GMLArray*** tracking, int32_t length) {
+    GMLArray* arr = GMLArray_create(runner->dataWin, length);
+    arrput(*tracking, arr);
+    return arr;
+}
+
+// Strong reference RValue to a synthetic container array. The synthetic parent
+// owns its child containers exactly as encoded.
+static RValue spikeDonorArrayRef(GMLArray* arr) {
+    RValue rv = {0};
+    rv.type = RVALUE_ARRAY;
+    rv.ownsReference = true;
+    rv.gmlStackType = GML_TYPE_VARIABLE;
+    rv.array = arr;
+    return rv;
+}
+
+// Strong struct reference modeling the owning edge of the VM global scope or
+// the struct registry's implicit +1 ref.
+static RValue spikeDonorStructRef(Instance* inst) {
+    RValue rv = {0};
+    rv.type = RVALUE_STRUCT;
+    rv.ownsReference = true;
+    rv.gmlStackType = GML_TYPE_VARIABLE;
+    rv.structInst = inst;
+    return rv;
+}
+
+// Diagnostic scan run only when the codec rejects the slice: identifies the
+// exact objects behind the two hard-fail classes the codec names (builtin-bound
+// methods, structs still carrying process runtime state). Ownership-closure
+// and metadata failures are codec-internal validation and surface here as
+// their absence: the log then says the failure is not one of the scan-able classes.
+typedef struct {
+    const void** seen;
+    int32_t builtinMethodCount;
+    int32_t runtimeStateStructCount;
+    bool reported;
+} SpikeDonorDiagnosis;
+
+static void spikeDonorDiagnoseValue(RValue value, SpikeDonorDiagnosis* diagnosis);
+
+static bool spikeDonorDiagnoseSeen(SpikeDonorDiagnosis* diagnosis, const void* ptr) {
+    repeat(arrlen(diagnosis->seen), i) {
+        if (diagnosis->seen[i] == ptr) return true;
+    }
+    arrput(diagnosis->seen, ptr);
+    return false;
+}
+
+static void spikeDonorDiagnoseArray(GMLArray* arr, SpikeDonorDiagnosis* diagnosis) {
+    if (arr == nullptr || spikeDonorDiagnoseSeen(diagnosis, arr)) return;
+    if (arr->type == GML_LEGACY_ARRAY) {
+        repeat(arr->legacy.rowCount, rowIndex) {
+            GMLArrayRow* row = &arr->legacy.rows[rowIndex];
+            repeat(row->length, columnIndex) {
+                spikeDonorDiagnoseValue(row->data[columnIndex], diagnosis);
+            }
+        }
+    } else {
+        repeat(arr->modern.length, index) {
+            spikeDonorDiagnoseValue(arr->modern.data[index], diagnosis);
+        }
+    }
+}
+
+static void spikeDonorDiagnoseStruct(Instance* inst, SpikeDonorDiagnosis* diagnosis) {
+    if (inst == nullptr || spikeDonorDiagnoseSeen(diagnosis, inst)) return;
+    if (inst->physicsBody != nullptr || inst->collisionCells != nullptr) {
+        diagnosis->runtimeStateStructCount++;
+        if (!diagnosis->reported) {
+            logError("SpikeGraph: encode hard-fail suspect: struct instanceId=%u objectIndex=%d carries %s%s\n",
+                inst->instanceId, inst->objectIndex,
+                inst->physicsBody != nullptr ? "live physicsBody" : "",
+                inst->collisionCells != nullptr ? " collisionCells membership" : "");
+        }
+    }
+    if (inst->selfVars.entries != nullptr) {
+        for (uint32_t entryIndex = 0; entryIndex < inst->selfVars.capacity; entryIndex++) {
+            const IntRValueEntry* entry = &inst->selfVars.entries[entryIndex];
+            if (entry->key != INT_RVALUE_HASHMAP_EMPTY_KEY) {
+                spikeDonorDiagnoseValue(entry->value, diagnosis);
+            }
+        }
+    }
+}
+
+static void spikeDonorDiagnoseValue(RValue value, SpikeDonorDiagnosis* diagnosis) {
+    if (value.type == RVALUE_ARRAY) {
+        spikeDonorDiagnoseArray(value.array, diagnosis);
+#if IS_WAD17_OR_HIGHER_ENABLED
+    } else if (value.type == RVALUE_METHOD) {
+        GMLMethod* method = value.method;
+        if (method == nullptr || spikeDonorDiagnoseSeen(diagnosis, method)) return;
+        if (method->builtin != nullptr) {
+            diagnosis->builtinMethodCount++;
+            if (!diagnosis->reported) {
+                logError("SpikeGraph: encode hard-fail suspect: builtin-bound method codeIndex=%d boundInstanceId=%d\n",
+                    method->codeIndex, method->boundInstanceId);
+            }
+        }
+#endif
+    } else if (value.type == RVALUE_STRUCT) {
+        spikeDonorDiagnoseStruct(value.structInst, diagnosis);
+    }
+}
+
+static void spikeGraphWriteDonorSlice(Runner* runner, VMContext* vm, const char* dumpPath) {
+    GMLArray** tracking = nullptr;
+    uint8_t* bytes = nullptr;
+
+    DataWin* dataWin = runner->dataWin;
+
+    GMLArray* root = spikeDonorCreateArray(runner, &tracking, 5);
+    if (root->type != GML_MODERN_ARRAY) {
+        logError("SpikeGraph: donor slice requires BC17 modern arrays; legacy array lane is outside the spike scope\n");
+        goto teardown;
+    }
+
+    // [0] the global scope instance: every global variable lives in its selfVars.
+    root->modern.data[0] = spikeDonorStructRef(vm->globalScopeInstance);
+
+    // [1] one entry per live room instance: identity scalars plus sorted
+    // (varID, value) pairs copied verbatim from the self-vars hashmap.
+    {
+        int32_t instanceCount = (int32_t) arrlen(runner->instances);
+        GMLArray* instancesArray = spikeDonorCreateArray(runner, &tracking, instanceCount);
+        root->modern.data[1] = spikeDonorArrayRef(instancesArray);
+        repeat(instanceCount, instanceIndex) {
+            Instance* inst = runner->instances[instanceIndex];
+            uint32_t varCount = inst->selfVars.count;
+            GMLArray* entry = spikeDonorCreateArray(runner, &tracking, 3 + (int32_t) (2 * varCount));
+            entry->modern.data[0] = RValue_makeInt32((int32_t) inst->instanceId);
+            entry->modern.data[1] = RValue_makeInt32(inst->objectIndex);
+            entry->modern.data[2] = RValue_makeInt32((int32_t) varCount);
+            if (varCount > 0) {
+                SpikeDonorSelfVarEntry* entries = (SpikeDonorSelfVarEntry*) safeMalloc(varCount * sizeof(SpikeDonorSelfVarEntry));
+                uint32_t outIndex = 0;
+                if (inst->selfVars.entries != nullptr) {
+                    for (uint32_t slotIndex = 0; slotIndex < inst->selfVars.capacity; slotIndex++) {
+                        const IntRValueEntry* slot = &inst->selfVars.entries[slotIndex];
+                        if (slot->key != INT_RVALUE_HASHMAP_EMPTY_KEY) {
+                            entries[outIndex].key = slot->key;
+                            entries[outIndex].value = slot->value;
+                            outIndex++;
+                        }
+                    }
+                }
+                if (outIndex != varCount) {
+                    logError("SpikeGraph: self-vars count mismatch on instanceId=%u (%u counted, %u scanned); dump aborted\n",
+                        inst->instanceId, varCount, outIndex);
+                    free(entries);
+                    goto teardown;
+                }
+                qsort(entries, varCount, sizeof(SpikeDonorSelfVarEntry), spikeDonorCompareSelfVars);
+                repeat(varCount, pairIndex) {
+                    entry->modern.data[3 + 2 * pairIndex] = RValue_makeInt32(entries[pairIndex].key);
+                    entry->modern.data[3 + 2 * pairIndex + 1] = entries[pairIndex].value;
+                }
+                free(entries);
+            }
+            instancesArray->modern.data[instanceIndex] = spikeDonorArrayRef(entry);
+        }
+    }
+
+    // [2] the struct registry: every struct instance, strongly referenced
+    // exactly like the registry's implicit +1 ref.
+    {
+        int32_t structCount = (int32_t) arrlen(runner->structInstances);
+        GMLArray* structsArray = spikeDonorCreateArray(runner, &tracking, structCount);
+        root->modern.data[2] = spikeDonorArrayRef(structsArray);
+        repeat(structCount, structIndex) {
+            structsArray->modern.data[structIndex] = spikeDonorStructRef(runner->structInstances[structIndex]);
+        }
+    }
+
+    // [3] static structs: (codeIndex, struct) pairs in code-index order. Most
+    // are shared with the struct registry; the interning codec keeps them one
+    // object, which is precisely the identity evidence this spike exists for.
+    {
+        int32_t staticCount = 0;
+        if (vm->staticStructs != nullptr) {
+            repeat((int32_t) dataWin->code.count, codeIndex) {
+                if (vm->staticStructs[codeIndex] != nullptr) staticCount++;
+            }
+        }
+        GMLArray* staticsArray = spikeDonorCreateArray(runner, &tracking, staticCount);
+        root->modern.data[3] = spikeDonorArrayRef(staticsArray);
+        int32_t outIndex = 0;
+        if (vm->staticStructs != nullptr) {
+            repeat((int32_t) dataWin->code.count, codeIndex) {
+                Instance* staticStruct = vm->staticStructs[codeIndex];
+                if (staticStruct == nullptr) continue;
+                GMLArray* pair = spikeDonorCreateArray(runner, &tracking, 2);
+                pair->modern.data[0] = RValue_makeInt32(codeIndex);
+                pair->modern.data[1] = spikeDonorStructRef(staticStruct);
+                staticsArray->modern.data[outIndex] = spikeDonorArrayRef(pair);
+                outIndex++;
+            }
+        }
+    }
+
+    // [4] the ds_grid pool including tombstone slots: ds_player_info is the
+    // load-bearing lineage grid, and pool shape decides id reuse. Cell values
+    // are copied verbatim in row-major storage order.
+    {
+        int32_t gridSlots = (int32_t) arrlen(runner->dsGridPool);
+        GMLArray* gridsArray = spikeDonorCreateArray(runner, &tracking, gridSlots);
+        root->modern.data[4] = spikeDonorArrayRef(gridsArray);
+        repeat(gridSlots, slotIndex) {
+            DsGrid* grid = &runner->dsGridPool[slotIndex];
+            int32_t cellCount = grid->freed ? 0 : grid->width * grid->height;
+            if (!grid->freed && grid->items == nullptr) cellCount = 0;
+            GMLArray* entry = spikeDonorCreateArray(runner, &tracking, 4 + cellCount);
+            entry->modern.data[0] = RValue_makeInt32(slotIndex);
+            entry->modern.data[1] = RValue_makeInt32(grid->width);
+            entry->modern.data[2] = RValue_makeInt32(grid->height);
+            entry->modern.data[3] = RValue_makeInt32(grid->freed ? 1 : 0);
+            repeat(cellCount, cellIndex) {
+                entry->modern.data[4 + cellIndex] = grid->items[cellIndex];
+            }
+            gridsArray->modern.data[slotIndex] = spikeDonorArrayRef(entry);
+        }
+    }
+
+    {
+        RValue rootValue = {0};
+        rootValue.type = RVALUE_ARRAY;
+        rootValue.ownsReference = true;
+        rootValue.gmlStackType = GML_TYPE_VARIABLE;
+        rootValue.array = root;
+
+        size_t length = 0;
+        bytes = spike_graph_encode(&rootValue, nullptr, &length);
+        if (bytes == nullptr) {
+            logError("SpikeGraph: donor slice encode FAILED at frame %d; no dump written\n", runner->frameCount);
+            SpikeDonorDiagnosis diagnosis = {0};
+            spikeDonorDiagnoseValue(rootValue, &diagnosis);
+            logError("SpikeGraph: diagnostic scan found %d builtin-bound method(s), %d struct(s) with live runtime state; if both are zero the failure is ownership-closure or value metadata validation\n",
+                diagnosis.builtinMethodCount, diagnosis.runtimeStateStructCount);
+            arrfree(diagnosis.seen);
+            goto teardown;
+        }
+
+        uint64_t digest = spike_graph_digest(&rootValue);
+
+        FILE* file = fopen(dumpPath, "wb");
+        if (file == nullptr) {
+            logError("SpikeGraph: cannot open dump path '%s' for writing\n", dumpPath);
+            goto teardown;
+        }
+        size_t written = fwrite(bytes, 1, length, file);
+        bool closeOk = fclose(file) == 0;
+        if (written != length || !closeOk) {
+            logError("SpikeGraph: short write on dump path '%s' (%zu of %zu bytes)\n", dumpPath, written, length);
+            goto teardown;
+        }
+
+        logInfo("SpikeGraph: donor slice dump frame=%d bytes=%zu digest=0x%016llx path=%s\n",
+            runner->frameCount, length, (unsigned long long) digest, dumpPath);
+        int32_t nonNullStatics = 0;
+        if (vm->staticStructs != nullptr) {
+            repeat((int32_t) dataWin->code.count, codeIndex) {
+                if (vm->staticStructs[codeIndex] != nullptr) nonNullStatics++;
+            }
+        }
+        logInfo("SpikeGraph: walk inventory instances=%d structs=%d statics=%d gridSlots=%d\n",
+            (int32_t) arrlen(runner->instances), (int32_t) arrlen(runner->structInstances),
+            nonNullStatics, (int32_t) arrlen(runner->dsGridPool));
+    }
+
+teardown:
+    // Memory-only teardown: the container copies were never incRef'd, so the
+    // backing buffers are released without decRef cascading into live state.
+    repeat(arrlen(tracking), i) {
+        GMLArray* arr = tracking[i];
+        if (arr->type == GML_MODERN_ARRAY) {
+            free(arr->modern.data);
+        }
+        free(arr);
+    }
+    arrfree(tracking);
+    free(bytes);
+}
+
 int loop(CommandLineArgs args, const char *argv0) {
 #ifdef _WIN32
     timeBeginPeriod(1);
@@ -1962,6 +2284,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         int32_t restoreHandbackRecordingFrame = -1;
         uint64_t restoreOverlayLastPresentNanos = 0;
         int32_t testControlRequestCount = (int32_t) arrlen(args.testSaveStateControlRequests);
+        bool spikeGraphDumpCompleted = false;
         SaveStateOperation* testControlOperations = nullptr;
         int32_t* testControlBoundaries = nullptr;
         if (testControlRequestCount > 0) {
@@ -2595,6 +2918,16 @@ int loop(CommandLineArgs args, const char *argv0) {
                         &lastFrameStartTime, &lastFrameTime)) {
                     shouldWindowClose = true;
                 }
+            }
+
+            // P1b spike: the post-full-frame boundary. Fires exactly once at
+            // the requested frame while the sim state is quiescent, before the
+            // input oracle freezes. frameCount has already been incremented by
+            // the completed Runner_step, so N here means frame N has finished.
+            if (args.spikeGraphDumpPath != nullptr && args.spikeGraphDumpFrame >= 0 &&
+                !spikeGraphDumpCompleted && runner->frameCount == args.spikeGraphDumpFrame) {
+                spikeGraphDumpCompleted = true;
+                spikeGraphWriteDonorSlice(runner, vm, args.spikeGraphDumpPath);
             }
 
             if (args.testOracleFreezeAtFrame > 0 && runner->frameCount >= args.testOracleFreezeAtFrame) {

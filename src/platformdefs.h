@@ -169,6 +169,14 @@ typedef struct {
     // when upstream armed legacy debug keys unconditionally. Unlike --debug,
     // this does not enable the visual overlay or alter player-mode pause UI.
     bool testLegacyDebugKeys;
+    // P1b Phase 0 spike: donor-slice graph dump writer. When both are set, the
+    // post-full-frame boundary at the matching frameCount walks the live
+    // global/instances/struct/statics/ds-grid object graph, encodes it through
+    // the spike graph codec, writes the bytes to spikeGraphDumpPath, and
+    // continues normally. Null/-1 means off. There is intentionally no reader
+    // flag yet; restore-side input is later Phase scope.
+    const char* spikeGraphDumpPath;
+    int32_t spikeGraphDumpFrame;
     enum GraphicsAPI renderer;
     YoYoOperatingSystem osType;
     int32_t windowWidth, windowHeight; // 0 = auto (gen8 default, or the console-native size for console os-types)

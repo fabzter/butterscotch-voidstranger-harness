@@ -278,6 +278,10 @@ else()
 endif()
 
 target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# spike_graph.c lives in a subdirectory outside the flat src/*.c glob; the
+# donor-slice boundary dump in loop.c links against it. Non-cli ports remove
+# loop.c, so this never reaches them.
+target_sources(butterscotch PRIVATE src/snapshot/spike_graph.c)
 if(ENABLE_PHYSICS)
     file(GLOB BOX2D_SOURCES CONFIGURE_DEPENDS vendor/box2d/src/*.c)
     list(REMOVE_ITEM BOX2D_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/box2d/src/timer.c")
@@ -1100,4 +1104,55 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_spike_graph PRIVATE m)
     endif()
     add_test(NAME spike_graph COMMAND test_spike_graph)
+
+    # P1b Phase 0 Task 2 donor-slice spike harness. Spawns the Release engine
+    # binary (engine/build/butterscotch, built outside this tree by
+    # tools/build_engine.sh) as a child process replaying the mid-battle corpus
+    # route, then verifies the dumped graph bytes in-process. Paths are baked
+    # at configure time because the donor/corpus/output roots live in the
+    # Annotated superproject one level above the engine submodule.
+    get_filename_component(SPIKE_DONOR_DIR "${CMAKE_SOURCE_DIR}/../original" REALPATH)
+    get_filename_component(SPIKE_INPUTS "${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-inputs.v2.json" REALPATH)
+    get_filename_component(SPIKE_TIMELOG "${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-time.v2.json" REALPATH)
+    get_filename_component(SPIKE_OUT_DIR "${CMAKE_SOURCE_DIR}/../out/p1b-spike" REALPATH)
+    add_executable(test_spike_donor_slice
+        tests/test_spike_donor_slice.c
+        src/snapshot/spike_graph.c
+        src/gml_array.c
+        src/gml_method.c
+        src/instance.c
+        src/int_rvalue_hashmap.c
+        ${PHYSICS_SOURCES}
+        src/input_recording.c
+        src/json_reader.c
+        src/json_writer.c
+        src/log.c
+        src/gettime.c
+        src/runner_time.c
+        src/runner_gamepad.c
+        src/runner_keyboard.c
+        src/runner_mouse.c
+        src/random.c
+        src/string_builder.c
+        src/stb_ds.c
+    )
+    target_include_directories(test_spike_donor_slice PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_compile_definitions(test_spike_donor_slice PRIVATE
+        SPIKE_ENGINE_BIN="${CMAKE_SOURCE_DIR}/build/butterscotch"
+        SPIKE_DONOR_DIR="${SPIKE_DONOR_DIR}"
+        SPIKE_INPUTS="${SPIKE_INPUTS}"
+        SPIKE_TIMELOG="${SPIKE_TIMELOG}"
+        SPIKE_DUMP_PATH="${SPIKE_OUT_DIR}/donor-slice-f996.bin"
+        SPIKE_RUN_LOG="${SPIKE_OUT_DIR}/donor-slice-run.log"
+    )
+    if(ENABLE_PHYSICS)
+        target_link_libraries(test_spike_donor_slice PRIVATE butterscotch_box2d)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(test_spike_donor_slice PRIVATE m)
+    endif()
+    add_test(NAME spike_donor_slice COMMAND test_spike_donor_slice)
 endif()
