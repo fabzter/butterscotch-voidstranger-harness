@@ -28,7 +28,23 @@ uint8_t* spike_graph_encode(const RValue* root, GraphInternTables* tables, size_
 
 // Decodes a detached graph. The returned RValue pointer is owned by the
 // decoder backing object and must be released exactly once with
-// spike_graph_free using the same pointer.
+// spike_graph_free using the same pointer. The backing container also retains
+// one strong ref on every decoded array/method/struct; that ref is visible in
+// refCount and prevents ordinary engine mutation (for example replacing an
+// owned array slot) from freeing object memory before spike_graph_free.
+//
+// Mutation contract: before spike_graph_free, callers may mutate in place only
+// by writing scalar/non-reference values (including overwriting a reference slot
+// with a scalar). Do not insert or duplicate reference-valued RValues, detach
+// decoded objects for independent ownership, or use decoded objects after
+// spike_graph_free; foreign-object lifetime and arbitrary reference-topology
+// edits are Phase 1 scope.
+//
+// Struct lifecycle scope: structs are decoded detached with
+// structRegistryIndex=-1. Registry membership and the runner registry's
+// implicit refs are Phase 1 scope, not modeled by this spike. Pinned structs
+// bypass positive-refcount validation by design because pinned engine structs
+// are excluded from refcount-driven collection.
 RValue* spike_graph_decode(const uint8_t* bytes, size_t len);
 
 // Frees a graph returned by spike_graph_decode, including cyclic arrays.

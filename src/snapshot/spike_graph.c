@@ -168,26 +168,140 @@ static bool validGmlStackType(uint8_t type) {
         type == GML_TYPE_STRING || type == GML_TYPE_INT16;
 }
 
+static bool typeCanOwnReference(uint8_t type) {
+    return type == RVALUE_STRING || type == RVALUE_ARRAY || type == RVALUE_METHOD || type == RVALUE_STRUCT;
+}
+
+static bool validValueMetadataFields(uint8_t type, uint8_t ownsReference, uint8_t gmlStackType, uint8_t assetRefType) {
+    if (type > RVALUE_ASSETREF || ownsReference > 1 || !validGmlStackType(gmlStackType) ||
+        assetRefType > ASSET_TYPE_PARTICLESYSTEMINSTANCE) {
+        return false;
+    }
+    // ASSET_TYPE_INSTANCE is explicitly legal on RVALUE_INT32; every other
+    // asset-type tag on INT32 is meaningless (rvalue.h:99). Other scalar kinds
+    // do not carry an asset type in this schema.
+    if (type == RVALUE_INT32) {
+        if (assetRefType != 0 && assetRefType != ASSET_TYPE_INSTANCE) return false;
+    } else if (type != RVALUE_ASSETREF && assetRefType != 0) {
+        return false;
+    }
+    if (ownsReference != 0 && !typeCanOwnReference(type)) return false;
+    return true;
+}
+
 static bool validateValueMetadata(GraphWriter* writer, const RValue* value) {
-    if (value->type > RVALUE_ASSETREF) {
-        encodeFail(writer);
-        return false;
-    }
-    if (!validGmlStackType(value->gmlStackType)) {
-        encodeFail(writer);
-        return false;
-    }
-    // ASSET_TYPE_INSTANCE is explicitly legal on RVALUE_INT32. Other scalar
-    // kinds do not carry an asset type in this schema.
-    if (value->assetRefType > ASSET_TYPE_PARTICLESYSTEMINSTANCE) {
-        encodeFail(writer);
-        return false;
-    }
-    if (value->type != RVALUE_ASSETREF && value->type != RVALUE_INT32 && value->assetRefType != 0) {
+    if (!validValueMetadataFields(value->type, value->ownsReference ? 1 : 0, value->gmlStackType, value->assetRefType)) {
         encodeFail(writer);
         return false;
     }
     return true;
+}
+
+// ===[ Encode-side ownership closure validation ]===
+
+typedef struct {
+    const void* key;
+    int32_t value;
+} GraphOwnershipScanEntry;
+
+typedef struct {
+    GraphOwnershipScanEntry* arrays;
+    GraphOwnershipScanEntry* methods;
+    GraphOwnershipScanEntry* structs;
+} GraphOwnershipScan;
+
+static void scanNoteObject(GraphOwnershipScanEntry** map, const void* object, bool strong, bool* isNew) {
+    ptrdiff_t existing = hmgeti(*map, object);
+    if (existing >= 0) {
+        if (strong) (*map)[existing].value++;
+        *isNew = false;
+        return;
+    }
+    hmput(*map, object, strong ? 1 : 0);
+    *isNew = true;
+}
+
+static void scanValueOwnership(GraphOwnershipScan* scan, const RValue* value);
+
+static void scanArrayOwnership(GraphOwnershipScan* scan, const GMLArray* array, bool strong) {
+    if (array == nullptr) return;
+    bool isNew = false;
+    scanNoteObject(&scan->arrays, array, strong, &isNew);
+    if (!isNew) return;
+
+    if (array->type == GML_LEGACY_ARRAY) {
+        for (int32_t rowIndex = 0; rowIndex < array->legacy.rowCount; rowIndex++) {
+            const GMLArrayRow* row = &array->legacy.rows[rowIndex];
+            for (int32_t columnIndex = 0; columnIndex < row->length; columnIndex++) {
+                scanValueOwnership(scan, &row->data[columnIndex]);
+            }
+        }
+    } else {
+        for (int32_t index = 0; index < array->modern.length; index++) {
+            scanValueOwnership(scan, &array->modern.data[index]);
+        }
+    }
+}
+
+static void scanMethodOwnership(GraphOwnershipScan* scan, const GMLMethod* method, bool strong) {
+    if (method == nullptr) return;
+    bool isNew = false;
+    scanNoteObject(&scan->methods, method, strong, &isNew);
+}
+
+static void scanStructOwnership(GraphOwnershipScan* scan, const Instance* inst, bool strong) {
+    if (inst == nullptr) return;
+    bool isNew = false;
+    scanNoteObject(&scan->structs, inst, strong, &isNew);
+    if (!isNew) return;
+
+    // staticParent is a structural raw pointer, not an RValue strong reference;
+    // mirror decode-time refcount reconstruction by traversing it weakly.
+    scanStructOwnership(scan, inst->staticParent, false);
+    if (inst->selfVars.entries != nullptr) {
+        for (uint32_t entryIndex = 0; entryIndex < inst->selfVars.capacity; entryIndex++) {
+            const IntRValueEntry* entry = &inst->selfVars.entries[entryIndex];
+            if (entry->key != INT_RVALUE_HASHMAP_EMPTY_KEY) {
+                scanValueOwnership(scan, &entry->value);
+            }
+        }
+    }
+}
+
+static void scanValueOwnership(GraphOwnershipScan* scan, const RValue* value) {
+    if (value == nullptr) return;
+    bool strong = value->ownsReference;
+    if (value->type == RVALUE_ARRAY) {
+        scanArrayOwnership(scan, value->array, strong);
+#if IS_WAD17_OR_HIGHER_ENABLED
+    } else if (value->type == RVALUE_METHOD) {
+        scanMethodOwnership(scan, value->method, strong);
+#endif
+    } else if (value->type == RVALUE_STRUCT) {
+        scanStructOwnership(scan, value->structInst, strong);
+    }
+}
+
+static bool validateSerializedOwnershipClosure(const RValue* root) {
+    GraphOwnershipScan scan = {0};
+    scanValueOwnership(&scan, root);
+
+    bool valid = true;
+    repeat(hmlen(scan.arrays), index) {
+        if (scan.arrays[index].value <= 0) valid = false;
+    }
+    repeat(hmlen(scan.methods), index) {
+        if (scan.methods[index].value <= 0) valid = false;
+    }
+    repeat(hmlen(scan.structs), index) {
+        const Instance* inst = (const Instance*) scan.structs[index].key;
+        if (!inst->pinned && scan.structs[index].value <= 0) valid = false;
+    }
+
+    hmfree(scan.arrays);
+    hmfree(scan.methods);
+    hmfree(scan.structs);
+    return valid;
 }
 
 static uint32_t internPointer(GraphPointerInternEntry** map, const void* pointer, bool* isNew, GraphInternTables* tables) {
@@ -517,6 +631,12 @@ static void encodeValue(GraphWriter* writer, GraphInternTables* tables, const RV
 
 uint8_t* spike_graph_encode(const RValue* root, GraphInternTables* tables, size_t* out_len) {
     if (root == nullptr || out_len == nullptr) return nullptr;
+    // Weak-only ownership closure is a named encode-time rejection: emitting
+    // it would produce bytes that decode's positive-refcount validation must
+    // reject. Strong+weak sharing remains legal because the scan counts all
+    // serialized strong edges before validating the closure.
+    if (!validateSerializedOwnershipClosure(root)) return nullptr;
+
 
     GraphInternTables* ownedTables = nullptr;
     if (tables == nullptr) {
@@ -635,6 +755,7 @@ static GMLReal readRealBits(GraphReader* reader) {
 
 typedef struct DecodedGraphRoot {
     uint64_t magic;
+    bool containerRefsAdded;
     GMLArray** arrays;
     GMLMethod** methods;
     Instance** structs;
@@ -1033,12 +1154,7 @@ static Instance* decodeStructRef(DecodeContext* ctx) {
 }
 
 static bool validateDecodedMetadata(DecodeContext* ctx, uint8_t type, uint8_t owns, uint8_t gmlStackType, uint8_t assetRefType) {
-    if (type > RVALUE_ASSETREF || owns > 1 || !validGmlStackType(gmlStackType) ||
-        assetRefType > ASSET_TYPE_PARTICLESYSTEMINSTANCE) {
-        decodeFail(ctx);
-        return false;
-    }
-    if (type != RVALUE_ASSETREF && type != RVALUE_INT32 && assetRefType != 0) {
+    if (!validValueMetadataFields(type, owns, gmlStackType, assetRefType)) {
         decodeFail(ctx);
         return false;
     }
@@ -1179,6 +1295,39 @@ static bool reconstructRefcounts(DecodedGraphRoot* output) {
     return true;
 }
 
+// The decoded-graph container retains every decoded refcounted object. These
+// refs are ordinary positive refcounts while the graph is live, so engine
+// mutation that drops a serialized strong edge cannot free object memory out
+// from under the container's identity/teardown tables. They are internal bulk
+// ownership refs, not serialized graph edges, and spike_graph_free releases
+// them before bulk-freeing the detached graph.
+static void addDecodedContainerRefs(DecodedGraphRoot* output) {
+    repeat(arrlen(output->arrays), index) {
+        output->arrays[index]->refCount++;
+    }
+    repeat(arrlen(output->methods), index) {
+        output->methods[index]->refCount++;
+    }
+    repeat(arrlen(output->structs), index) {
+        output->structs[index]->refCount++;
+    }
+    output->containerRefsAdded = true;
+}
+
+static void releaseDecodedContainerRefs(DecodedGraphRoot* output) {
+    if (!output->containerRefsAdded) return;
+    repeat(arrlen(output->arrays), index) {
+        if (output->arrays[index]->refCount > 0) output->arrays[index]->refCount--;
+    }
+    repeat(arrlen(output->methods), index) {
+        if (output->methods[index]->refCount > 0) output->methods[index]->refCount--;
+    }
+    repeat(arrlen(output->structs), index) {
+        if (output->structs[index]->refCount > 0) output->structs[index]->refCount--;
+    }
+    output->containerRefsAdded = false;
+}
+
 RValue* spike_graph_decode(const uint8_t* bytes, size_t len) {
     if (bytes == nullptr || len < 16) return nullptr;
 
@@ -1218,6 +1367,9 @@ RValue* spike_graph_decode(const uint8_t* bytes, size_t len) {
     }
     if (!ctx.reader.failed && !reconstructRefcounts(output)) {
         decodeFail(&ctx);
+    }
+    if (!ctx.reader.failed) {
+        addDecodedContainerRefs(output);
     }
 
     arrfree(ctx.arraysById);
@@ -1269,6 +1421,8 @@ void spike_graph_free(RValue* root) {
         return;
     }
     output->magic = 0;
+    releaseDecodedContainerRefs(output);
+
 
     // Free per-RValue owned string copies, but deliberately do not decRef
     // arrays/methods/structs. Refcounted object memory is owned by this

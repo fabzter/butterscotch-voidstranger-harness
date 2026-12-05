@@ -73,6 +73,13 @@ static void storeArrayStrong(GMLArray* parent, int32_t index, GMLArray* child) {
     GMLArray_set(parent, index, RValue_makeArrayWeak(child));
 }
 
+static void storeArrayWeakDirect(GMLArray* arr, int32_t index, GMLArray* child) {
+    GMLArray_growTo(arr, index + 1);
+    RValue* slot = GMLArray_slot(arr, index);
+    RValue_free(slot);
+    *slot = RValue_makeArrayWeak(child);
+}
+
 static void storeMethodStrong(GMLArray* parent, int32_t index, GMLMethod* method) {
     GMLArray_set(parent, index, RValue_makeMethodWeak(method));
 }
@@ -171,7 +178,9 @@ static RValue* assertRoundTrip(const char* fixtureName, const RValue* root) {
     CHECK_TRUE(reencoded != nullptr, "re-encode succeeds");
     if (reencoded != nullptr) {
         CHECK_TRUE(reencodedLength == encodedLength, "re-encode length matches original encode length");
-        CHECK_TRUE(memcmp(encoded, reencoded, encodedLength) == 0, "encode(decode(encode(v))) is byte-identical");
+        if (reencodedLength == encodedLength) {
+            CHECK_TRUE(memcmp(encoded, reencoded, encodedLength) == 0, "encode(decode(encode(v))) is byte-identical");
+        }
         free(reencoded);
     }
 
@@ -212,7 +221,7 @@ static void fixtureA(DataWin* dw) {
                     "fixture A self-reference preserves identity");
                 CHECK_TRUE(selfSlot->ownsReference, "fixture A self-reference remains a strong reference");
             }
-            CHECK_TRUE(decodedArray->refCount == 2, "fixture A reconstructs root+self strong refs");
+            CHECK_TRUE(decodedArray->refCount == 3, "fixture A reconstructs root+self strong refs plus the decoded-graph container ref");
         }
         spike_graph_free(decoded);
     }
@@ -258,7 +267,7 @@ static void fixtureB(DataWin* dw) {
             if (leftField != nullptr && rightField != nullptr && leftField->type == RVALUE_ARRAY && rightField->type == RVALUE_ARRAY) {
                 CHECK_TRUE(leftField->array == rightField->array, "fixture B shared array stays one object");
                 CHECK_TRUE(leftField->array->owner == (void*) (uintptr_t) 424242, "fixture B u64 owner token round-trips");
-                CHECK_TRUE(leftField->array->refCount == 2, "fixture B shared array reconstructs two strong refs");
+                CHECK_TRUE(leftField->array->refCount == 3, "fixture B shared array reconstructs two strong refs plus the decoded-graph container ref");
 
                 GMLArray_set(leftField->array, 0, RValue_makeReal(99.25));
                 RValue* seenThroughRight = GMLArray_slot(rightField->array, 0);
@@ -298,7 +307,7 @@ static void fixtureC(DataWin* dw) {
             CHECK_TRUE(first->method == second->method, "fixture C shared script method stays one object");
             CHECK_TRUE(first->method->codeIndex == 42 && first->method->boundInstanceId == 10001,
                 "fixture C script method fields round-trip");
-            CHECK_TRUE(first->method->refCount == 2, "fixture C shared method reconstructs two strong refs");
+            CHECK_TRUE(first->method->refCount == 3, "fixture C shared method reconstructs two strong refs plus the decoded-graph container ref");
         }
         CHECK_TRUE(unresolvedValue != nullptr && unresolvedValue->type == RVALUE_METHOD, "fixture C unresolved method exists");
         if (unresolvedValue != nullptr && unresolvedValue->type == RVALUE_METHOD) {
@@ -398,6 +407,158 @@ static void fixtureE(DataWin* dw) {
     RValue_free(&root);
 }
 
+static void expectEncodeFailure(const char* message, const RValue* root) {
+    size_t encodedLength = 0;
+    uint8_t* encoded = spike_graph_encode(root, nullptr, &encodedLength);
+    CHECK_TRUE(encoded == nullptr, message);
+    free(encoded);
+}
+
+static void fixtureF(DataWin* dw) {
+    // A weak-only object cannot satisfy decode-time positive-refcount closure;
+    // encode must reject it rather than emitting bytes that decode rejects.
+    GMLArray* weakOnlyRootArray = GMLArray_create(dw, 1);
+    RValue weakOnlyRoot = RValue_makeArray(weakOnlyRootArray);
+    GMLArray* weakOnlyChild = GMLArray_create(dw, 0);
+    storeArrayWeakDirect(weakOnlyRootArray, 0, weakOnlyChild);
+    expectEncodeFailure("fixture F weak-only array closure is rejected at encode time", &weakOnlyRoot);
+    RValue_free(&weakOnlyRoot);
+    GMLArray_decRef(weakOnlyChild);
+
+    // The same object is legal when at least one serialized strong reference
+    // exists; additional weak references remain non-owning views of that object.
+    GMLArray* rootArray = GMLArray_create(dw, 2);
+    RValue root = RValue_makeArray(rootArray);
+    GMLArray* shared = GMLArray_create(dw, 1);
+    GMLArray_set(shared, 0, RValue_makeReal(11.0));
+    storeArrayStrong(rootArray, 0, shared);
+    storeArrayWeakDirect(rootArray, 1, shared);
+    GMLArray_decRef(shared); // drop creator ref; the strong root slot owns the serialized object
+
+    RValue* decoded = assertRoundTrip("fixture F strong plus weak array references", &root);
+    if (decoded != nullptr) {
+        RValue* strongSlot = GMLArray_slot(decoded->array, 0);
+        RValue* weakSlot = GMLArray_slot(decoded->array, 1);
+        CHECK_TRUE(strongSlot != nullptr && strongSlot->type == RVALUE_ARRAY && strongSlot->ownsReference,
+            "fixture F strong slot stays strong");
+        CHECK_TRUE(weakSlot != nullptr && weakSlot->type == RVALUE_ARRAY && !weakSlot->ownsReference,
+            "fixture F weak slot stays weak");
+        if (strongSlot != nullptr && weakSlot != nullptr && strongSlot->type == RVALUE_ARRAY && weakSlot->type == RVALUE_ARRAY) {
+            CHECK_TRUE(strongSlot->array == weakSlot->array, "fixture F strong and weak slots share one array object");
+            CHECK_TRUE(strongSlot->array->refCount == 2,
+                "fixture F shared array reconstructs one strong ref plus the decoded-graph container ref");
+        }
+        spike_graph_free(decoded);
+    }
+
+    RValue_free(&root);
+}
+
+static void fixtureG(DataWin* dw) {
+    GMLArray* rootArray = GMLArray_create(dw, 2);
+    RValue root = RValue_makeArray(rootArray);
+    GMLArray* shared = GMLArray_create(dw, 1);
+    GMLArray_set(shared, 0, RValue_makeReal(5.0));
+    storeArrayStrong(rootArray, 0, shared);
+    storeArrayWeakDirect(rootArray, 1, shared);
+    GMLArray_decRef(shared); // decoded child starts with exactly one serialized strong edge
+
+    RValue* decoded = assertRoundTrip("fixture G decoded child replacement before free", &root);
+    if (decoded != nullptr) {
+        RValue* strongSlot = GMLArray_slot(decoded->array, 0);
+        RValue* weakSlot = GMLArray_slot(decoded->array, 1);
+        CHECK_TRUE(strongSlot != nullptr && strongSlot->type == RVALUE_ARRAY && strongSlot->array != nullptr,
+            "fixture G strong child slot exists");
+        CHECK_TRUE(weakSlot != nullptr && weakSlot->type == RVALUE_ARRAY && weakSlot->array != nullptr,
+            "fixture G weak child slot exists");
+        if (strongSlot != nullptr && weakSlot != nullptr && strongSlot->type == RVALUE_ARRAY && weakSlot->type == RVALUE_ARRAY &&
+            strongSlot->array != nullptr && strongSlot->array == weakSlot->array) {
+            GMLArray* decodedChild = strongSlot->array;
+            CHECK_TRUE(decodedChild->refCount == 2,
+                "fixture G child starts with one serialized strong ref plus the container ref");
+            GMLArray_set(decoded->array, 0, RValue_makeReal(123.0));
+            CHECK_TRUE(decodedChild->refCount == 1,
+                "fixture G container ref keeps the child alive after the engine strong ref is dropped");
+            RValue* replacedSlot = GMLArray_slot(decoded->array, 0);
+            CHECK_TRUE(replacedSlot != nullptr && replacedSlot->type == RVALUE_REAL && replacedSlot->real == 123.0,
+                "fixture G scalar replacement lands in the root array");
+            CHECK_TRUE(weakSlot->array == decodedChild && !weakSlot->ownsReference,
+                "fixture G weak slot still points at the live container-retained child");
+        }
+        // Must not double-free the child whose only engine strong ref was dropped above.
+        spike_graph_free(decoded);
+    }
+
+    RValue_free(&root);
+}
+
+static void writeTestU32LE(uint8_t* bytes, size_t* position, uint32_t value) {
+    bytes[(*position)++] = (uint8_t) (value & 0xffu);
+    bytes[(*position)++] = (uint8_t) ((value >> 8) & 0xffu);
+    bytes[(*position)++] = (uint8_t) ((value >> 16) & 0xffu);
+    bytes[(*position)++] = (uint8_t) ((value >> 24) & 0xffu);
+}
+
+static size_t makeScalarGraphBytes(uint8_t* bytes, uint8_t type, bool ownsReference, uint8_t gmlStackType, uint8_t assetRefType) {
+    static const uint8_t magic[8] = { 'V', 'S', 'P', 'G', 'R', 'P', 'H', '1' };
+    size_t position = 0;
+    memcpy(bytes + position, magic, sizeof(magic));
+    position += sizeof(magic);
+    bytes[position++] = 1; // version
+    bytes[position++] = (uint8_t) sizeof(GMLReal);
+    bytes[position++] = 1; // little endian
+    bytes[position++] = 0; // flags
+    writeTestU32LE(bytes, &position, 0); // reserved
+
+    bytes[position++] = type;
+    bytes[position++] = ownsReference ? 1 : 0;
+    bytes[position++] = gmlStackType;
+    bytes[position++] = assetRefType;
+
+    size_t payloadSize = 0;
+    if (type == RVALUE_INT32 || type == RVALUE_BOOL || type == RVALUE_ASSETREF) {
+        payloadSize = 4;
+    } else if (type == RVALUE_REAL) {
+        payloadSize = sizeof(GMLReal);
+#ifndef NO_RVALUE_INT64
+    } else if (type == RVALUE_INT64) {
+        payloadSize = 8;
+#endif
+    }
+    memset(bytes + position, 0, payloadSize);
+    position += payloadSize;
+    return position;
+}
+
+static void expectScalarDecodeFailure(const char* message, uint8_t type, bool ownsReference, uint8_t gmlStackType, uint8_t assetRefType) {
+    uint8_t bytes[64] = {0};
+    size_t length = makeScalarGraphBytes(bytes, type, ownsReference, gmlStackType, assetRefType);
+    RValue* decoded = spike_graph_decode(bytes, length);
+    CHECK_TRUE(decoded == nullptr, message);
+    if (decoded != nullptr) spike_graph_free(decoded);
+}
+
+static void fixtureH(void) {
+    RValue badInt32AssetType = RValue_makeInt32(7);
+    badInt32AssetType.assetRefType = ASSET_TYPE_SPRITE;
+    expectEncodeFailure("fixture H encode rejects INT32 with non-instance asset type", &badInt32AssetType);
+
+    RValue badScalarOwner = RValue_makeReal(1.0);
+    badScalarOwner.ownsReference = true;
+    expectEncodeFailure("fixture H encode rejects ownsReference on a scalar real", &badScalarOwner);
+
+    RValue badAssetRefOwner = RValue_makeAssetRef(17, ASSET_TYPE_SPRITE);
+    badAssetRefOwner.ownsReference = true;
+    expectEncodeFailure("fixture H encode rejects ownsReference on an asset ref", &badAssetRefOwner);
+
+    expectScalarDecodeFailure("fixture H decode rejects INT32 with non-instance asset type",
+        RVALUE_INT32, false, GML_TYPE_INT32, ASSET_TYPE_SPRITE);
+    expectScalarDecodeFailure("fixture H decode rejects ownsReference on a scalar real",
+        RVALUE_REAL, true, GML_TYPE_DOUBLE, 0);
+    expectScalarDecodeFailure("fixture H decode rejects ownsReference on an asset ref",
+        RVALUE_ASSETREF, true, GML_TYPE_INT32, ASSET_TYPE_SPRITE);
+}
+
 int main(void) {
     DataWin dw;
     initModernDataWin(&dw);
@@ -407,11 +568,14 @@ int main(void) {
     fixtureC(&dw);
     fixtureD(&dw);
     fixtureE(&dw);
+    fixtureF(&dw);
+    fixtureG(&dw);
+    fixtureH();
 
     if (failures != 0) {
         fprintf(stderr, "spike_graph: %d failure(s)\n", failures);
         return 1;
     }
-    puts("spike_graph fixtures A-E: PASS");
+    puts("spike_graph fixtures A-H: PASS");
     return 0;
 }
