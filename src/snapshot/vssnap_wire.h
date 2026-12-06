@@ -18,9 +18,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <float.h>
 
-/* C99 compile-time guard: wire f64 helpers require IEEE-754-width doubles. */
-typedef char VssnapWireDoubleMustBe64Bit[(sizeof(double) == sizeof(uint64_t)) ? 1 : -1];
+/* C99 compile-time guard: wire f64 helpers require IEEE-754 binary64
+ * doubles. Width alone is not sufficient; the mantissa/exponent shape must
+ * also match the 53/1024 binary64 format whose bits are memcpy'ed onto the
+ * wire. */
+typedef char VssnapWireDoubleMustBeIeee754Binary64[
+    (sizeof(double) == sizeof(uint64_t) && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024) ? 1 : -1];
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +36,9 @@ extern "C" {
 #define VSSNAP_REAL_WIDTH_DESKTOP 8u
 
 #define VSSNAP_CHUNK_SCHEMA_VERSION 1u
+/* Flag bit 0 means exactly zlib-wrapped deflate bytes: the wrapper produced
+ * by the vendored miniz mz_compress2 API and consumed by mz_inflateInit /
+ * mz_inflate. It is not a raw DEFLATE stream. */
 #define VSSNAP_CHUNK_FLAG_DEFLATE UINT32_C(0x00000001)
 #define VSSNAP_CHUNK_FLAG_KNOWN_MASK UINT32_C(0x00000001)
 

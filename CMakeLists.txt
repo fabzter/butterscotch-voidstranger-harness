@@ -1140,6 +1140,27 @@ if(PLATFORM STREQUAL "cli")
     )
     target_link_libraries(test_vssnap_container PRIVATE butterscotch_vssnap)
     add_test(NAME vssnap_container COMMAND test_vssnap_container)
+    # Focused integration assertion for the P1b donor identity field. Keep this
+    # target outside the dependency-free vssnap layer: it intentionally links
+    # the real DataWin parser closure and parses a committed donor fixture with
+    # every load type.
+    get_filename_component(DATAWIN_SHA256_FIXTURE "${CMAKE_SOURCE_DIR}/tests/loritta-and-the-stars/data.win" REALPATH)
+    add_executable(test_datawin_sha256
+        tests/test_datawin_sha256.c
+        src/data_win.c
+        src/binary_reader.c
+        src/log.c
+        src/stb_ds.c
+        src/snapshot/sha256.c
+    )
+    target_include_directories(test_datawin_sha256 PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_compile_definitions(test_datawin_sha256 PRIVATE
+        DATAWIN_SHA256_FIXTURE="${DATAWIN_SHA256_FIXTURE}"
+    )
+    add_test(NAME datawin_sha256 COMMAND test_datawin_sha256)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph

@@ -96,6 +96,7 @@ const char* vssnap_error_name(VssnapError error) {
         case VSSNAP_ERROR_INCOMPATIBLE_SCHEMA: return "VSSNAP_ERROR_INCOMPATIBLE_SCHEMA";
         case VSSNAP_ERROR_META_MALFORMED: return "VSSNAP_ERROR_META_MALFORMED";
         case VSSNAP_ERROR_META_MISMATCH: return "VSSNAP_ERROR_META_MISMATCH";
+        case VSSNAP_ERROR_INVALID_META_VISIBILITY: return "VSSNAP_ERROR_INVALID_META_VISIBILITY";
     }
     return "VSSNAP_ERROR_UNKNOWN";
 }
@@ -928,15 +929,31 @@ static bool meta_string_valid(const char* string, size_t cap) {
     return len > 0 && len < cap && valid_utf8((const uint8_t*)string, len);
 }
 
-static bool validate_meta_for_write(const VssnapMeta* meta) {
-    if (!meta) return false;
-    if (meta->schemaMajor != VSSNAP_SCHEMA_MAJOR || meta->schemaMinor != VSSNAP_SCHEMA_MINOR) return false;
-    if (meta->realWidth != VSSNAP_REAL_WIDTH_DESKTOP) return false;
-    return meta_string_valid(meta->engineCommit, sizeof(meta->engineCommit)) &&
-           meta_string_valid(meta->wadVersion, sizeof(meta->wadVersion)) &&
-           meta_string_valid(meta->captureLane, sizeof(meta->captureLane)) &&
-           meta_string_valid(meta->metaVisibility, sizeof(meta->metaVisibility)) &&
-           meta_string_valid(meta->artifactProvenance, sizeof(meta->artifactProvenance));
+static bool meta_visibility_valid(const char* string, size_t cap) {
+    static const char expected[] = "invisible";
+    if (!string) return false;
+    size_t len = bounded_strlen(string, cap);
+    return len == sizeof(expected) - 1 && memcmp(string, expected, len) == 0;
+}
+
+static bool semantic_schema_compatible(uint32_t major, uint32_t minor) {
+    return major == VSSNAP_SCHEMA_MAJOR && minor <= VSSNAP_SCHEMA_MINOR;
+}
+
+static VssnapError validate_meta_for_write(const VssnapMeta* meta) {
+    if (!meta) return VSSNAP_ERROR_INVALID_ARGUMENT;
+    if (!semantic_schema_compatible(meta->schemaMajor, meta->schemaMinor)) return VSSNAP_ERROR_INVALID_ARGUMENT;
+    if (meta->realWidth != VSSNAP_REAL_WIDTH_DESKTOP) return VSSNAP_ERROR_INVALID_ARGUMENT;
+    bool stringsValid = meta_string_valid(meta->engineCommit, sizeof(meta->engineCommit)) &&
+        meta_string_valid(meta->wadVersion, sizeof(meta->wadVersion)) &&
+        meta_string_valid(meta->captureLane, sizeof(meta->captureLane)) &&
+        meta_string_valid(meta->metaVisibility, sizeof(meta->metaVisibility)) &&
+        meta_string_valid(meta->artifactProvenance, sizeof(meta->artifactProvenance));
+    if (!stringsValid) return VSSNAP_ERROR_INVALID_ARGUMENT;
+    if (!meta_visibility_valid(meta->metaVisibility, sizeof(meta->metaVisibility))) {
+        return VSSNAP_ERROR_INVALID_META_VISIBILITY;
+    }
+    return VSSNAP_OK;
 }
 
 static void free_writer_chunks(VssnapWriter* writer) {
@@ -1034,8 +1051,13 @@ VssnapWriter* vssnap_writer_create(const char* path, const VssnapMeta* meta) {
         set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "writer path is empty");
         return NULL;
     }
-    if (!validate_meta_for_write(meta)) {
-        set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "VssnapMeta is incomplete or not this schema/real-width");
+    VssnapError metaError = validate_meta_for_write(meta);
+    if (metaError != VSSNAP_OK) {
+        if (metaError == VSSNAP_ERROR_INVALID_META_VISIBILITY) {
+            set_error(metaError, "meta_visibility must be \"invisible\"");
+        } else {
+            set_error(metaError, "VssnapMeta is incomplete or not this schema/real-width");
+        }
         return NULL;
     }
     VssnapWriter* writer = (VssnapWriter*)calloc(1, sizeof(VssnapWriter));
@@ -1540,6 +1562,22 @@ VssnapReader* vssnap_reader_open(const char* path) {
         }
         return NULL;
     }
+    if (!semantic_schema_compatible(jsonHeader.meta.schemaMajor, jsonHeader.meta.schemaMinor)) {
+        fclose(file);
+        set_error(VSSNAP_ERROR_INCOMPATIBLE_SCHEMA, "unsupported JSON semantic schema %u.%u",
+                  jsonHeader.meta.schemaMajor, jsonHeader.meta.schemaMinor);
+        return NULL;
+    }
+    if (jsonHeader.meta.realWidth != VSSNAP_REAL_WIDTH_DESKTOP) {
+        fclose(file);
+        set_error(VSSNAP_ERROR_REAL_WIDTH_UNSUPPORTED, "unsupported JSON real_width %u", jsonHeader.meta.realWidth);
+        return NULL;
+    }
+    if (!meta_visibility_valid(jsonHeader.meta.metaVisibility, sizeof(jsonHeader.meta.metaVisibility))) {
+        fclose(file);
+        set_error(VSSNAP_ERROR_INVALID_META_VISIBILITY, "JSON meta_visibility must be \"invisible\"");
+        return NULL;
+    }
 
     if (!read_exact(file, u32bytes, 4)) {
         fclose(file);
@@ -1716,7 +1754,7 @@ VssnapReader* vssnap_reader_open(const char* path) {
         return NULL;
     }
 
-    if (binaryMeta.schemaMajor != VSSNAP_SCHEMA_MAJOR || binaryMeta.schemaMinor > VSSNAP_SCHEMA_MINOR) {
+    if (!semantic_schema_compatible(binaryMeta.schemaMajor, binaryMeta.schemaMinor)) {
         free(chunks);
         fclose(file);
         set_error(VSSNAP_ERROR_INCOMPATIBLE_SCHEMA, "unsupported semantic schema %u.%u", binaryMeta.schemaMajor, binaryMeta.schemaMinor);

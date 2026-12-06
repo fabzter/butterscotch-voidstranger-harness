@@ -217,6 +217,21 @@ static void expect_open_error(const char* path, VssnapError expected, const char
     }
 }
 
+static const uint8_t* find_in_json_header(const Image* im, const char* needle) {
+    size_t needleLen = strlen(needle);
+    if (needleLen == 0 || needleLen > im->headerLen) return NULL;
+    const uint8_t* start = im->bytes + im->jsonOffset;
+    for (size_t i = 0; i + needleLen <= im->headerLen; i++) {
+        if (memcmp(start + i, needle, needleLen) == 0) return start + i;
+    }
+    return NULL;
+}
+
+static void note_missing_json_needle(const char* caseName) {
+    fprintf(stderr, "FAIL: could not find JSON mutation needle for %s\n", caseName);
+    failures++;
+}
+
 static void mut_bad_magic(Image* im, void* user) { (void)user; im->bytes[0] = 'X'; }
 static void mut_invalid_utf8(Image* im, void* user) { (void)user; im->bytes[im->jsonOffset] = 0xFF; }
 static void mut_non_object_json(Image* im, void* user) {
@@ -323,6 +338,42 @@ static void mut_meta_schema_major(Image* im, void* user) {
     uint64_t metaOffset = read_u64le_at(im->bytes + entry_offset(im, 0) + 60);
     write_u32le_at(im->bytes + metaOffset, VSSNAP_SCHEMA_MAJOR + 1);
     update_uncompressed_meta_sha(im, metaOffset);
+}
+static void mutate_json_scalar_digit(Image* im, const char* key, char digit, const char* caseName) {
+    const uint8_t* pos = find_in_json_header(im, key);
+    if (!pos) {
+        note_missing_json_needle(caseName);
+        return;
+    }
+    size_t valueOffset = (size_t)(pos - im->bytes) + strlen(key);
+    im->bytes[valueOffset] = (uint8_t)digit;
+}
+
+static void mut_json_real_width(Image* im, void* user) {
+    (void)user;
+    mutate_json_scalar_digit(im, "\"real_width\":", '9', "JSON real_width");
+}
+
+static void mut_json_schema_major(Image* im, void* user) {
+    (void)user;
+    mutate_json_scalar_digit(im, "\"schema_major\":", '2', "JSON schema_major");
+}
+
+static void mut_json_schema_minor(Image* im, void* user) {
+    (void)user;
+    mutate_json_scalar_digit(im, "\"schema_minor\":", '1', "JSON schema_minor");
+}
+
+static void mut_json_meta_visibility(Image* im, void* user) {
+    (void)user;
+    static const char key[] = "\"meta_visibility\":";
+    const uint8_t* pos = find_in_json_header(im, "\"meta_visibility\":\"invisible\"");
+    if (!pos) {
+        note_missing_json_needle("JSON meta_visibility");
+        return;
+    }
+    size_t valueOffset = (size_t)(pos - im->bytes) + strlen(key) + 1;
+    memcpy(im->bytes + valueOffset, "bogusmode", strlen("bogusmode"));
 }
 static void mut_truncated_deflate(Image* im, void* user) {
     (void)user;
@@ -458,6 +509,27 @@ static void test_roundtrip_and_determinism(const char* pathA, const char* pathB)
 
     vssnap_reader_close(reader);
 }
+static void test_writer_rejects_invalid_meta_visibility(const char* path) {
+    VssnapMeta meta;
+    fixture_meta(&meta);
+    strcpy(meta.metaVisibility, "bogusmode");
+
+    VssnapWriter* writer = vssnap_writer_create(path, &meta);
+    CHECK_TRUE(writer == NULL, "writer rejects invalid meta_visibility");
+    if (writer) {
+        vssnap_writer_free(writer);
+        return;
+    }
+    VssnapError actual = vssnap_last_error();
+    if (actual != VSSNAP_ERROR_INVALID_META_VISIBILITY) {
+        fprintf(stderr, "FAIL writer invalid meta_visibility: got %s, expected %s (%s)\n",
+                vssnap_error_name(actual), vssnap_error_name(VSSNAP_ERROR_INVALID_META_VISIBILITY), vssnap_last_diagnostic());
+        failures++;
+    }
+    CHECK_TRUE(strstr(vssnap_last_diagnostic(), "invisible") != NULL,
+               "writer invalid meta_visibility diagnostic names the required mode");
+    remove(path);
+}
 
 static void test_negative_cases(const char* samplePath, const char* mutatedPath) {
     struct Case {
@@ -484,8 +556,12 @@ static void test_negative_cases(const char* samplePath, const char* mutatedPath)
         {"deflate bomb cap", mut_bomb_cap, VSSNAP_ERROR_CHUNK_TOO_LARGE},
         {"decompressed byte count mismatch", mut_inflate_size_mismatch, VSSNAP_ERROR_DEFLATE_SIZE_MISMATCH},
         {"decompressed byte count smaller than stream", mut_inflate_size_smaller, VSSNAP_ERROR_DEFLATE_SIZE_MISMATCH},
-        {"real_width != 8", mut_meta_real_width, VSSNAP_ERROR_REAL_WIDTH_UNSUPPORTED},
-        {"incompatible semantic major", mut_meta_schema_major, VSSNAP_ERROR_INCOMPATIBLE_SCHEMA},
+        {"binary META real_width != 8", mut_meta_real_width, VSSNAP_ERROR_REAL_WIDTH_UNSUPPORTED},
+        {"binary META incompatible semantic major", mut_meta_schema_major, VSSNAP_ERROR_INCOMPATIBLE_SCHEMA},
+        {"JSON-only real_width 9", mut_json_real_width, VSSNAP_ERROR_REAL_WIDTH_UNSUPPORTED},
+        {"JSON-only schema_major 2", mut_json_schema_major, VSSNAP_ERROR_INCOMPATIBLE_SCHEMA},
+        {"JSON-only schema_minor 1", mut_json_schema_minor, VSSNAP_ERROR_INCOMPATIBLE_SCHEMA},
+        {"JSON-only invalid meta_visibility", mut_json_meta_visibility, VSSNAP_ERROR_INVALID_META_VISIBILITY},
         {"truncated deflate stream", mut_truncated_deflate, VSSNAP_ERROR_DEFLATE_TRUNCATED},
     };
 
@@ -526,17 +602,21 @@ int main(int argc, char** argv) {
     const char* sampleA = "test_vssnap_sample_a.vssnap";
     const char* sampleB = "test_vssnap_sample_b.vssnap";
     const char* mutated = "test_vssnap_mutated.vssnap";
+    const char* writerInvalid = "test_vssnap_writer_invalid.vssnap";
     remove(sampleA);
     remove(sampleB);
     remove(mutated);
+    remove(writerInvalid);
 
     test_sha256_vectors();
     test_roundtrip_and_determinism(sampleA, sampleB);
+    test_writer_rejects_invalid_meta_visibility(writerInvalid);
     test_negative_cases(sampleA, mutated);
 
     remove(sampleA);
     remove(sampleB);
     remove(mutated);
+    remove(writerInvalid);
 
     if (failures != 0) {
         fprintf(stderr, "test_vssnap_container: %d failure(s)\n", failures);
