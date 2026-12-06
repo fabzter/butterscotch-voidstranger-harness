@@ -16,6 +16,9 @@ char* GMLMethod_toString(const GMLMethod* method, DataWin* dataWin) {
         }
     }
     if (method->builtin != nullptr) {
+        if (method->builtinName != nullptr && method->builtinName[0] != '\0') {
+            return safeStrdup(method->builtinName);
+        }
         return safeStrdup("<builtin>");
     }
     if (method->codeIndex >= 0) {
@@ -34,12 +37,13 @@ GMLMethod* GMLMethod_create(int32_t codeIndex, int32_t boundInstanceId) {
     return m;
 }
 
-GMLMethod* GMLMethod_createBuiltin(BuiltinFunc builtin, int32_t boundInstanceId) {
+GMLMethod* GMLMethod_createBuiltin(BuiltinFunc builtin, int32_t boundInstanceId, const char* builtinName) {
     GMLMethod* m = (GMLMethod *)safeCalloc(1, sizeof(GMLMethod));
     m->refCount = 1;
     m->codeIndex = -1;
     m->boundInstanceId = boundInstanceId;
     m->builtin = builtin;
+    m->builtinName = builtinName;
     return m;
 }
 

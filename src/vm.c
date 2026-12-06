@@ -2736,7 +2736,7 @@ static void handleBreakPushRef(VMContext* ctx, const uint8_t* extraData) {
             }
             GMLMethod* method;
             if (cache->builtin != nullptr) {
-                method = GMLMethod_createBuiltin((BuiltinFunc) cache->builtin, -1);
+                method = GMLMethod_createBuiltin((BuiltinFunc) cache->builtin, -1, ctx->dataWin->func.functions[index].name);
             } else {
                 method = GMLMethod_createUnresolved(ctx->dataWin->func.functions[index].name, -1);
             }

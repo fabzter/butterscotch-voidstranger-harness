@@ -97,6 +97,8 @@ const char* vssnap_error_name(VssnapError error) {
         case VSSNAP_ERROR_META_MALFORMED: return "VSSNAP_ERROR_META_MALFORMED";
         case VSSNAP_ERROR_META_MISMATCH: return "VSSNAP_ERROR_META_MISMATCH";
         case VSSNAP_ERROR_INVALID_META_VISIBILITY: return "VSSNAP_ERROR_INVALID_META_VISIBILITY";
+        case VSSNAP_ERROR_GRAPH_MALFORMED: return "VSSNAP_ERROR_GRAPH_MALFORMED";
+        case VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT: return "VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT";
     }
     return "VSSNAP_ERROR_UNKNOWN";
 }
@@ -146,6 +148,13 @@ bool vssnap_wire_read_u8(VssnapWireReader* reader, uint8_t* out) {
     return vssnap_wire_read_bytes(reader, out, 1);
 }
 
+bool vssnap_wire_read_u16(VssnapWireReader* reader, uint16_t* out) {
+    uint8_t bytes[2];
+    if (!vssnap_wire_read_bytes(reader, bytes, sizeof(bytes))) return false;
+    if (out) *out = (uint16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+    return true;
+}
+
 bool vssnap_wire_read_u32(VssnapWireReader* reader, uint32_t* out) {
     uint8_t bytes[4];
     if (!vssnap_wire_read_bytes(reader, bytes, sizeof(bytes))) return false;
@@ -160,6 +169,13 @@ bool vssnap_wire_read_u64(VssnapWireReader* reader, uint64_t* out) {
     return true;
 }
 
+
+bool vssnap_wire_read_f32(VssnapWireReader* reader, float* out) {
+    uint32_t bits = 0;
+    if (!vssnap_wire_read_u32(reader, &bits)) return false;
+    if (out) memcpy(out, &bits, sizeof(bits));
+    return true;
+}
 bool vssnap_wire_read_f64(VssnapWireReader* reader, double* out) {
     uint64_t bits = 0;
     if (!vssnap_wire_read_u64(reader, &bits)) return false;
@@ -229,6 +245,11 @@ bool vssnap_wire_write_u8(VssnapWireWriter* writer, uint8_t value) {
     return vssnap_wire_write_bytes(writer, &value, 1);
 }
 
+bool vssnap_wire_write_u16(VssnapWireWriter* writer, uint16_t value) {
+    uint8_t bytes[2] = { (uint8_t)value, (uint8_t)(value >> 8) };
+    return vssnap_wire_write_bytes(writer, bytes, sizeof(bytes));
+}
+
 bool vssnap_wire_write_u32(VssnapWireWriter* writer, uint32_t value) {
     uint8_t bytes[4];
     put_u32le(bytes, value);
@@ -241,6 +262,12 @@ bool vssnap_wire_write_u64(VssnapWireWriter* writer, uint64_t value) {
     return vssnap_wire_write_bytes(writer, bytes, sizeof(bytes));
 }
 
+
+bool vssnap_wire_write_f32(VssnapWireWriter* writer, float value) {
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return vssnap_wire_write_u32(writer, bits);
+}
 bool vssnap_wire_write_f64(VssnapWireWriter* writer, double value) {
     uint64_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
@@ -268,6 +295,706 @@ bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out) 
     out->semanticFeatureFlags = get_u64le(bytes + 16);
     out->captureFrame = get_u64le(bytes + 24);
     memcpy(out->donorSha256, bytes + 32, 32);
+    return true;
+}
+
+
+/* ===[ GRPH wire primitive and whole-chunk codecs ]=== */
+
+static bool valid_utf8(const uint8_t* bytes, size_t len);
+
+static bool grph_valid_gml_stack_type(uint8_t type) {
+    return type == VSSNAP_WIRE_GML_TYPE_DOUBLE || type == VSSNAP_WIRE_GML_TYPE_FLOAT ||
+        type == VSSNAP_WIRE_GML_TYPE_INT32 || type == VSSNAP_WIRE_GML_TYPE_INT64 ||
+        type == VSSNAP_WIRE_GML_TYPE_BOOL || type == VSSNAP_WIRE_GML_TYPE_VARIABLE ||
+        type == VSSNAP_WIRE_GML_TYPE_STRING || type == VSSNAP_WIRE_GML_TYPE_INT16;
+}
+
+static bool grph_type_can_own_reference(uint8_t type) {
+    return type == VSSNAP_WIRE_RVALUE_STRING || type == VSSNAP_WIRE_RVALUE_ARRAY ||
+        type == VSSNAP_WIRE_RVALUE_METHOD || type == VSSNAP_WIRE_RVALUE_STRUCT;
+}
+
+static uint8_t grph_ref_kind_for_rvalue_type(uint8_t type) {
+    switch (type) {
+        case VSSNAP_WIRE_RVALUE_ARRAY: return VSSNAP_GRAPH_REF_ARRAY;
+        case VSSNAP_WIRE_RVALUE_METHOD: return VSSNAP_GRAPH_REF_METHOD;
+        case VSSNAP_WIRE_RVALUE_STRUCT: return VSSNAP_GRAPH_REF_STRUCT;
+        default: return VSSNAP_GRAPH_REF_NULL;
+    }
+}
+
+static bool grph_validate_value_metadata(uint8_t type, uint8_t ownsReference, uint8_t gmlStackType, uint8_t assetRefType) {
+    if (type > VSSNAP_WIRE_RVALUE_ASSETREF || ownsReference > 1 ||
+        !grph_valid_gml_stack_type(gmlStackType) ||
+        assetRefType > VSSNAP_WIRE_ASSET_TYPE_PARTICLESYSTEMINSTANCE) {
+        return false;
+    }
+    if (type == VSSNAP_WIRE_RVALUE_INT32) {
+        if (assetRefType != 0 && assetRefType != VSSNAP_WIRE_ASSET_TYPE_INSTANCE) return false;
+    } else if (type != VSSNAP_WIRE_RVALUE_ASSETREF && assetRefType != 0) {
+        return false;
+    }
+    if (ownsReference != 0 && !grph_type_can_own_reference(type)) return false;
+    return true;
+}
+
+static bool grph_validate_string_ref(const VssnapWireRValue* value) {
+    if (value->stringStorage == VSSNAP_WIRE_STRING_NULL) {
+        return value->stringIndex == VSSNAP_GRAPH_STRING_INDEX_NULL;
+    }
+    if (value->stringStorage == VSSNAP_WIRE_STRING_INTERNED || value->stringStorage == VSSNAP_WIRE_STRING_DATAWIN_STRG) {
+        return value->stringIndex != VSSNAP_GRAPH_STRING_INDEX_NULL;
+    }
+    return false;
+}
+
+static bool grph_validate_object_ref_shape(const VssnapWireRValue* value) {
+    if (!grph_type_can_own_reference(value->type) || value->type == VSSNAP_WIRE_RVALUE_STRING) {
+        return value->objectRef.kind == VSSNAP_GRAPH_REF_NULL && value->objectRef.id == 0;
+    }
+    if (value->objectRef.kind == VSSNAP_GRAPH_REF_NULL) {
+        return value->objectRef.id == 0 && value->ownsReference == 0;
+    }
+    return value->objectRef.kind == grph_ref_kind_for_rvalue_type(value->type);
+}
+
+bool vssnap_wire_write_graph_ref(VssnapWireWriter* writer, VssnapGraphRef ref) {
+    if (!writer || ref.kind > VSSNAP_GRAPH_REF_INSTANCE || (ref.kind == VSSNAP_GRAPH_REF_NULL && ref.id != 0)) {
+        if (writer) writer->error = true;
+        return false;
+    }
+    return vssnap_wire_write_u8(writer, ref.kind) && vssnap_wire_write_u32(writer, ref.id);
+}
+
+bool vssnap_wire_read_graph_ref(VssnapWireReader* reader, VssnapGraphRef* out) {
+    VssnapGraphRef ref = {0};
+    if (!vssnap_wire_read_u8(reader, &ref.kind) || !vssnap_wire_read_u32(reader, &ref.id)) return false;
+    if (ref.kind > VSSNAP_GRAPH_REF_INSTANCE || (ref.kind == VSSNAP_GRAPH_REF_NULL && ref.id != 0)) {
+        if (reader) reader->error = true;
+        return false;
+    }
+    if (out) *out = ref;
+    return true;
+}
+
+bool vssnap_wire_write_rvalue(VssnapWireWriter* writer, const VssnapWireRValue* value) {
+    if (!writer || !value || !grph_validate_value_metadata(value->type, value->ownsReference,
+            value->gmlStackType, value->assetRefType) ||
+        (value->type == VSSNAP_WIRE_RVALUE_STRING && !grph_validate_string_ref(value)) ||
+        !grph_validate_object_ref_shape(value) ||
+        (value->type == VSSNAP_WIRE_RVALUE_BOOL && value->int32 != 0 && value->int32 != 1)) {
+        if (writer) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_u8(writer, value->type) ||
+        !vssnap_wire_write_u8(writer, value->ownsReference) ||
+        !vssnap_wire_write_u8(writer, value->gmlStackType) ||
+        !vssnap_wire_write_u8(writer, value->assetRefType)) {
+        return false;
+    }
+    switch (value->type) {
+        case VSSNAP_WIRE_RVALUE_UNDEFINED:
+            return true;
+        case VSSNAP_WIRE_RVALUE_STRING:
+            return vssnap_wire_write_u8(writer, value->stringStorage) &&
+                vssnap_wire_write_u32(writer, value->stringIndex);
+        case VSSNAP_WIRE_RVALUE_INT32:
+        case VSSNAP_WIRE_RVALUE_BOOL:
+        case VSSNAP_WIRE_RVALUE_ASSETREF:
+            return vssnap_wire_write_u32(writer, (uint32_t)value->int32);
+        case VSSNAP_WIRE_RVALUE_INT64:
+            return vssnap_wire_write_u64(writer, (uint64_t)value->int64);
+        case VSSNAP_WIRE_RVALUE_REAL:
+            return vssnap_wire_write_f64(writer, value->real);
+        case VSSNAP_WIRE_RVALUE_ARRAY:
+        case VSSNAP_WIRE_RVALUE_METHOD:
+        case VSSNAP_WIRE_RVALUE_STRUCT:
+            return vssnap_wire_write_graph_ref(writer, value->objectRef);
+        default:
+            writer->error = true;
+            return false;
+    }
+}
+
+bool vssnap_wire_read_rvalue(VssnapWireReader* reader, VssnapWireRValue* out) {
+    VssnapWireRValue value;
+    memset(&value, 0, sizeof(value));
+    value.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    if (!vssnap_wire_read_u8(reader, &value.type) ||
+        !vssnap_wire_read_u8(reader, &value.ownsReference) ||
+        !vssnap_wire_read_u8(reader, &value.gmlStackType) ||
+        !vssnap_wire_read_u8(reader, &value.assetRefType)) {
+        return false;
+    }
+    if (!grph_validate_value_metadata(value.type, value.ownsReference, value.gmlStackType, value.assetRefType)) {
+        if (reader) reader->error = true;
+        return false;
+    }
+    switch (value.type) {
+        case VSSNAP_WIRE_RVALUE_UNDEFINED:
+            break;
+        case VSSNAP_WIRE_RVALUE_STRING:
+            if (!vssnap_wire_read_u8(reader, &value.stringStorage) ||
+                !vssnap_wire_read_u32(reader, &value.stringIndex)) return false;
+            break;
+        case VSSNAP_WIRE_RVALUE_INT32:
+        case VSSNAP_WIRE_RVALUE_BOOL:
+        case VSSNAP_WIRE_RVALUE_ASSETREF: {
+            uint32_t bits = 0;
+            if (!vssnap_wire_read_u32(reader, &bits)) return false;
+            memcpy(&value.int32, &bits, sizeof(bits));
+            break;
+        }
+        case VSSNAP_WIRE_RVALUE_INT64: {
+            uint64_t bits = 0;
+            if (!vssnap_wire_read_u64(reader, &bits)) return false;
+            memcpy(&value.int64, &bits, sizeof(bits));
+            break;
+        }
+        case VSSNAP_WIRE_RVALUE_REAL:
+            if (!vssnap_wire_read_f64(reader, &value.real)) return false;
+            break;
+        case VSSNAP_WIRE_RVALUE_ARRAY:
+        case VSSNAP_WIRE_RVALUE_METHOD:
+        case VSSNAP_WIRE_RVALUE_STRUCT:
+            if (!vssnap_wire_read_graph_ref(reader, &value.objectRef)) return false;
+            break;
+        default:
+            if (reader) reader->error = true;
+            return false;
+    }
+    if ((value.type == VSSNAP_WIRE_RVALUE_BOOL && value.int32 != 0 && value.int32 != 1) ||
+        (value.type == VSSNAP_WIRE_RVALUE_STRING && !grph_validate_string_ref(&value)) ||
+        !grph_validate_object_ref_shape(&value)) {
+        if (reader) reader->error = true;
+        return false;
+    }
+    if (out) *out = value;
+    return true;
+}
+
+static bool grph_ref_in_bounds(VssnapGraphRef ref, const VssnapGrph* grph) {
+    switch (ref.kind) {
+        case VSSNAP_GRAPH_REF_NULL: return ref.id == 0;
+        case VSSNAP_GRAPH_REF_ARRAY: return ref.id < grph->arrayCount;
+        case VSSNAP_GRAPH_REF_METHOD: return ref.id < grph->methodCount;
+        case VSSNAP_GRAPH_REF_STRUCT: return ref.id < grph->structCount;
+        case VSSNAP_GRAPH_REF_INSTANCE: return ref.id < grph->instanceCount;
+        default: return false;
+    }
+}
+
+static bool grph_validate_rvalue_tables(const VssnapWireRValue* value, const VssnapGrph* grph) {
+    if (!grph_validate_value_metadata(value->type, value->ownsReference, value->gmlStackType, value->assetRefType) ||
+        !grph_validate_object_ref_shape(value)) return false;
+    if (value->type == VSSNAP_WIRE_RVALUE_BOOL && value->int32 != 0 && value->int32 != 1) return false;
+    if (value->type == VSSNAP_WIRE_RVALUE_STRING) {
+        if (!grph_validate_string_ref(value)) return false;
+        if (value->stringStorage == VSSNAP_WIRE_STRING_INTERNED && value->stringIndex >= grph->stringCount) return false;
+    }
+    if (grph_type_can_own_reference(value->type) && value->type != VSSNAP_WIRE_RVALUE_STRING) {
+        return grph_ref_in_bounds(value->objectRef, grph);
+    }
+    return true;
+}
+
+static uint16_t grph_expected_alarm_mask(const int32_t alarm[12]) {
+    uint16_t mask = 0;
+    for (unsigned i = 0; i < 12; i++) {
+        if (alarm[i] > 0) mask = (uint16_t)(mask | (uint16_t)(1u << i));
+    }
+    return mask;
+}
+
+static bool grph_validate_instance_shape(const VssnapWireInstance* inst, bool isStruct, const VssnapGrph* grph) {
+    if (!inst) return false;
+    if (isStruct) {
+        if (inst->objectIndex != VSSNAP_WIRE_STRUCT_OBJECT_INDEX) return false;
+        if (inst->staticParent.kind != VSSNAP_GRAPH_REF_NULL &&
+            inst->staticParent.kind != VSSNAP_GRAPH_REF_STRUCT) return false;
+    } else {
+        if (inst->objectIndex < 0) return false;
+        if (inst->staticParent.kind != VSSNAP_GRAPH_REF_NULL) return false;
+    }
+    if (!grph_ref_in_bounds(inst->staticParent, grph)) return false;
+    const uint8_t bools[] = {
+        inst->pinned, inst->persistent, inst->solid, inst->active, inst->destroyed,
+        inst->visible, inst->createEventFired, inst->outsideRoom, inst->mouseOver,
+        inst->cleanupEventFired, inst->timelineLoop, inst->timelineRunning
+    };
+    for (size_t i = 0; i < sizeof(bools); i++) if (bools[i] > 1) return false;
+    if (inst->activeAlarmMask != grph_expected_alarm_mask(inst->alarm)) return false;
+    int32_t previous = 0;
+    for (uint32_t i = 0; i < inst->selfVarCount; i++) {
+        int32_t key = inst->selfVars[i].key;
+        if (key == -1 || (i != 0 && key <= previous)) return false;
+        previous = key;
+        if (!grph_validate_rvalue_tables(&inst->selfVars[i].value, grph)) return false;
+    }
+    return true;
+}
+
+static bool grph_validate_arrays_shape(const VssnapGrph* grph) {
+    for (uint32_t ai = 0; ai < grph->arrayCount; ai++) {
+        const VssnapWireArray* array = &grph->arrays[ai];
+        if (array->type != VSSNAP_WIRE_ARRAY_LEGACY && array->type != VSSNAP_WIRE_ARRAY_MODERN) return false;
+        if (array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL && array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_U64) return false;
+        if (array->ownerKind == VSSNAP_WIRE_ARRAY_OWNER_NULL && array->ownerToken != 0) return false;
+        if (array->type == VSSNAP_WIRE_ARRAY_LEGACY && array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL) return false;
+        if (array->type == VSSNAP_WIRE_ARRAY_MODERN && array->rowCount != 1) return false;
+        if (array->rowCount != 0 && !array->rowLengths) return false;
+        uint64_t sum = 0;
+        for (uint32_t row = 0; row < array->rowCount; row++) {
+            sum += array->rowLengths[row];
+            if (sum > UINT64_C(0xffffffff) * UINT64_C(4)) return false;
+        }
+        if (sum != array->cellCount) return false;
+        if (array->cellCount != 0 && !array->cells) return false;
+        for (uint64_t cell = 0; cell < array->cellCount; cell++) {
+            if (!grph_validate_rvalue_tables(&array->cells[cell], grph)) return false;
+        }
+    }
+    return true;
+}
+
+static bool grph_validate_methods_shape(const VssnapGrph* grph) {
+    for (uint32_t i = 0; i < grph->methodCount; i++) {
+        const VssnapWireMethod* method = &grph->methods[i];
+        if (method->kind > VSSNAP_WIRE_METHOD_UNRESOLVED) return false;
+        if (method->kind == VSSNAP_WIRE_METHOD_SCRIPT) {
+            if (method->codeIndex < 0 || method->nameLength != 0 || method->name != NULL) return false;
+        } else {
+            if (method->codeIndex != -1 || method->nameLength == 0 || !method->name) return false;
+        }
+    }
+    return true;
+}
+
+static bool grph_validate_shape(const VssnapGrph* grph) {
+    if (!grph || grph->stringCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->arrayCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->methodCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->structCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->instanceCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS) return false;
+    for (uint32_t i = 0; i < grph->stringCount; i++) {
+        if (grph->strings[i].length != 0 && !grph->strings[i].bytes) return false;
+    }
+    if (!grph_validate_arrays_shape(grph) || !grph_validate_methods_shape(grph)) return false;
+    for (uint32_t i = 0; i < grph->structCount; i++) {
+        if (!grph_validate_instance_shape(&grph->structs[i], true, grph)) return false;
+    }
+    for (uint32_t i = 0; i < grph->instanceCount; i++) {
+        if (!grph_validate_instance_shape(&grph->instances[i], false, grph)) return false;
+    }
+    return true;
+}
+
+static bool grph_write_instance(VssnapWireWriter* writer, const VssnapWireInstance* inst) {
+    if (!vssnap_wire_write_u32(writer, inst->instanceId) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->objectIndex) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->roomIndex) ||
+        !vssnap_wire_write_u8(writer, inst->pinned) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->constructorCodeIndex) ||
+        !vssnap_wire_write_graph_ref(writer, inst->staticParent)) return false;
+    const float firstFloats[] = { inst->x, inst->y, inst->xprevious, inst->yprevious, inst->xstart, inst->ystart };
+    for (size_t i = 0; i < sizeof(firstFloats) / sizeof(firstFloats[0]); i++) {
+        if (!vssnap_wire_write_f32(writer, firstFloats[i])) return false;
+    }
+    const uint8_t bools[] = {
+        inst->persistent, inst->solid, inst->active, inst->destroyed, inst->visible,
+        inst->createEventFired, inst->outsideRoom, inst->mouseOver, inst->cleanupEventFired
+    };
+    for (size_t i = 0; i < sizeof(bools); i++) {
+        if (!vssnap_wire_write_u8(writer, bools[i])) return false;
+    }
+    if (!vssnap_wire_write_u16(writer, inst->activeAlarmMask) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->maskIndex) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->spriteIndex)) return false;
+    const float imageFloats[] = { inst->imageSpeed, inst->imageIndex, inst->imageXscale, inst->imageYscale, inst->imageAlpha };
+    for (size_t i = 0; i < sizeof(imageFloats) / sizeof(imageFloats[0]); i++) {
+        if (!vssnap_wire_write_f32(writer, imageFloats[i])) return false;
+    }
+    if (!vssnap_wire_write_f64(writer, inst->imageAngle) ||
+        !vssnap_wire_write_u32(writer, inst->imageBlend) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->depth) ||
+        !vssnap_wire_write_u32(writer, (uint32_t)inst->layer)) return false;
+    const float motionFloats[] = {
+        inst->speed, inst->direction, inst->hspeed, inst->vspeed,
+        inst->friction, inst->gravity, inst->gravityDirection
+    };
+    for (size_t i = 0; i < sizeof(motionFloats) / sizeof(motionFloats[0]); i++) {
+        if (!vssnap_wire_write_f32(writer, motionFloats[i])) return false;
+    }
+    for (size_t i = 0; i < 5; i++) {
+        if (!vssnap_wire_write_f32(writer, inst->physicsContact[i])) return false;
+    }
+    if (!vssnap_wire_write_u32(writer, (uint32_t)inst->pathIndex)) return false;
+    const float pathFloats[] = { inst->pathPosition, inst->pathPositionPrevious, inst->pathSpeed, inst->pathScale, inst->pathOrientation };
+    for (size_t i = 0; i < sizeof(pathFloats) / sizeof(pathFloats[0]); i++) {
+        if (!vssnap_wire_write_f32(writer, pathFloats[i])) return false;
+    }
+    if (!vssnap_wire_write_u32(writer, (uint32_t)inst->pathEndAction) ||
+        !vssnap_wire_write_f32(writer, inst->pathXStart) ||
+        !vssnap_wire_write_f32(writer, inst->pathYStart)) return false;
+    for (size_t i = 0; i < 12; i++) {
+        if (!vssnap_wire_write_u32(writer, (uint32_t)inst->alarm[i])) return false;
+    }
+    if (!vssnap_wire_write_u32(writer, (uint32_t)inst->timelineIndex) ||
+        !vssnap_wire_write_f32(writer, inst->timelinePosition) ||
+        !vssnap_wire_write_f32(writer, inst->timelineSpeed) ||
+        !vssnap_wire_write_u8(writer, inst->timelineLoop) ||
+        !vssnap_wire_write_u8(writer, inst->timelineRunning) ||
+        !vssnap_wire_write_u32(writer, inst->selfVarCount)) return false;
+    for (uint32_t i = 0; i < inst->selfVarCount; i++) {
+        if (!vssnap_wire_write_u32(writer, (uint32_t)inst->selfVars[i].key) ||
+            !vssnap_wire_write_rvalue(writer, &inst->selfVars[i].value)) return false;
+    }
+    return !writer->error;
+}
+
+bool vssnap_grph_encode_wire(const VssnapGrph* grph, VssnapWireWriter* writer) {
+    if (!grph || !writer || writer->error || !grph_validate_shape(grph)) {
+        if (writer) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_u32(writer, grph->stringCount) ||
+        !vssnap_wire_write_u32(writer, grph->arrayCount) ||
+        !vssnap_wire_write_u32(writer, grph->methodCount) ||
+        !vssnap_wire_write_u32(writer, grph->structCount) ||
+        !vssnap_wire_write_u32(writer, grph->instanceCount) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+    for (uint32_t i = 0; i < grph->stringCount; i++) {
+        const VssnapWireString* string = &grph->strings[i];
+        if (!vssnap_wire_write_u32(writer, string->length) ||
+            !vssnap_wire_write_bytes(writer, string->bytes, string->length)) return false;
+    }
+    for (uint32_t ai = 0; ai < grph->arrayCount; ai++) {
+        const VssnapWireArray* array = &grph->arrays[ai];
+        if (!vssnap_wire_write_u8(writer, array->type) ||
+            !vssnap_wire_write_u8(writer, array->ownerKind) ||
+            !vssnap_wire_write_u64(writer, array->ownerToken) ||
+            !vssnap_wire_write_u32(writer, array->rowCount)) return false;
+        for (uint32_t row = 0; row < array->rowCount; row++) {
+            if (!vssnap_wire_write_u32(writer, array->rowLengths[row])) return false;
+        }
+        for (uint64_t cell = 0; cell < array->cellCount; cell++) {
+            if (!vssnap_wire_write_rvalue(writer, &array->cells[cell])) return false;
+        }
+    }
+    for (uint32_t mi = 0; mi < grph->methodCount; mi++) {
+        const VssnapWireMethod* method = &grph->methods[mi];
+        if (!vssnap_wire_write_u8(writer, method->kind) ||
+            !vssnap_wire_write_u32(writer, (uint32_t)method->codeIndex) ||
+            !vssnap_wire_write_u32(writer, (uint32_t)method->boundInstanceId) ||
+            !vssnap_wire_write_u32(writer, method->nameLength) ||
+            !vssnap_wire_write_bytes(writer, method->name, method->nameLength)) return false;
+    }
+    for (uint32_t i = 0; i < grph->structCount; i++) {
+        if (!grph_write_instance(writer, &grph->structs[i])) return false;
+    }
+    for (uint32_t i = 0; i < grph->instanceCount; i++) {
+        if (!grph_write_instance(writer, &grph->instances[i])) return false;
+    }
+    return !writer->error;
+}
+
+void vssnap_grph_free(VssnapGrph* grph) {
+    if (!grph) return;
+    for (uint32_t i = 0; i < grph->stringCount; i++) free(grph->strings[i].bytes);
+    free(grph->strings);
+    for (uint32_t i = 0; i < grph->arrayCount; i++) {
+        free(grph->arrays[i].rowLengths);
+        free(grph->arrays[i].cells);
+    }
+    free(grph->arrays);
+    for (uint32_t i = 0; i < grph->methodCount; i++) free(grph->methods[i].name);
+    free(grph->methods);
+    for (uint32_t i = 0; i < grph->structCount; i++) free(grph->structs[i].selfVars);
+    free(grph->structs);
+    for (uint32_t i = 0; i < grph->instanceCount; i++) free(grph->instances[i].selfVars);
+    free(grph->instances);
+    free(grph);
+}
+
+typedef struct {
+    VssnapWireReader reader;
+    uint64_t memoryEstimate;
+    bool resourceLimit;
+} GrphDecodeContext;
+
+static bool grph_decode_account(GrphDecodeContext* ctx, uint64_t bytes) {
+    if (bytes > VSSNAP_GRPH_MAX_DECODE_MEMORY_BYTES - ctx->memoryEstimate) {
+        ctx->resourceLimit = true;
+        ctx->reader.error = true;
+        return false;
+    }
+    ctx->memoryEstimate += bytes;
+    return true;
+}
+
+static void* grph_calloc(GrphDecodeContext* ctx, size_t count, size_t size) {
+    if (count == 0 || size == 0) return NULL;
+    if (size > SIZE_MAX / count || !grph_decode_account(ctx, (uint64_t)count * (uint64_t)size)) return NULL;
+    void* out = calloc(count, size);
+    if (!out) ctx->reader.error = true;
+    return out;
+}
+
+static bool grph_read_i32(VssnapWireReader* reader, int32_t* out) {
+    uint32_t bits = 0;
+    if (!vssnap_wire_read_u32(reader, &bits)) return false;
+    memcpy(out, &bits, sizeof(bits));
+    return true;
+}
+
+static bool grph_read_bool8(VssnapWireReader* reader, uint8_t* out) {
+    if (!vssnap_wire_read_u8(reader, out)) return false;
+    if (*out > 1) {
+        reader->error = true;
+        return false;
+    }
+    return true;
+}
+
+static bool grph_read_instance(GrphDecodeContext* ctx, VssnapWireInstance* inst) {
+    VssnapWireReader* reader = &ctx->reader;
+    memset(inst, 0, sizeof(*inst));
+    if (!vssnap_wire_read_u32(reader, &inst->instanceId) ||
+        !grph_read_i32(reader, &inst->objectIndex) ||
+        !grph_read_i32(reader, &inst->roomIndex) ||
+        !grph_read_bool8(reader, &inst->pinned) ||
+        !grph_read_i32(reader, &inst->constructorCodeIndex) ||
+        !vssnap_wire_read_graph_ref(reader, &inst->staticParent)) return false;
+    float* firstFloats[] = { &inst->x, &inst->y, &inst->xprevious, &inst->yprevious, &inst->xstart, &inst->ystart };
+    for (size_t i = 0; i < sizeof(firstFloats) / sizeof(firstFloats[0]); i++) {
+        if (!vssnap_wire_read_f32(reader, firstFloats[i])) return false;
+    }
+    uint8_t* bools[] = {
+        &inst->persistent, &inst->solid, &inst->active, &inst->destroyed, &inst->visible,
+        &inst->createEventFired, &inst->outsideRoom, &inst->mouseOver, &inst->cleanupEventFired
+    };
+    for (size_t i = 0; i < sizeof(bools) / sizeof(bools[0]); i++) {
+        if (!grph_read_bool8(reader, bools[i])) return false;
+    }
+    if (!vssnap_wire_read_u16(reader, &inst->activeAlarmMask) ||
+        !grph_read_i32(reader, &inst->maskIndex) ||
+        !grph_read_i32(reader, &inst->spriteIndex)) return false;
+    float* imageFloats[] = { &inst->imageSpeed, &inst->imageIndex, &inst->imageXscale, &inst->imageYscale, &inst->imageAlpha };
+    for (size_t i = 0; i < sizeof(imageFloats) / sizeof(imageFloats[0]); i++) {
+        if (!vssnap_wire_read_f32(reader, imageFloats[i])) return false;
+    }
+    if (!vssnap_wire_read_f64(reader, &inst->imageAngle) ||
+        !vssnap_wire_read_u32(reader, &inst->imageBlend) ||
+        !grph_read_i32(reader, &inst->depth) ||
+        !grph_read_i32(reader, &inst->layer)) return false;
+    float* motionFloats[] = {
+        &inst->speed, &inst->direction, &inst->hspeed, &inst->vspeed,
+        &inst->friction, &inst->gravity, &inst->gravityDirection
+    };
+    for (size_t i = 0; i < sizeof(motionFloats) / sizeof(motionFloats[0]); i++) {
+        if (!vssnap_wire_read_f32(reader, motionFloats[i])) return false;
+    }
+    for (size_t i = 0; i < 5; i++) {
+        if (!vssnap_wire_read_f32(reader, &inst->physicsContact[i])) return false;
+    }
+    if (!grph_read_i32(reader, &inst->pathIndex)) return false;
+    float* pathFloats[] = { &inst->pathPosition, &inst->pathPositionPrevious, &inst->pathSpeed, &inst->pathScale, &inst->pathOrientation };
+    for (size_t i = 0; i < sizeof(pathFloats) / sizeof(pathFloats[0]); i++) {
+        if (!vssnap_wire_read_f32(reader, pathFloats[i])) return false;
+    }
+    if (!grph_read_i32(reader, &inst->pathEndAction) ||
+        !vssnap_wire_read_f32(reader, &inst->pathXStart) ||
+        !vssnap_wire_read_f32(reader, &inst->pathYStart)) return false;
+    for (size_t i = 0; i < 12; i++) {
+        if (!grph_read_i32(reader, &inst->alarm[i])) return false;
+    }
+    if (!grph_read_i32(reader, &inst->timelineIndex) ||
+        !vssnap_wire_read_f32(reader, &inst->timelinePosition) ||
+        !vssnap_wire_read_f32(reader, &inst->timelineSpeed) ||
+        !grph_read_bool8(reader, &inst->timelineLoop) ||
+        !grph_read_bool8(reader, &inst->timelineRunning) ||
+        !vssnap_wire_read_u32(reader, &inst->selfVarCount)) return false;
+    if (inst->selfVarCount > vssnap_wire_remaining(reader) / 8 ||
+        !grph_decode_account(ctx, (uint64_t)inst->selfVarCount * 64u)) {
+        reader->error = true;
+        return false;
+    }
+    if (inst->selfVarCount != 0) {
+        inst->selfVars = (VssnapWireSelfVar*)grph_calloc(ctx, inst->selfVarCount, sizeof(VssnapWireSelfVar));
+        if (!inst->selfVars) return false;
+    }
+    int32_t previous = 0;
+    for (uint32_t i = 0; i < inst->selfVarCount; i++) {
+        if (!grph_read_i32(reader, &inst->selfVars[i].key)) return false;
+        if (inst->selfVars[i].key == -1 || (i != 0 && inst->selfVars[i].key <= previous)) {
+            reader->error = true;
+            return false;
+        }
+        previous = inst->selfVars[i].key;
+        if (!vssnap_wire_read_rvalue(reader, &inst->selfVars[i].value)) return false;
+    }
+    return true;
+}
+
+bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outGrph) {
+    if (!bytes || !outGrph) {
+        set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "GRPH decode invalid argument");
+        return false;
+    }
+    *outGrph = NULL;
+    VssnapGrph* grph = (VssnapGrph*)calloc(1, sizeof(VssnapGrph));
+    if (!grph) {
+        set_error(VSSNAP_ERROR_OUT_OF_MEMORY, "GRPH allocation failed");
+        return false;
+    }
+    GrphDecodeContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    vssnap_wire_reader_init(&ctx.reader, bytes, len);
+    grph_decode_account(&ctx, sizeof(VssnapGrph));
+
+    bool ok = vssnap_wire_read_u32(&ctx.reader, &grph->stringCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &grph->arrayCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &grph->methodCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &grph->structCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &grph->instanceCount);
+    uint32_t reserved = 0;
+    ok = ok && vssnap_wire_read_u32(&ctx.reader, &reserved);
+    if (ok && (reserved != 0 || grph->stringCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->arrayCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS || grph->methodCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS ||
+        grph->structCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS || grph->instanceCount > VSSNAP_GRPH_MAX_TABLE_OBJECTS)) {
+        ctx.reader.error = true;
+        ok = false;
+    }
+    uint64_t objectCost = ((uint64_t)grph->stringCount + grph->arrayCount + grph->methodCount +
+        grph->structCount + grph->instanceCount) * VSSNAP_GRPH_DECODE_OBJECT_COST_BYTES;
+    if (ok && !grph_decode_account(&ctx, objectCost)) ok = false;
+
+    if (ok) {
+        grph->strings = (VssnapWireString*)grph_calloc(&ctx, grph->stringCount, sizeof(VssnapWireString));
+        grph->arrays = (VssnapWireArray*)grph_calloc(&ctx, grph->arrayCount, sizeof(VssnapWireArray));
+        grph->methods = (VssnapWireMethod*)grph_calloc(&ctx, grph->methodCount, sizeof(VssnapWireMethod));
+        grph->structs = (VssnapWireInstance*)grph_calloc(&ctx, grph->structCount, sizeof(VssnapWireInstance));
+        grph->instances = (VssnapWireInstance*)grph_calloc(&ctx, grph->instanceCount, sizeof(VssnapWireInstance));
+        if ((grph->stringCount && !grph->strings) || (grph->arrayCount && !grph->arrays) ||
+            (grph->methodCount && !grph->methods) || (grph->structCount && !grph->structs) ||
+            (grph->instanceCount && !grph->instances)) ok = false;
+    }
+
+    for (uint32_t i = 0; ok && i < grph->stringCount; i++) {
+        uint32_t length = 0;
+        if (!vssnap_wire_read_u32(&ctx.reader, &length) || length > vssnap_wire_remaining(&ctx.reader) ||
+            !grph_decode_account(&ctx, (uint64_t)length + 1u)) {
+            ok = false;
+            break;
+        }
+        grph->strings[i].length = length;
+        grph->strings[i].bytes = (uint8_t*)grph_calloc(&ctx, (size_t)length + 1u, 1);
+        if (!grph->strings[i].bytes) { ok = false; break; }
+        if (!vssnap_wire_read_bytes(&ctx.reader, grph->strings[i].bytes, length)) { ok = false; break; }
+        if (memchr(grph->strings[i].bytes, 0, length) != NULL) {
+            ctx.reader.error = true;
+            ok = false;
+            break;
+        }
+    }
+
+    for (uint32_t ai = 0; ok && ai < grph->arrayCount; ai++) {
+        VssnapWireArray* array = &grph->arrays[ai];
+        if (!vssnap_wire_read_u8(&ctx.reader, &array->type) ||
+            !vssnap_wire_read_u8(&ctx.reader, &array->ownerKind) ||
+            !vssnap_wire_read_u64(&ctx.reader, &array->ownerToken) ||
+            !vssnap_wire_read_u32(&ctx.reader, &array->rowCount)) {
+            ok = false;
+            break;
+        }
+        if ((array->type != VSSNAP_WIRE_ARRAY_LEGACY && array->type != VSSNAP_WIRE_ARRAY_MODERN) ||
+            (array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL && array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_U64) ||
+            (array->ownerKind == VSSNAP_WIRE_ARRAY_OWNER_NULL && array->ownerToken != 0) ||
+            (array->type == VSSNAP_WIRE_ARRAY_LEGACY && array->ownerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL) ||
+            (array->type == VSSNAP_WIRE_ARRAY_MODERN && array->rowCount != 1) ||
+            array->rowCount > vssnap_wire_remaining(&ctx.reader) / 4) {
+            ctx.reader.error = true;
+            ok = false;
+            break;
+        }
+        array->rowLengths = (uint32_t*)grph_calloc(&ctx, array->rowCount, sizeof(uint32_t));
+        if (array->rowCount != 0 && !array->rowLengths) { ok = false; break; }
+        uint64_t totalCells = 0;
+        for (uint32_t row = 0; row < array->rowCount; row++) {
+            if (!vssnap_wire_read_u32(&ctx.reader, &array->rowLengths[row])) { ok = false; break; }
+            totalCells += array->rowLengths[row];
+            if (totalCells > UINT64_C(1) << 34) {
+                ctx.reader.error = true;
+                ctx.resourceLimit = true;
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        array->cellCount = totalCells;
+        if (totalCells > vssnap_wire_remaining(&ctx.reader) / 4 ||
+            !grph_decode_account(&ctx, totalCells * VSSNAP_GRPH_DECODE_CELL_COST_BYTES)) {
+            ctx.reader.error = true;
+            if (totalCells > VSSNAP_GRPH_MAX_DECODE_MEMORY_BYTES / VSSNAP_GRPH_DECODE_CELL_COST_BYTES) ctx.resourceLimit = true;
+            ok = false;
+            break;
+        }
+        array->cells = (VssnapWireRValue*)grph_calloc(&ctx, (size_t)totalCells, sizeof(VssnapWireRValue));
+        if (totalCells != 0 && !array->cells) { ok = false; break; }
+        for (uint64_t cell = 0; cell < totalCells; cell++) {
+            if (!vssnap_wire_read_rvalue(&ctx.reader, &array->cells[cell])) { ok = false; break; }
+        }
+    }
+
+    for (uint32_t mi = 0; ok && mi < grph->methodCount; mi++) {
+        VssnapWireMethod* method = &grph->methods[mi];
+        if (!vssnap_wire_read_u8(&ctx.reader, &method->kind) ||
+            !grph_read_i32(&ctx.reader, &method->codeIndex) ||
+            !grph_read_i32(&ctx.reader, &method->boundInstanceId) ||
+            !vssnap_wire_read_u32(&ctx.reader, &method->nameLength)) {
+            ok = false;
+            break;
+        }
+        if (method->kind > VSSNAP_WIRE_METHOD_UNRESOLVED ||
+            method->nameLength > vssnap_wire_remaining(&ctx.reader) ||
+            !grph_decode_account(&ctx, (uint64_t)method->nameLength + 1u)) {
+            ctx.reader.error = true;
+            ok = false;
+            break;
+        }
+        if (method->nameLength != 0) {
+            method->name = (char*)grph_calloc(&ctx, (size_t)method->nameLength + 1u, 1);
+            if (!method->name) { ok = false; break; }
+            if (!vssnap_wire_read_bytes(&ctx.reader, method->name, method->nameLength)) { ok = false; break; }
+            if (memchr(method->name, 0, method->nameLength) != NULL ||
+                !valid_utf8((const uint8_t*)method->name, method->nameLength)) {
+                ctx.reader.error = true;
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; ok && i < grph->structCount; i++) {
+        if (!grph_read_instance(&ctx, &grph->structs[i])) ok = false;
+    }
+    for (uint32_t i = 0; ok && i < grph->instanceCount; i++) {
+        if (!grph_read_instance(&ctx, &grph->instances[i])) ok = false;
+    }
+
+    if (ok && (ctx.reader.error || ctx.reader.pos != len || !grph_validate_shape(grph))) {
+        ctx.reader.error = true;
+        ok = false;
+    }
+
+    if (!ok) {
+        vssnap_grph_free(grph);
+        set_error(ctx.resourceLimit ? VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT : VSSNAP_ERROR_GRAPH_MALFORMED,
+            "GRPH decode failed at byte %zu", ctx.reader.pos);
+        return false;
+    }
+    *outGrph = grph;
     return true;
 }
 

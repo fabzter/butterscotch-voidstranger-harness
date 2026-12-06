@@ -23,12 +23,16 @@ typedef struct GMLMethod {
     int32_t boundInstanceId;
     // When non-null, this method refers to a built-in function rather than a script's code entry.
     BuiltinFunc builtin;
+    // Canonical DataWin/builtin-map name for this built-in. Borrowed: this string is not owned by
+    // GMLMethod and is never freed by GMLMethod_decRef.
+    const char* builtinName;
     // Original name for diagnostics when the method is an unresolved function reference (codeIndex=-1 and builtin=nullptr).
+    // Borrowed: this string is not owned by GMLMethod and is never freed by GMLMethod_decRef.
     const char* unresolvedName;
 } GMLMethod;
 
 GMLMethod* GMLMethod_create(int32_t codeIndex, int32_t boundInstanceId);
-GMLMethod* GMLMethod_createBuiltin(BuiltinFunc builtin, int32_t boundInstanceId);
+GMLMethod* GMLMethod_createBuiltin(BuiltinFunc builtin, int32_t boundInstanceId, const char* builtinName);
 GMLMethod* GMLMethod_createUnresolved(const char* name, int32_t boundInstanceId);
 char* GMLMethod_toString(const GMLMethod* method, struct DataWin* dataWin);
 void GMLMethod_incRef(GMLMethod* m);

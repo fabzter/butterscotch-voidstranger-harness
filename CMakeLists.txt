@@ -433,7 +433,20 @@ add_library(butterscotch_vssnap STATIC
 )
 target_include_directories(butterscotch_vssnap PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
-target_link_libraries(butterscotch PRIVATE butterscotch_vssnap butterscotch_miniz)
+
+# Layer-2 production object-graph adapter. This library intentionally contains
+# only snapshot/*.c production translation units; engine model objects stay in
+# the main engine target and are supplied at final link time.
+add_library(butterscotch_snapshot_core STATIC
+    src/snapshot/graph_encode.c
+    src/snapshot/graph_decode.c
+)
+target_include_directories(butterscotch_snapshot_core PUBLIC
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+)
+target_link_libraries(butterscotch_snapshot_core PUBLIC butterscotch_vssnap)
+target_link_libraries(butterscotch PRIVATE butterscotch_snapshot_core butterscotch_vssnap butterscotch_miniz)
 
 # Video playback source
 if(BUTTERSCOTCH_FFMPEG)
@@ -1161,6 +1174,43 @@ if(PLATFORM STREQUAL "cli")
         DATAWIN_SHA256_FIXTURE="${DATAWIN_SHA256_FIXTURE}"
     )
     add_test(NAME datawin_sha256 COMMAND test_datawin_sha256)
+
+    # Test-only engine-model closure helper for layer-2 graph tests. This is the
+    # same minimal host-test closure proven by the Phase-0 spike tests; unlike
+    # those targets it links no spike translation units.
+    add_library(p1b_test_engine_model STATIC
+        src/gml_array.c
+        src/gml_method.c
+        src/instance.c
+        src/int_rvalue_hashmap.c
+        ${PHYSICS_SOURCES}
+        src/log.c
+        src/stb_ds.c
+        src/gettime.c
+    )
+    target_include_directories(p1b_test_engine_model PUBLIC
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    if(ENABLE_PHYSICS)
+        target_link_libraries(p1b_test_engine_model PUBLIC butterscotch_box2d)
+    endif()
+
+    add_executable(test_graph_roundtrip
+        tests/test_graph_roundtrip.c
+    )
+    target_include_directories(test_graph_roundtrip PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_link_libraries(test_graph_roundtrip PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_graph_roundtrip PRIVATE m)
+    endif()
+    add_test(NAME graph_roundtrip COMMAND test_graph_roundtrip)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph
