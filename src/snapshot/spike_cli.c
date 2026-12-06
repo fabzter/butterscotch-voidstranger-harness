@@ -1,10 +1,12 @@
 // P1b Phase 0 CLI spike machinery, quarantined from production gameplay.
 //
 // This translation unit is compiled only when CMake enables ENABLE_P1B_SPIKES
-// on a supported POSIX/Apple cli configure.  The scanner below intentionally
+// on a supported Apple cli configure.  The scanner below intentionally
 // remains a spike-local VSPGRPH1 reader: spike_graph_decode rightfully rejects
 // legacy non-null owner tokens that this inventory must classify.  The
 // production Phase-1 parser is a separate shared layer-1 implementation.
+
+#include "snapshot/spike_cli.h"
 
 #include "platformdefs.h"
 #include "runner.h"

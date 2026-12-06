@@ -140,14 +140,15 @@ option(ENABLE_NOOP_RENDERER "Enable the no-op renderer (headless stub, no drawin
 option(ENABLE_PHYSICS "Enable Box2D physics support" ON)
 option(ENABLE_FMOD "Enable standalone FMOD bank/event compatibility" ON)
 # P1b Phase 0 spike harnesses are quarantined research code, not production
-# runner code. They require the cli loop and POSIX/Apple process + path APIs.
+# runner code. They are macOS-scoped and require the cli loop plus POSIX
+# process/path APIs; the lifecycle harness also uses Apple-only malloc_size.
 # Keep the cache option OFF by default; an explicit ON request on an unsupported
 # configure degrades to a clear skip instead of compiling half the machinery.
 option(ENABLE_P1B_SPIKES "Build quarantined P1b Phase 0 spike harnesses" OFF)
 set(P1B_SPIKES_ENABLED OFF)
 if(ENABLE_P1B_SPIKES)
     set(P1B_SPIKES_POSIX_AVAILABLE OFF)
-    if(PLATFORM STREQUAL "cli" AND (APPLE OR UNIX))
+    if(PLATFORM STREQUAL "cli" AND APPLE)
         include(CheckSymbolExists)
         check_symbol_exists(fork "unistd.h" P1B_HAVE_FORK)
         check_symbol_exists(kill "signal.h" P1B_HAVE_KILL)
@@ -165,7 +166,7 @@ if(ENABLE_P1B_SPIKES)
     if(P1B_SPIKES_POSIX_AVAILABLE)
         set(P1B_SPIKES_ENABLED ON)
     else()
-        message(STATUS "ENABLE_P1B_SPIKES requested, but P1b spikes require PLATFORM=cli on Apple/POSIX with fork/kill/waitpid/mkdtemp/stat/realpath/dirname/basename; skipping spike sources and tests")
+        message(STATUS "ENABLE_P1B_SPIKES requested, but P1b spikes require PLATFORM=cli on Apple with fork/kill/waitpid/mkdtemp/stat/realpath/dirname/basename; skipping spike sources and tests")
     endif()
 endif()
 if(P1B_SPIKES_ENABLED)
@@ -314,7 +315,7 @@ endif()
 target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # Phase-0 spike translation units live outside the flat src/*.c glob. They are
 # deliberately absent from the production default build; P1B_SPIKES_ENABLED is
-# true only for explicit Apple/POSIX cli spike configures.
+# true only for explicit Apple cli spike configures.
 if(P1B_SPIKES_ENABLED)
     target_sources(butterscotch PRIVATE src/snapshot/spike_graph.c src/snapshot/spike_cli.c)
 endif()
@@ -1181,6 +1182,7 @@ if(P1B_SPIKES_ENABLED)
         src/string_builder.c
         src/stb_ds.c
     )
+    add_dependencies(test_spike_donor_slice butterscotch)
     target_include_directories(test_spike_donor_slice PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/vendor/stb/ds
@@ -1202,6 +1204,9 @@ if(P1B_SPIKES_ENABLED)
     set(P1B_SPIKE_DONOR_FIXTURES_PRESENT TRUE)
     foreach(P1B_SPIKE_FIXTURE IN ITEMS
         "${SPIKE_DONOR_DIR}/data.win"
+        "${SPIKE_DONOR_DIR}/audiogroup1.dat"
+        "${SPIKE_DONOR_DIR}/audiogroup2.dat"
+        "${SPIKE_DONOR_DIR}/voidstranger_data.csv"
         "${SPIKE_INPUTS}"
         "${SPIKE_TIMELOG}"
     )
@@ -1213,7 +1218,7 @@ if(P1B_SPIKES_ENABLED)
         add_test(NAME spike_donor_slice COMMAND test_spike_donor_slice)
     else()
         add_test(NAME spike_donor_slice
-            COMMAND ${CMAKE_COMMAND} -E echo "SKIP: spike_donor_slice requires donor data.win and mid-battle corpus fixtures")
+            COMMAND ${CMAKE_COMMAND} -E echo "SKIP: spike_donor_slice requires the complete pinned donor fixture set and mid-battle corpus fixtures")
         set_tests_properties(spike_donor_slice PROPERTIES
             SKIP_REGULAR_EXPRESSION "^SKIP:")
     endif()

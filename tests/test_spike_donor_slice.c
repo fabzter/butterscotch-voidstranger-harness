@@ -714,7 +714,7 @@ static void removeSaveFolder(const char* path) {
 int main(void) {
     // Harness pre-flight: every baked path must resolve inside the Annotated
     // superproject layout (engine submodule + donor + corpus).
-    CHECK_TRUE(fileExists(SPIKE_ENGINE_BIN), "engine binary missing — build with tools/build_engine.sh first");
+    CHECK_TRUE(fileExists(SPIKE_ENGINE_BIN), "spike-enabled engine binary missing — build the butterscotch target in this spike build tree first");
     CHECK_TRUE(fileExists(SPIKE_INPUTS), "mid-battle input recording missing");
     CHECK_TRUE(fileExists(SPIKE_TIMELOG), "mid-battle time log missing");
     char dataWinPath[4096];
