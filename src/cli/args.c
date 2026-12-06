@@ -7,6 +7,15 @@
 #else
 #include <unistd.h>
 #endif
+#if ENABLE_P1B_SPIKES
+#include <libgen.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#endif
 
 static bool parseOsTypeArg(const char* s, YoYoOperatingSystem* out) {
     forEach(const OsTypeNameEntry, entry, OS_TYPE_NAMES, OS_TYPE_NAMES_COUNT) {
@@ -76,10 +85,12 @@ static void printUsage(const char *argv0) {
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
+#if ENABLE_P1B_SPIKES
         "    --spike-graph-dump <file>              - P1b spike: write the donor-slice graph dump to a file (requires --spike-graph-dump-frame)\n"
         "    --spike-graph-dump-frame <frame>       - P1b spike: frame whose post-full-frame boundary is dumped (requires --spike-graph-dump)\n"
         "    --spike-builtin-inventory <file>         - P1b spike: write builtin reverse-identity + owner-token inventory JSON (requires --spike-graph-input)\n"
         "    --spike-graph-input <file>             - P1b spike: read an existing donor graph dump for inventory (requires --spike-builtin-inventory)\n"
+#endif
         "    --save-state-dir <directory>           - Enable save-state slots/control plane (F9 save, F10 load, F11 rewind)\n"
         "    --restore-slot <slot>                  - Fast-forward the recorded input/time tail, then hand back realtime interactive control\n"
         "    --meta-visibility <mode>               - Restore lineage visibility: invisible only in P1a (authentic is deferred to P1b and rejected)\n"
@@ -108,6 +119,48 @@ static void printUsage(const char *argv0) {
         , argv0
     );
 }
+
+#if ENABLE_P1B_SPIKES
+// Returns true when the existing graph input and requested inventory output
+// identify the same file. The first branch handles hard links and already-
+// existing outputs through dev/ino identity. When the output does not exist
+// yet, canonicalize the input and the output's parent directory separately:
+// realpath(output) is unusable for ENOENT outputs, while a plain string compare
+// misses ./foo, redundant slashes, and symlinked parent directories.
+static bool spikeInventoryOutputIsInput(const char* inputPath, const char* outputPath) {
+    struct stat inputStat;
+    struct stat outputStat;
+    if (inputPath == nullptr || outputPath == nullptr) return false;
+    if (stat(inputPath, &inputStat) != 0) return false;
+    if (stat(outputPath, &outputStat) == 0) {
+        return inputStat.st_dev == outputStat.st_dev && inputStat.st_ino == outputStat.st_ino;
+    }
+
+    char inputReal[PATH_MAX];
+    if (realpath(inputPath, inputReal) == nullptr) return false;
+    if (strlen(outputPath) >= PATH_MAX) return false;
+
+    char outputDirCopy[PATH_MAX];
+    char outputBaseCopy[PATH_MAX];
+    strcpy(outputDirCopy, outputPath);
+    strcpy(outputBaseCopy, outputPath);
+    const char* outputDir = dirname(outputDirCopy);
+    const char* outputBase = basename(outputBaseCopy);
+    if (outputDir == nullptr || outputBase == nullptr || outputBase[0] == '\0' ||
+        strcmp(outputBase, ".") == 0 || strcmp(outputBase, "..") == 0) {
+        return false;
+    }
+
+    char outputDirReal[PATH_MAX];
+    if (realpath(outputDir, outputDirReal) == nullptr) return false;
+    char outputReal[PATH_MAX];
+    size_t outputDirRealLength = strlen(outputDirReal);
+    const char* separator = outputDirRealLength > 0 && outputDirReal[outputDirRealLength - 1] == '/' ? "" : "/";
+    int outputRealLength = snprintf(outputReal, sizeof(outputReal), "%s%s%s", outputDirReal, separator, outputBase);
+    if (outputRealLength < 0 || (size_t) outputRealLength >= sizeof(outputReal)) return false;
+    return strcmp(inputReal, outputReal) == 0;
+}
+#endif
 
 void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     ZERO_STRUCT(*args);
@@ -175,10 +228,12 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-deterministic-continuation-time", no_argument, nullptr, 1018},
         {"test-oracle-freeze-at-frame", required_argument, nullptr, 1019},
         {"test-legacy-debug-keys", no_argument, nullptr, 1020},
+#if ENABLE_P1B_SPIKES
         {"spike-graph-dump", required_argument, nullptr, 1022},
         {"spike-graph-dump-frame", required_argument, nullptr, 1023},
         {"spike-builtin-inventory", required_argument, nullptr, 1024},
         {"spike-graph-input", required_argument, nullptr, 1025},
+#endif
         {"renderer", required_argument, nullptr, 'g'},
         {"fullscreen", no_argument, nullptr, 4101},
         {"lazy-rooms", no_argument, nullptr, 'z'},
@@ -208,7 +263,9 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->screenshotFrames = nullptr;
 #endif
     args->exitAtFrame = -1;
+#if ENABLE_P1B_SPIKES
     args->spikeGraphDumpFrame = -1;
+#endif
     args->restoreSlot = -1;
     args->metaVisibility = META_VISIBILITY_INVISIBLE;
     args->restoreAckTimeoutMs = 15000;
@@ -590,6 +647,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                         case 1020:
                 args->testLegacyDebugKeys = true;
                 break;
+#if ENABLE_P1B_SPIKES
             case 1022:
                 args->spikeGraphDumpPath = optarg;
                 break;
@@ -609,6 +667,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             case 1025:
                 args->spikeGraphInputPath = optarg;
                 break;
+#endif
             case 'q': {
                 char* endPtr;
                 int framesBetween = strtol(optarg, &endPtr, 10);
@@ -852,6 +911,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     }
 #endif
 
+#if ENABLE_P1B_SPIKES
     if ((args->spikeGraphDumpPath != nullptr) != (args->spikeGraphDumpFrame >= 0)) {
         logError("--spike-graph-dump and --spike-graph-dump-frame must be used together\n");
         exit(1);
@@ -872,6 +932,12 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         logError("--spike-graph-input requires a nonempty path\n");
         exit(1);
     }
+    if (args->spikeBuiltinInventoryPath != nullptr && args->spikeGraphInputPath != nullptr &&
+        spikeInventoryOutputIsInput(args->spikeGraphInputPath, args->spikeBuiltinInventoryPath)) {
+        logError("--spike-builtin-inventory must not name the same file as --spike-graph-input\n");
+        exit(1);
+    }
+#endif
 
     if (args->headless && args->speedMultiplier != 1.0) {
         logError("You can't set the speed multiplier while running in headless mode! Headless mode always run in real time\n");

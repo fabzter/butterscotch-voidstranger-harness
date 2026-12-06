@@ -2638,6 +2638,7 @@ static int32_t glCreateSurface(Renderer* renderer, int32_t width, int32_t height
     return (int32_t) surfaceIndex;
 }
 
+#if ENABLE_P1B_SPIKES
 bool GLRenderer_spikeRestoreSurfaceTable(Renderer* renderer, const GLSpikeSurfaceRestoreSlot* slots, uint32_t count) {
     if (renderer == nullptr) return false;
     if (count > 0 && slots == nullptr) return false;
@@ -2711,6 +2712,7 @@ bool GLRenderer_spikeRestoreSurfaceTable(Renderer* renderer, const GLSpikeSurfac
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return true;
 }
+#endif
 
 static int32_t glEnsureApplicationSurface(Renderer* renderer, int32_t width, int32_t height) {
     GLRenderer* gl = (GLRenderer*) renderer;

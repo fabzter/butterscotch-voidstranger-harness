@@ -335,6 +335,7 @@ uint32_t GLCommon_allocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceTexture
     return newIndex;
 }
 
+#if ENABLE_P1B_SPIKES
 void GLCommon_spikeResetSurfaceTable(GLuint** surfaces, GLuint** surfaceTexture, int32_t** surfaceWidth, int32_t** surfaceHeight, uint32_t* count) {
     if (surfaces == nullptr || surfaceTexture == nullptr || surfaceWidth == nullptr || surfaceHeight == nullptr || count == nullptr) return;
 
@@ -359,6 +360,7 @@ void GLCommon_spikeResetSurfaceTable(GLuint** surfaces, GLuint** surfaceTexture,
     *surfaceHeight = nullptr;
     *count = 0;
 }
+#endif
 
 // Resolves a surface ID to its FBO handle and dimensions. Returns false for out-of-range or freed surfaces.
 static bool resolveSurfaceFBO(GLuint* surfaces, int32_t* surfaceWidth, int32_t* surfaceHeight, uint32_t count, int32_t id, GLuint* outFbo, int32_t* outW, int32_t* outH) {

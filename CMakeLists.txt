@@ -139,6 +139,40 @@ option(ENABLE_MODERN_GL "Enable the modern OpenGL renderer" ON)
 option(ENABLE_NOOP_RENDERER "Enable the no-op renderer (headless stub, no drawing)" OFF)
 option(ENABLE_PHYSICS "Enable Box2D physics support" ON)
 option(ENABLE_FMOD "Enable standalone FMOD bank/event compatibility" ON)
+# P1b Phase 0 spike harnesses are quarantined research code, not production
+# runner code. They require the cli loop and POSIX/Apple process + path APIs.
+# Keep the cache option OFF by default; an explicit ON request on an unsupported
+# configure degrades to a clear skip instead of compiling half the machinery.
+option(ENABLE_P1B_SPIKES "Build quarantined P1b Phase 0 spike harnesses" OFF)
+set(P1B_SPIKES_ENABLED OFF)
+if(ENABLE_P1B_SPIKES)
+    set(P1B_SPIKES_POSIX_AVAILABLE OFF)
+    if(PLATFORM STREQUAL "cli" AND (APPLE OR UNIX))
+        include(CheckSymbolExists)
+        check_symbol_exists(fork "unistd.h" P1B_HAVE_FORK)
+        check_symbol_exists(kill "signal.h" P1B_HAVE_KILL)
+        check_symbol_exists(waitpid "sys/types.h;sys/wait.h" P1B_HAVE_WAITPID)
+        check_symbol_exists(mkdtemp "stdlib.h;unistd.h" P1B_HAVE_MKDTEMP)
+        check_symbol_exists(realpath "stdlib.h" P1B_HAVE_REALPATH)
+        check_symbol_exists(stat "sys/types.h;sys/stat.h" P1B_HAVE_STAT)
+        check_symbol_exists(dirname "libgen.h" P1B_HAVE_DIRNAME)
+        check_symbol_exists(basename "libgen.h" P1B_HAVE_BASENAME)
+        if(P1B_HAVE_FORK AND P1B_HAVE_KILL AND P1B_HAVE_WAITPID AND P1B_HAVE_MKDTEMP AND
+            P1B_HAVE_REALPATH AND P1B_HAVE_STAT AND P1B_HAVE_DIRNAME AND P1B_HAVE_BASENAME)
+            set(P1B_SPIKES_POSIX_AVAILABLE ON)
+        endif()
+    endif()
+    if(P1B_SPIKES_POSIX_AVAILABLE)
+        set(P1B_SPIKES_ENABLED ON)
+    else()
+        message(STATUS "ENABLE_P1B_SPIKES requested, but P1b spikes require PLATFORM=cli on Apple/POSIX with fork/kill/waitpid/mkdtemp/stat/realpath/dirname/basename; skipping spike sources and tests")
+    endif()
+endif()
+if(P1B_SPIKES_ENABLED)
+    add_compile_definitions(ENABLE_P1B_SPIKES=1)
+else()
+    add_compile_definitions(ENABLE_P1B_SPIKES=0)
+endif()
 # Noop renderer is exclusive to the noop desktop backend (no window, no GL).
 # Auto-enable for BACKEND=noop and reject otherwise.
 if(BACKEND STREQUAL "noop")
@@ -278,10 +312,12 @@ else()
 endif()
 
 target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/src)
-# spike_graph.c lives in a subdirectory outside the flat src/*.c glob; the
-# donor-slice boundary dump in loop.c links against it. Non-cli ports remove
-# loop.c, so this never reaches them.
-target_sources(butterscotch PRIVATE src/snapshot/spike_graph.c)
+# Phase-0 spike translation units live outside the flat src/*.c glob. They are
+# deliberately absent from the production default build; P1B_SPIKES_ENABLED is
+# true only for explicit Apple/POSIX cli spike configures.
+if(P1B_SPIKES_ENABLED)
+    target_sources(butterscotch PRIVATE src/snapshot/spike_graph.c src/snapshot/spike_cli.c)
+endif()
 if(ENABLE_PHYSICS)
     file(GLOB BOX2D_SOURCES CONFIGURE_DEPENDS vendor/box2d/src/*.c)
     list(REMOVE_ITEM BOX2D_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/box2d/src/timer.c")
@@ -1088,6 +1124,7 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME restore_file_state COMMAND test_restore_file_state)
 
+if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph
         tests/test_spike_graph.c
         src/snapshot/spike_graph.c
@@ -1112,10 +1149,11 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME spike_graph COMMAND test_spike_graph)
 
-    # P1b Phase 0 Task 2 donor-slice spike harness. Spawns the Release engine
-    # binary (engine/build/butterscotch, built outside this tree by
-    # tools/build_engine.sh) as a child process replaying the mid-battle corpus
-    # route, then verifies the dumped graph bytes in-process. Paths are baked
+    # P1b Phase 0 Task 2 donor-slice spike harness. Spawns the butterscotch
+    # binary from this same spike-enabled build as a child process replaying the
+    # mid-battle corpus route, then verifies the dumped graph bytes in-process.
+    # The production default binary intentionally cannot do this: it has no
+    # spike CLI flags. Paths are baked
     # at configure time because the donor/corpus/output roots live in the
     # Annotated superproject one level above the engine submodule.
     get_filename_component(SPIKE_DONOR_DIR "${CMAKE_SOURCE_DIR}/../original" REALPATH)
@@ -1148,7 +1186,7 @@ if(PLATFORM STREQUAL "cli")
         ${CMAKE_SOURCE_DIR}/vendor/stb/ds
     )
     target_compile_definitions(test_spike_donor_slice PRIVATE
-        SPIKE_ENGINE_BIN="${CMAKE_SOURCE_DIR}/build/butterscotch"
+        SPIKE_ENGINE_BIN="$<TARGET_FILE:butterscotch>"
         SPIKE_DONOR_DIR="${SPIKE_DONOR_DIR}"
         SPIKE_INPUTS="${SPIKE_INPUTS}"
         SPIKE_TIMELOG="${SPIKE_TIMELOG}"
@@ -1161,7 +1199,24 @@ if(PLATFORM STREQUAL "cli")
     if(NOT MSVC)
         target_link_libraries(test_spike_donor_slice PRIVATE m)
     endif()
-    add_test(NAME spike_donor_slice COMMAND test_spike_donor_slice)
+    set(P1B_SPIKE_DONOR_FIXTURES_PRESENT TRUE)
+    foreach(P1B_SPIKE_FIXTURE IN ITEMS
+        "${SPIKE_DONOR_DIR}/data.win"
+        "${SPIKE_INPUTS}"
+        "${SPIKE_TIMELOG}"
+    )
+        if(NOT EXISTS "${P1B_SPIKE_FIXTURE}")
+            set(P1B_SPIKE_DONOR_FIXTURES_PRESENT FALSE)
+        endif()
+    endforeach()
+    if(P1B_SPIKE_DONOR_FIXTURES_PRESENT)
+        add_test(NAME spike_donor_slice COMMAND test_spike_donor_slice)
+    else()
+        add_test(NAME spike_donor_slice
+            COMMAND ${CMAKE_COMMAND} -E echo "SKIP: spike_donor_slice requires donor data.win and mid-battle corpus fixtures")
+        set_tests_properties(spike_donor_slice PROPERTIES
+            SKIP_REGULAR_EXPRESSION "^SKIP:")
+    endif()
 
     # P1b Phase 0 Task 3 lifecycle spike harness: 10k install/teardown
     # iterations over a synthetic-but-real-typed runner state population.
@@ -1242,4 +1297,5 @@ if(PLATFORM STREQUAL "cli")
         endif()
         add_test(NAME spike_surface_pixels COMMAND test_spike_surface_pixels)
     endif()
+endif()
 endif()

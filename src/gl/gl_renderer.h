@@ -84,6 +84,7 @@ typedef struct GLModernRenderer {
     GLShaderUniform* uTexture;
 } GLModernRenderer;
 
+#if ENABLE_P1B_SPIKES
 // Logical surface-table slot shape serialized by the save-state surface spike.
 // width/height > 0 describe a live surface; width == height == 0 is a tombstone.
 // Native FBO/texture/depth-buffer handles are deliberately absent: restore always
@@ -98,6 +99,7 @@ typedef struct {
 // surfaceDepth in sync. applicationSurfaceId remains the runner's logical id and is
 // not rewritten. Normal gameplay never calls this helper.
 bool GLRenderer_spikeRestoreSurfaceTable(Renderer* renderer, const GLSpikeSurfaceRestoreSlot* slots, uint32_t count);
+#endif
 
 bool GLRenderer_ensureTextureLoaded(GLRenderer* gl, uint32_t pageId);
 Renderer* GLRenderer_create(void);
