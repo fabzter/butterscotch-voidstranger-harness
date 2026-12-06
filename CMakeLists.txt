@@ -409,21 +409,31 @@ target_compile_options(bzip2 PRIVATE -w)
 #  - miniz.h's MZ_FORCEINLINE for _MSC_VER, changed from __forceinline to __inline
 #    because the zlib-compat layer writes "static MZ_FORCEINLINE" and older MSVC C
 #    rejects "static __forceinline".
-target_sources(butterscotch PRIVATE
+# P1b extracts miniz into a real static target so both the engine and the
+# dependency-free VSSNAP container layer can link the same objects without
+# duplicating deflate symbols.
+add_library(butterscotch_miniz STATIC
     vendor/miniz/miniz.c
     vendor/miniz/miniz_tdef.c
     vendor/miniz/miniz_tinfl.c
 )
-target_include_directories(butterscotch SYSTEM PUBLIC vendor/miniz)
-target_compile_definitions(butterscotch PRIVATE MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
+target_include_directories(butterscotch_miniz SYSTEM PUBLIC vendor/miniz)
+target_compile_definitions(butterscotch_miniz PUBLIC MINIZ_NO_ARCHIVE_APIS MINIZ_NO_STDIO)
 if(NOT MSVC)
-    set_source_files_properties(
-        vendor/miniz/miniz.c
-        vendor/miniz/miniz_tdef.c
-        vendor/miniz/miniz_tinfl.c
-        PROPERTIES COMPILE_OPTIONS "-w"
-    )
+    target_compile_options(butterscotch_miniz PRIVATE -w)
 endif()
+
+# Layer-1 VSSNAP container codec. This target is deliberately dependency-free
+# apart from butterscotch_miniz: no engine runtime, SDL, GL, audio, or platform
+# objects. Keep the source list explicit so spike/host-only files cannot leak in
+# through the flat engine glob.
+add_library(butterscotch_vssnap STATIC
+    src/snapshot/sha256.c
+    src/snapshot/vssnap.c
+)
+target_include_directories(butterscotch_vssnap PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
+target_link_libraries(butterscotch PRIVATE butterscotch_vssnap butterscotch_miniz)
 
 # Video playback source
 if(BUTTERSCOTCH_FFMPEG)
@@ -1124,6 +1134,12 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_restore_file_state PRIVATE m)
     endif()
     add_test(NAME restore_file_state COMMAND test_restore_file_state)
+
+    add_executable(test_vssnap_container
+        tests/test_vssnap_container.c
+    )
+    target_link_libraries(test_vssnap_container PRIVATE butterscotch_vssnap)
+    add_test(NAME vssnap_container COMMAND test_vssnap_container)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph

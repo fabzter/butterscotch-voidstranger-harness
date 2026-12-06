@@ -53,6 +53,11 @@ typedef struct {
     // If true, AUDO objects will be loaded on demand via DataWin_loadAudoIfNeeded.
     bool lazyLoadAudio;
 
+    // If true, cache the SHA-256 of the complete data.win in the parsed DataWin.
+    // Per-chunk loading streams the file once in 128 KiB blocks and rewinds before
+    // parsing; in-memory/mapped loading hashes the already-resident bytes directly.
+    bool computeSha256;
+
     // When lazyLoadRooms is true, this list indicates which rooms should be loaded during load time instead of demand. They will also not be freed.
     StringBooleanEntry* eagerlyLoadedRooms;
 
@@ -944,6 +949,8 @@ struct DataWin {
     FILE* lazyLoadFile;
     uint8_t* mappedFile;
     size_t fileSize; // cached size of the DataWin, captured at parse time. Used for platforms where fseek(SEEK_END)+ftell is unreliable due to buffering (like the PlayStation 2).
+    bool hasSha256; // true when DataWinParserOptions.computeSha256 requested hashing at parse time
+    uint8_t sha256[32]; // SHA-256 of the complete donor data.win bytes when hasSha256 is true
     bool lazyLoadRooms; // mirrors the parser option so Runner can branch without re-reading options
     bool lazyLoadTextures; // ditto, but with TXTR pages
     bool lazyLoadAudio; // ditto, but with AUDO entries

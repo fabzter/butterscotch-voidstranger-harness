@@ -1372,6 +1372,9 @@ int loop(CommandLineArgs args, const char *argv0) {
         options.lazyLoadTextures = args.lazyTextures;
         options.lazyLoadAudio = args.lazyAudio;
         options.eagerlyLoadedRooms = args.eagerRooms;
+        // The semantic-snapshot donor identity is the main data.win hash only.
+        // Audiogroup DataWin_parse calls deliberately keep computeSha256 false.
+        options.computeSha256 = true;
         DataWin* dataWin = DataWin_parse(currentDataWinPath, options);
 
         Gen8* gen8 = &dataWin->gen8;

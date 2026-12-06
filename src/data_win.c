@@ -1,5 +1,6 @@
 #include "data_win.h"
 #include "binary_reader.h"
+#include "snapshot/sha256.h"
 
 #include <stdbool.h>
 #include "stdio_compat.h"
@@ -2864,6 +2865,43 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
         }
         BinaryReader_setBuffer(&reader, wholeFileData, 0, (size_t) fileSize);
         dw->mappedFile = wholeFileData;
+    }
+
+    if (options.computeSha256) {
+        if (wholeFileData != nullptr) {
+            sha256(wholeFileData, fileSize, dw->sha256);
+        } else {
+            // Per-chunk parsing uses FILE* reads whose positions move with every
+            // chunk. Hash the donor once up front in bounded 128 KiB reads, then
+            // rewind so the parser sees exactly the same byte stream as before.
+            if (fseek(file, 0, SEEK_SET) != 0) {
+                logError("Failed to seek data.win before SHA-256 streaming\n");
+                fclose(file);
+                exit(1);
+            }
+            Sha256 hash;
+            sha256_init(&hash);
+            uint8_t hashBuffer[128 * 1024];
+            size_t remaining = fileSize;
+            while (remaining > 0) {
+                size_t wanted = remaining < sizeof(hashBuffer) ? remaining : sizeof(hashBuffer);
+                size_t read = fread(hashBuffer, 1, wanted, file);
+                if (read != wanted) {
+                    logError("Failed to stream data.win for SHA-256: expected %zu bytes, got %zu\n", wanted, read);
+                    fclose(file);
+                    exit(1);
+                }
+                sha256_update(&hash, hashBuffer, read);
+                remaining -= read;
+            }
+            if (fseek(file, 0, SEEK_SET) != 0) {
+                logError("Failed to rewind data.win after SHA-256 streaming\n");
+                fclose(file);
+                exit(1);
+            }
+            sha256_final(&hash, dw->sha256);
+        }
+        dw->hasSha256 = true;
     }
 
     // Validate FORM header
