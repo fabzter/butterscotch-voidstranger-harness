@@ -430,6 +430,7 @@ endif()
 add_library(butterscotch_vssnap STATIC
     src/snapshot/sha256.c
     src/snapshot/vssnap.c
+    src/snapshot/vssnap_chunks.c
 )
 target_include_directories(butterscotch_vssnap PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
@@ -441,6 +442,12 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/graph_encode.c
     src/snapshot/graph_decode.c
     src/snapshot/capture_runner.c
+    src/snapshot/capture_pools.c
+    src/snapshot/capture_file.c
+    src/snapshot/capture_time.c
+    src/snapshot/capture_input.c
+    src/snapshot/capture_layers.c
+    src/snapshot/capture_vspc.c
 )
 target_include_directories(butterscotch_snapshot_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
@@ -1188,6 +1195,8 @@ if(PLATFORM STREQUAL "cli")
         src/log.c
         src/stb_ds.c
         src/gettime.c
+        src/runner_time.c
+        src/d3d_state.c
     )
     target_include_directories(p1b_test_engine_model PUBLIC
         ${CMAKE_SOURCE_DIR}/src
@@ -1228,6 +1237,22 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_capture_instances PRIVATE m)
     endif()
     add_test(NAME capture_instances COMMAND test_capture_instances)
+
+    add_executable(test_capture_pools
+        tests/test_capture_pools.c
+    )
+    target_include_directories(test_capture_pools PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_link_libraries(test_capture_pools PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_capture_pools PRIVATE m)
+    endif()
+    add_test(NAME capture_pools COMMAND test_capture_pools)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph

@@ -39,6 +39,7 @@
 #include "base64.h"
 #include "gettime.h"
 #include "miniz.h"
+#include "d3d_state.h"
 
 // Host time is intentionally funneled through Runner's time channel. With no
 // time playback this is the ordinary epoch clock; during replay it is the
@@ -17654,6 +17655,7 @@ static RValue builtin_layer_sprite_create(VMContext* ctx, RValue* args, MAYBE_UN
     if (runtimeLayer == nullptr) return RValue_makeReal(-1.0);
 
     RuntimeSpriteElement* spr = (RuntimeSpriteElement *)safeMalloc(sizeof(RuntimeSpriteElement));
+    spr->name = nullptr;
     spr->spriteIndex = spriteIndex;
     spr->x = x;
     spr->y = y;
@@ -24149,27 +24151,8 @@ static RValue builtin_video_get_position(VMContext* ctx, RValue* args, MAYBE_UNU
 
 // ===[ Legacy Unlit 3D ]===
 
-// Models retain primitive boundaries: strips and fans cannot be concatenated.
-// Normal-bearing vertex APIs accept normals but deliberately render unlit.
-typedef struct {
-    float x, y, z, u, v, alpha;
-    uint32_t colour;
-} D3DVertex;
-
-typedef struct {
-    int32_t kind;
-    D3DVertex* vertices;
-} D3DPrimitive;
-
-typedef struct {
-    bool freed, recording;
-    D3DPrimitive* primitives;
-} D3DModel;
-
-typedef struct D3DState {
-    bool mode, hidden, write, cull, perspective;
-    D3DModel* models;
-} D3DState;
+// D3D vertex/model/state typedefs live in d3d_state.h so snapshot capture can
+// link its nontrivial-state predicate without the whole vm_builtins closure.
 
 typedef enum {
     D3D_TRANSFORM_TRANSLATION,

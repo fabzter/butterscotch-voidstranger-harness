@@ -1,0 +1,1781 @@
+#include "snapshot/vssnap_wire.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Strict UTF-8 validator copied intentionally into the dependency-free wire
+ * layer. Wire strings are counted byte strings: no terminator is serialized
+ * and embedded NUL bytes are malformed.
+ */
+static bool chunk_valid_utf8(const uint8_t* bytes, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = bytes[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t need = 0;
+        uint32_t codepoint = 0;
+        if ((c & 0xe0) == 0xc0) {
+            need = 1;
+            codepoint = c & 0x1f;
+            if (codepoint == 0) return false;
+        } else if ((c & 0xf0) == 0xe0) {
+            need = 2;
+            codepoint = c & 0x0f;
+        } else if ((c & 0xf8) == 0xf0) {
+            need = 3;
+            codepoint = c & 0x07;
+            if (codepoint > 4) return false;
+        } else {
+            return false;
+        }
+        if (i + need >= len) return false;
+        for (size_t j = 1; j <= need; j++) {
+            uint8_t cc = bytes[i + j];
+            if ((cc & 0xc0) != 0x80) return false;
+            codepoint = (codepoint << 6) | (uint32_t)(cc & 0x3f);
+        }
+        if ((need == 1 && codepoint < 0x80) ||
+            (need == 2 && codepoint < 0x800) ||
+            (need == 3 && codepoint < 0x10000) ||
+            codepoint > 0x10ffff ||
+            (codepoint >= 0xd800 && codepoint <= 0xdfff)) return false;
+        i += need + 1;
+    }
+    return true;
+}
+
+static bool chunk_bool(uint8_t value) {
+    return value <= 1;
+}
+
+static bool chunk_finite_f64(double value) {
+    return isfinite(value) != 0;
+}
+
+static bool chunk_write_i32(VssnapWireWriter* writer, int32_t value) {
+    return vssnap_wire_write_u32(writer, (uint32_t)value);
+}
+
+static bool chunk_write_counted_bytes(VssnapWireWriter* writer, const void* bytes, uint32_t length) {
+    return vssnap_wire_write_u32(writer, length) &&
+        vssnap_wire_write_bytes(writer, bytes, length);
+}
+
+typedef struct {
+    VssnapWireReader reader;
+    uint64_t memoryBytes;
+    uint64_t memoryLimit;
+} ChunkDecodeCtx;
+
+static void chunk_decode_init(ChunkDecodeCtx* ctx, const uint8_t* bytes, size_t len, uint64_t memoryLimit) {
+    memset(ctx, 0, sizeof(*ctx));
+    vssnap_wire_reader_init(&ctx->reader, bytes, len);
+    ctx->memoryLimit = memoryLimit;
+}
+
+static bool chunk_account(ChunkDecodeCtx* ctx, uint64_t bytes) {
+    if (bytes > ctx->memoryLimit || ctx->memoryBytes > ctx->memoryLimit - bytes) {
+        ctx->reader.error = true;
+        return false;
+    }
+    ctx->memoryBytes += bytes;
+    return true;
+}
+
+static bool chunk_account_units(ChunkDecodeCtx* ctx, uint64_t count, uint64_t unitCost) {
+    if (unitCost != 0 && count > UINT64_MAX / unitCost) {
+        ctx->reader.error = true;
+        return false;
+    }
+    return chunk_account(ctx, count * unitCost);
+}
+
+static void* chunk_calloc(ChunkDecodeCtx* ctx, size_t count, size_t size) {
+    if (count == 0 || size == 0) return NULL;
+    if (count > SIZE_MAX / size || !chunk_account(ctx, (uint64_t)count * (uint64_t)size)) return NULL;
+    void* out = calloc(count, size);
+    if (out == NULL) ctx->reader.error = true;
+    return out;
+}
+
+static bool chunk_read_counted_string(ChunkDecodeCtx* ctx, char** outBytes, uint32_t* outLen) {
+    uint32_t length = 0;
+    if (!vssnap_wire_read_u32(&ctx->reader, &length)) return false;
+    if (!chunk_account(ctx, (uint64_t)length + 1u)) return false;
+    char* bytes = (char*)calloc((size_t)length + 1u, 1);
+    if (bytes == NULL) {
+        ctx->reader.error = true;
+        return false;
+    }
+    if (!vssnap_wire_read_bytes(&ctx->reader, bytes, length)) {
+        free(bytes);
+        return false;
+    }
+    if (memchr(bytes, 0, length) != NULL || !chunk_valid_utf8((const uint8_t*)bytes, length)) {
+        free(bytes);
+        ctx->reader.error = true;
+        return false;
+    }
+    *outBytes = bytes;
+    *outLen = length;
+    return true;
+}
+
+static bool chunk_string_shape(const char* bytes, uint32_t length, bool nullable) {
+    if (length == 0) return nullable || bytes == NULL || bytes[0] == '\0';
+    if (bytes == NULL) return false;
+    if (memchr(bytes, 0, length) != NULL) return false;
+    return chunk_valid_utf8((const uint8_t*)bytes, length);
+}
+
+static bool chunk_write_u8_array(VssnapWireWriter* writer, const uint8_t* values, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!vssnap_wire_write_u8(writer, values[i])) return false;
+    }
+    return true;
+}
+
+static bool chunk_read_u8_array(VssnapWireReader* reader, uint8_t* values, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!vssnap_wire_read_u8(reader, &values[i])) return false;
+    }
+    return true;
+}
+
+static bool chunk_u8_array_bool_shape(const uint8_t* values, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (!chunk_bool(values[i])) return false;
+    }
+    return true;
+}
+
+/* ===[ DSCR codec ]=== */
+
+static bool dscr_validate_rvalue_slot(const VssnapDscrRValuePoolSlot* slot, const char* field,
+                                      const char** outReason) {
+    if (!chunk_bool(slot->freed)) {
+        *outReason = field;
+        return false;
+    }
+    if (slot->itemCount > VSSNAP_DSCR_MAX_POOL_SLOTS) {
+        *outReason = field;
+        return false;
+    }
+    if (slot->freed) {
+        if (slot->itemCount != 0 || slot->items != NULL) {
+            *outReason = field;
+            return false;
+        }
+    } else if (slot->itemCount != 0 && slot->items == NULL) {
+        *outReason = field;
+        return false;
+    }
+    return true;
+}
+
+const char* vssnap_dscr_validate_wire_shape(const VssnapDscr* dscr) {
+    if (dscr == NULL) return "DSCR object is null";
+    const uint32_t counts[8] = {
+        dscr->dsListCount, dscr->dsQueueCount, dscr->dsStackCount, dscr->dsPriorityCount,
+        dscr->dsGridCount, dscr->dsMapCount, dscr->bufferCount, dscr->mpGridCount
+    };
+    for (size_t i = 0; i < 8; i++) {
+        if (counts[i] > VSSNAP_DSCR_MAX_POOL_SLOTS) return "pool count exceeds DSCR slot limit";
+    }
+    if ((dscr->dsListCount != 0) != (dscr->dsLists != NULL)) return "dsLists count/pointer mismatch";
+    if ((dscr->dsQueueCount != 0) != (dscr->dsQueues != NULL)) return "dsQueues count/pointer mismatch";
+    if ((dscr->dsStackCount != 0) != (dscr->dsStacks != NULL)) return "dsStacks count/pointer mismatch";
+    if ((dscr->dsPriorityCount != 0) != (dscr->dsPriorities != NULL)) return "dsPriorities count/pointer mismatch";
+    if ((dscr->dsGridCount != 0) != (dscr->dsGrids != NULL)) return "dsGrids count/pointer mismatch";
+    if ((dscr->dsMapCount != 0) != (dscr->dsMaps != NULL)) return "dsMaps count/pointer mismatch";
+    if ((dscr->bufferCount != 0) != (dscr->buffers != NULL)) return "buffers count/pointer mismatch";
+    if ((dscr->mpGridCount != 0) != (dscr->mpGrids != NULL)) return "mpGrids count/pointer mismatch";
+
+    const char* reason = NULL;
+    for (uint32_t i = 0; i < dscr->dsListCount; i++) {
+        if (!dscr_validate_rvalue_slot(&dscr->dsLists[i], "dsLists slot shape", &reason)) return reason;
+    }
+    for (uint32_t i = 0; i < dscr->dsQueueCount; i++) {
+        if (!dscr_validate_rvalue_slot(&dscr->dsQueues[i], "dsQueues slot shape", &reason)) return reason;
+    }
+    for (uint32_t i = 0; i < dscr->dsStackCount; i++) {
+        if (!dscr_validate_rvalue_slot(&dscr->dsStacks[i], "dsStacks slot shape", &reason)) return reason;
+    }
+    for (uint32_t i = 0; i < dscr->dsPriorityCount; i++) {
+        const VssnapDscrDsPrioritySlot* slot = &dscr->dsPriorities[i];
+        if (!chunk_bool(slot->freed)) return "dsPriorities.freed is not a bool";
+        if (slot->freed) {
+            if (slot->itemCount != 0 || slot->items != NULL) return "freed dsPriorities slot carries payload";
+        } else if (slot->itemCount != 0 && slot->items == NULL) {
+            return "dsPriorities itemCount/pointer mismatch";
+        }
+    }
+    for (uint32_t i = 0; i < dscr->dsGridCount; i++) {
+        const VssnapDscrDsGridSlot* slot = &dscr->dsGrids[i];
+        if (!chunk_bool(slot->freed)) return "dsGrids.freed is not a bool";
+        if (slot->freed) {
+            if (slot->width != 0 || slot->height != 0 || slot->cellCount != 0 || slot->cells != NULL)
+                return "freed dsGrids slot carries dimensions or cells";
+        } else {
+            if (slot->width <= 0 || slot->height <= 0) return "live dsGrids dimensions are not positive";
+            uint64_t expected = (uint64_t)(uint32_t)slot->width * (uint64_t)(uint32_t)slot->height;
+            if (slot->cellCount != expected || slot->cells == NULL) return "dsGrids cellCount does not equal width*height";
+        }
+    }
+    for (uint32_t i = 0; i < dscr->dsMapCount; i++) {
+        const VssnapDscrDsMapSlot* slot = &dscr->dsMaps[i];
+        if (slot->entryCount != 0 && slot->entries == NULL) return "dsMaps entryCount/pointer mismatch";
+        for (uint32_t j = 0; j < slot->entryCount; j++) {
+            const VssnapDscrDsMapEntry* entry = &slot->entries[j];
+            if (!chunk_string_shape(entry->key, entry->keyLength, false)) return "dsMaps key is not valid counted UTF-8";
+            for (uint32_t k = 0; k < j; k++) {
+                const VssnapDscrDsMapEntry* prior = &slot->entries[k];
+                if (prior->keyLength == entry->keyLength &&
+                    (entry->keyLength == 0 || memcmp(prior->key, entry->key, entry->keyLength) == 0))
+                    return "duplicate ds_map key";
+            }
+        }
+    }
+    for (uint32_t i = 0; i < dscr->bufferCount; i++) {
+        const VssnapDscrBufferSlot* slot = &dscr->buffers[i];
+        if (!chunk_bool(slot->isValid)) return "buffers.isValid is not a bool";
+        if (slot->type < 0 || slot->type > 3) return "buffer type outside 0..3";
+        if (slot->size <= 0) return "buffer size is not positive";
+        if (slot->position < 0 || slot->position > slot->size) return "buffer position outside 0..size";
+        if (slot->usedSize < 0 || slot->usedSize > slot->size) return "buffer usedSize outside 0..size";
+        if (slot->alignment <= 0) return "buffer alignment is not positive";
+        if (slot->isValid) {
+            if (slot->byteLength != (uint64_t)(uint32_t)slot->size || slot->bytes == NULL)
+                return "valid buffer does not carry exactly size bytes";
+        } else if (slot->byteLength != 0 || slot->bytes != NULL) {
+            return "tombstone buffer carries byte payload";
+        }
+    }
+    for (uint32_t i = 0; i < dscr->mpGridCount; i++) {
+        const VssnapDscrMpGridSlot* slot = &dscr->mpGrids[i];
+        if (!chunk_bool(slot->inUse)) return "mpGrids.inUse is not a bool";
+        if (!chunk_finite_f64(slot->left) || !chunk_finite_f64(slot->top) ||
+            !chunk_finite_f64(slot->cellWidth) || !chunk_finite_f64(slot->cellHeight))
+            return "mpGrids scalar is not finite";
+        if (slot->inUse && (slot->hcells <= 0 || slot->vcells <= 0)) return "live mpGrids dimensions are not positive";
+        if (!slot->inUse && (slot->hcells < 0 || slot->vcells < 0)) return "tombstone mpGrids dimensions are negative";
+        uint64_t expected = (uint64_t)(uint32_t)slot->hcells * (uint64_t)(uint32_t)slot->vcells;
+        if (slot->inUse) {
+            if (slot->cellCount != expected || slot->cells == NULL) return "mpGrids cellCount does not equal hcells*vcells";
+            for (uint64_t c = 0; c < slot->cellCount; c++) {
+                if (slot->cells[c] > 1) return "mpGrids cell is not 0/1";
+            }
+        } else if (slot->cellCount != 0 || slot->cells != NULL) {
+            return "tombstone mpGrids slot carries cells";
+        }
+    }
+    return NULL;
+}
+
+static bool dscr_write_rvalue_slots(VssnapWireWriter* writer, const VssnapDscrRValuePoolSlot* slots, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (!vssnap_wire_write_u8(writer, slots[i].freed) ||
+            !vssnap_wire_write_u32(writer, slots[i].itemCount)) return false;
+        for (uint32_t j = 0; j < slots[i].itemCount; j++) {
+            if (!vssnap_wire_write_rvalue(writer, &slots[i].items[j])) return false;
+        }
+    }
+    return true;
+}
+
+bool vssnap_dscr_encode_wire(const VssnapDscr* dscr, VssnapWireWriter* writer) {
+    if (dscr == NULL || writer == NULL || writer->error || vssnap_dscr_validate_wire_shape(dscr) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_u32(writer, dscr->dsListCount) ||
+        !vssnap_wire_write_u32(writer, dscr->dsQueueCount) ||
+        !vssnap_wire_write_u32(writer, dscr->dsStackCount) ||
+        !vssnap_wire_write_u32(writer, dscr->dsPriorityCount) ||
+        !vssnap_wire_write_u32(writer, dscr->dsGridCount) ||
+        !vssnap_wire_write_u32(writer, dscr->dsMapCount) ||
+        !vssnap_wire_write_u32(writer, dscr->bufferCount) ||
+        !vssnap_wire_write_u32(writer, dscr->mpGridCount) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+
+    if (!dscr_write_rvalue_slots(writer, dscr->dsLists, dscr->dsListCount) ||
+        !dscr_write_rvalue_slots(writer, dscr->dsQueues, dscr->dsQueueCount) ||
+        !dscr_write_rvalue_slots(writer, dscr->dsStacks, dscr->dsStackCount)) return false;
+
+    for (uint32_t i = 0; i < dscr->dsPriorityCount; i++) {
+        const VssnapDscrDsPrioritySlot* slot = &dscr->dsPriorities[i];
+        if (!vssnap_wire_write_u8(writer, slot->freed) ||
+            !vssnap_wire_write_u32(writer, slot->itemCount)) return false;
+        for (uint32_t j = 0; j < slot->itemCount; j++) {
+            if (!vssnap_wire_write_f64(writer, slot->items[j].depth) ||
+                !vssnap_wire_write_rvalue(writer, &slot->items[j].item)) return false;
+        }
+    }
+    for (uint32_t i = 0; i < dscr->dsGridCount; i++) {
+        const VssnapDscrDsGridSlot* slot = &dscr->dsGrids[i];
+        if (!vssnap_wire_write_u8(writer, slot->freed) ||
+            !chunk_write_i32(writer, slot->width) ||
+            !chunk_write_i32(writer, slot->height) ||
+            !vssnap_wire_write_u64(writer, slot->cellCount)) return false;
+        for (uint64_t j = 0; j < slot->cellCount; j++) {
+            if (!vssnap_wire_write_rvalue(writer, &slot->cells[j])) return false;
+        }
+    }
+    for (uint32_t i = 0; i < dscr->dsMapCount; i++) {
+        const VssnapDscrDsMapSlot* slot = &dscr->dsMaps[i];
+        if (!vssnap_wire_write_u32(writer, slot->entryCount)) return false;
+        for (uint32_t j = 0; j < slot->entryCount; j++) {
+            const VssnapDscrDsMapEntry* entry = &slot->entries[j];
+            if (!chunk_write_counted_bytes(writer, entry->key, entry->keyLength) ||
+                !vssnap_wire_write_rvalue(writer, &entry->value)) return false;
+        }
+    }
+    for (uint32_t i = 0; i < dscr->bufferCount; i++) {
+        const VssnapDscrBufferSlot* slot = &dscr->buffers[i];
+        if (!vssnap_wire_write_u8(writer, slot->isValid) ||
+            !chunk_write_i32(writer, slot->size) ||
+            !chunk_write_i32(writer, slot->position) ||
+            !chunk_write_i32(writer, slot->usedSize) ||
+            !chunk_write_i32(writer, slot->alignment) ||
+            !chunk_write_i32(writer, slot->type) ||
+            !vssnap_wire_write_u64(writer, slot->byteLength) ||
+            !vssnap_wire_write_bytes(writer, slot->bytes, (size_t)slot->byteLength)) return false;
+    }
+    for (uint32_t i = 0; i < dscr->mpGridCount; i++) {
+        const VssnapDscrMpGridSlot* slot = &dscr->mpGrids[i];
+        if (!vssnap_wire_write_u8(writer, slot->inUse) ||
+            !vssnap_wire_write_f64(writer, slot->left) ||
+            !vssnap_wire_write_f64(writer, slot->top) ||
+            !chunk_write_i32(writer, slot->hcells) ||
+            !chunk_write_i32(writer, slot->vcells) ||
+            !vssnap_wire_write_f64(writer, slot->cellWidth) ||
+            !vssnap_wire_write_f64(writer, slot->cellHeight) ||
+            !vssnap_wire_write_u64(writer, slot->cellCount) ||
+            !vssnap_wire_write_bytes(writer, slot->cells, (size_t)slot->cellCount)) return false;
+    }
+    return !writer->error;
+}
+
+void vssnap_dscr_free(VssnapDscr* dscr) {
+    if (dscr == NULL) return;
+    if (dscr->dsLists != NULL) {
+        for (uint32_t i = 0; i < dscr->dsListCount; i++) free(dscr->dsLists[i].items);
+        free(dscr->dsLists);
+    }
+    if (dscr->dsQueues != NULL) {
+        for (uint32_t i = 0; i < dscr->dsQueueCount; i++) free(dscr->dsQueues[i].items);
+        free(dscr->dsQueues);
+    }
+    if (dscr->dsStacks != NULL) {
+        for (uint32_t i = 0; i < dscr->dsStackCount; i++) free(dscr->dsStacks[i].items);
+        free(dscr->dsStacks);
+    }
+    if (dscr->dsPriorities != NULL) {
+        for (uint32_t i = 0; i < dscr->dsPriorityCount; i++) free(dscr->dsPriorities[i].items);
+        free(dscr->dsPriorities);
+    }
+    if (dscr->dsGrids != NULL) {
+        for (uint32_t i = 0; i < dscr->dsGridCount; i++) free(dscr->dsGrids[i].cells);
+        free(dscr->dsGrids);
+    }
+    if (dscr->dsMaps != NULL) {
+        for (uint32_t i = 0; i < dscr->dsMapCount; i++) {
+            if (dscr->dsMaps[i].entries != NULL) {
+                for (uint32_t j = 0; j < dscr->dsMaps[i].entryCount; j++) free(dscr->dsMaps[i].entries[j].key);
+                free(dscr->dsMaps[i].entries);
+            }
+        }
+        free(dscr->dsMaps);
+    }
+    if (dscr->buffers != NULL) {
+        for (uint32_t i = 0; i < dscr->bufferCount; i++) free(dscr->buffers[i].bytes);
+        free(dscr->buffers);
+    }
+    if (dscr->mpGrids != NULL) {
+        for (uint32_t i = 0; i < dscr->mpGridCount; i++) free(dscr->mpGrids[i].cells);
+        free(dscr->mpGrids);
+    }
+    free(dscr);
+}
+
+static bool dscr_read_rvalue_slots(ChunkDecodeCtx* ctx, VssnapDscrRValuePoolSlot* slots, uint32_t count) {
+    if (!chunk_account_units(ctx, count, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES)) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!vssnap_wire_read_u8(&ctx->reader, &slots[i].freed) ||
+            !vssnap_wire_read_u32(&ctx->reader, &slots[i].itemCount)) return false;
+        if (!chunk_account_units(ctx, slots[i].itemCount, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES)) return false;
+        if (slots[i].itemCount != 0) {
+            slots[i].items = (VssnapWireRValue*)chunk_calloc(ctx, slots[i].itemCount, sizeof(VssnapWireRValue));
+            if (slots[i].items == NULL) return false;
+            for (uint32_t j = 0; j < slots[i].itemCount; j++) {
+                if (!vssnap_wire_read_rvalue(&ctx->reader, &slots[i].items[j])) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool dscr_duplicate_key_seen(const VssnapDscrDsMapSlot* slot, uint32_t index) {
+    const VssnapDscrDsMapEntry* entry = &slot->entries[index];
+    for (uint32_t i = 0; i < index; i++) {
+        const VssnapDscrDsMapEntry* prior = &slot->entries[i];
+        if (prior->keyLength == entry->keyLength &&
+            (entry->keyLength == 0 || memcmp(prior->key, entry->key, entry->keyLength) == 0)) return true;
+    }
+    return false;
+}
+
+bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outDscr) {
+    if (outDscr == NULL) return false;
+    *outDscr = NULL;
+    ChunkDecodeCtx ctx;
+    chunk_decode_init(&ctx, bytes, len, VSSNAP_DSCR_MAX_DECODE_MEMORY_BYTES);
+    VssnapDscr* dscr = (VssnapDscr*)chunk_calloc(&ctx, 1, sizeof(VssnapDscr));
+    if (dscr == NULL) return false;
+    bool ok = vssnap_wire_read_u32(&ctx.reader, &dscr->dsListCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->dsQueueCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->dsStackCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->dsPriorityCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->dsGridCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->dsMapCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->bufferCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &dscr->mpGridCount);
+    uint32_t reserved0 = UINT32_MAX;
+    ok = ok && vssnap_wire_read_u32(&ctx.reader, &reserved0) && reserved0 == 0;
+    if (ok) {
+        const uint32_t counts[8] = {
+            dscr->dsListCount, dscr->dsQueueCount, dscr->dsStackCount, dscr->dsPriorityCount,
+            dscr->dsGridCount, dscr->dsMapCount, dscr->bufferCount, dscr->mpGridCount
+        };
+        for (size_t i = 0; i < 8 && ok; i++) {
+            if (counts[i] > VSSNAP_DSCR_MAX_POOL_SLOTS) ok = false;
+        }
+    }
+    if (ok) {
+        uint64_t slots = (uint64_t)dscr->dsListCount + dscr->dsQueueCount + dscr->dsStackCount +
+            dscr->dsPriorityCount + dscr->dsGridCount + dscr->dsMapCount + dscr->bufferCount + dscr->mpGridCount;
+        ok = chunk_account_units(&ctx, slots, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES);
+    }
+    if (ok && dscr->dsListCount != 0) {
+        dscr->dsLists = (VssnapDscrRValuePoolSlot*)chunk_calloc(&ctx, dscr->dsListCount, sizeof(*dscr->dsLists));
+        ok = dscr->dsLists != NULL;
+    }
+    if (ok && dscr->dsQueueCount != 0) {
+        dscr->dsQueues = (VssnapDscrRValuePoolSlot*)chunk_calloc(&ctx, dscr->dsQueueCount, sizeof(*dscr->dsQueues));
+        ok = dscr->dsQueues != NULL;
+    }
+    if (ok && dscr->dsStackCount != 0) {
+        dscr->dsStacks = (VssnapDscrRValuePoolSlot*)chunk_calloc(&ctx, dscr->dsStackCount, sizeof(*dscr->dsStacks));
+        ok = dscr->dsStacks != NULL;
+    }
+    if (ok && dscr->dsPriorityCount != 0) {
+        dscr->dsPriorities = (VssnapDscrDsPrioritySlot*)chunk_calloc(&ctx, dscr->dsPriorityCount, sizeof(*dscr->dsPriorities));
+        ok = dscr->dsPriorities != NULL;
+    }
+    if (ok && dscr->dsGridCount != 0) {
+        dscr->dsGrids = (VssnapDscrDsGridSlot*)chunk_calloc(&ctx, dscr->dsGridCount, sizeof(*dscr->dsGrids));
+        ok = dscr->dsGrids != NULL;
+    }
+    if (ok && dscr->dsMapCount != 0) {
+        dscr->dsMaps = (VssnapDscrDsMapSlot*)chunk_calloc(&ctx, dscr->dsMapCount, sizeof(*dscr->dsMaps));
+        ok = dscr->dsMaps != NULL;
+    }
+    if (ok && dscr->bufferCount != 0) {
+        dscr->buffers = (VssnapDscrBufferSlot*)chunk_calloc(&ctx, dscr->bufferCount, sizeof(*dscr->buffers));
+        ok = dscr->buffers != NULL;
+    }
+    if (ok && dscr->mpGridCount != 0) {
+        dscr->mpGrids = (VssnapDscrMpGridSlot*)chunk_calloc(&ctx, dscr->mpGridCount, sizeof(*dscr->mpGrids));
+        ok = dscr->mpGrids != NULL;
+    }
+
+    ok = ok && dscr_read_rvalue_slots(&ctx, dscr->dsLists, dscr->dsListCount);
+    ok = ok && dscr_read_rvalue_slots(&ctx, dscr->dsQueues, dscr->dsQueueCount);
+    ok = ok && dscr_read_rvalue_slots(&ctx, dscr->dsStacks, dscr->dsStackCount);
+    if (ok) {
+        for (uint32_t i = 0; i < dscr->dsPriorityCount && ok; i++) {
+            VssnapDscrDsPrioritySlot* slot = &dscr->dsPriorities[i];
+            ok = vssnap_wire_read_u8(&ctx.reader, &slot->freed) &&
+                vssnap_wire_read_u32(&ctx.reader, &slot->itemCount) &&
+                chunk_account_units(&ctx, slot->itemCount, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES);
+            if (!ok) break;
+            if (slot->itemCount != 0) {
+                slot->items = (VssnapDscrDsPriorityItem*)chunk_calloc(&ctx, slot->itemCount, sizeof(*slot->items));
+                ok = slot->items != NULL;
+            }
+            for (uint32_t j = 0; ok && j < slot->itemCount; j++) {
+                ok = vssnap_wire_read_f64(&ctx.reader, &slot->items[j].depth) &&
+                    vssnap_wire_read_rvalue(&ctx.reader, &slot->items[j].item);
+            }
+        }
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < dscr->dsGridCount && ok; i++) {
+            VssnapDscrDsGridSlot* slot = &dscr->dsGrids[i];
+            uint32_t width = 0, height = 0;
+            ok = vssnap_wire_read_u8(&ctx.reader, &slot->freed) &&
+                vssnap_wire_read_u32(&ctx.reader, &width) &&
+                vssnap_wire_read_u32(&ctx.reader, &height) &&
+                vssnap_wire_read_u64(&ctx.reader, &slot->cellCount);
+            slot->width = (int32_t)width;
+            slot->height = (int32_t)height;
+            ok = ok && chunk_account_units(&ctx, slot->cellCount, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES);
+            if (!ok) break;
+            if (slot->cellCount != 0) {
+                if (slot->cellCount > SIZE_MAX / sizeof(VssnapWireRValue)) { ok = false; break; }
+                slot->cells = (VssnapWireRValue*)chunk_calloc(&ctx, (size_t)slot->cellCount, sizeof(VssnapWireRValue));
+                ok = slot->cells != NULL;
+            }
+            for (uint64_t j = 0; ok && j < slot->cellCount; j++) {
+                ok = vssnap_wire_read_rvalue(&ctx.reader, &slot->cells[j]);
+            }
+        }
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < dscr->dsMapCount && ok; i++) {
+            VssnapDscrDsMapSlot* slot = &dscr->dsMaps[i];
+            ok = vssnap_wire_read_u32(&ctx.reader, &slot->entryCount) &&
+                chunk_account_units(&ctx, slot->entryCount, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES);
+            if (!ok) break;
+            if (slot->entryCount != 0) {
+                slot->entries = (VssnapDscrDsMapEntry*)chunk_calloc(&ctx, slot->entryCount, sizeof(*slot->entries));
+                ok = slot->entries != NULL;
+            }
+            for (uint32_t j = 0; ok && j < slot->entryCount; j++) {
+                ok = chunk_read_counted_string(&ctx, &slot->entries[j].key, &slot->entries[j].keyLength) &&
+                    vssnap_wire_read_rvalue(&ctx.reader, &slot->entries[j].value);
+                if (ok && dscr_duplicate_key_seen(slot, j)) {
+                    ctx.reader.error = true;
+                    ok = false;
+                }
+            }
+        }
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < dscr->bufferCount && ok; i++) {
+            VssnapDscrBufferSlot* slot = &dscr->buffers[i];
+            uint32_t size = 0, position = 0, usedSize = 0, alignment = 0, type = 0;
+            ok = vssnap_wire_read_u8(&ctx.reader, &slot->isValid) &&
+                vssnap_wire_read_u32(&ctx.reader, &size) &&
+                vssnap_wire_read_u32(&ctx.reader, &position) &&
+                vssnap_wire_read_u32(&ctx.reader, &usedSize) &&
+                vssnap_wire_read_u32(&ctx.reader, &alignment) &&
+                vssnap_wire_read_u32(&ctx.reader, &type) &&
+                vssnap_wire_read_u64(&ctx.reader, &slot->byteLength) &&
+                chunk_account(&ctx, slot->byteLength);
+            slot->size = (int32_t)size;
+            slot->position = (int32_t)position;
+            slot->usedSize = (int32_t)usedSize;
+            slot->alignment = (int32_t)alignment;
+            slot->type = (int32_t)type;
+            if (!ok) break;
+            if (slot->byteLength != 0) {
+                if (slot->byteLength > SIZE_MAX) { ok = false; break; }
+                slot->bytes = (uint8_t*)chunk_calloc(&ctx, (size_t)slot->byteLength, 1);
+                ok = slot->bytes != NULL && vssnap_wire_read_bytes(&ctx.reader, slot->bytes, (size_t)slot->byteLength);
+            }
+        }
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < dscr->mpGridCount && ok; i++) {
+            VssnapDscrMpGridSlot* slot = &dscr->mpGrids[i];
+            uint32_t hcells = 0, vcells = 0;
+            ok = vssnap_wire_read_u8(&ctx.reader, &slot->inUse) &&
+                vssnap_wire_read_f64(&ctx.reader, &slot->left) &&
+                vssnap_wire_read_f64(&ctx.reader, &slot->top) &&
+                vssnap_wire_read_u32(&ctx.reader, &hcells) &&
+                vssnap_wire_read_u32(&ctx.reader, &vcells) &&
+                vssnap_wire_read_f64(&ctx.reader, &slot->cellWidth) &&
+                vssnap_wire_read_f64(&ctx.reader, &slot->cellHeight) &&
+                vssnap_wire_read_u64(&ctx.reader, &slot->cellCount) &&
+                chunk_account(&ctx, slot->cellCount);
+            slot->hcells = (int32_t)hcells;
+            slot->vcells = (int32_t)vcells;
+            if (!ok) break;
+            if (slot->cellCount != 0) {
+                if (slot->cellCount > SIZE_MAX) { ok = false; break; }
+                slot->cells = (uint8_t*)chunk_calloc(&ctx, (size_t)slot->cellCount, 1);
+                ok = slot->cells != NULL && vssnap_wire_read_bytes(&ctx.reader, slot->cells, (size_t)slot->cellCount);
+            }
+        }
+    }
+    ok = ok && vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
+        vssnap_dscr_validate_wire_shape(dscr) == NULL;
+    if (!ok) {
+        vssnap_dscr_free(dscr);
+        return false;
+    }
+    *outDscr = dscr;
+    return true;
+}
+
+/* ===[ FILE codec ]=== */
+
+static const char* file_validate_ini(const VssnapFileIni* ini, const char* owner) {
+    (void)owner;
+    if (ini->sectionCount != 0 && ini->sections == NULL) return "INI sectionCount/pointer mismatch";
+    for (uint32_t si = 0; si < ini->sectionCount; si++) {
+        const VssnapFileIniSection* section = &ini->sections[si];
+        if (!chunk_string_shape(section->name, section->nameLength, false)) return "INI section name invalid UTF-8/NUL";
+        if (section->keyCount != 0 && section->keys == NULL) return "INI keyCount/pointer mismatch";
+        for (uint32_t ki = 0; ki < section->keyCount; ki++) {
+            const VssnapFileIniKey* key = &section->keys[ki];
+            if (!chunk_string_shape(key->key, key->keyLength, false)) return "INI key invalid UTF-8/NUL";
+            if (!chunk_string_shape(key->value, key->valueLength, true)) return "INI value invalid UTF-8/NUL";
+        }
+    }
+    return NULL;
+}
+
+static const char* file_validate_state(const VssnapFileIniState* state, bool cached) {
+    if (!chunk_bool(state->present) || !chunk_bool(state->dirty) || !chunk_bool(state->pathPresent))
+        return "FILE present/dirty/pathPresent is not a bool";
+    if (!state->present) {
+        if (state->dirty || state->ini.sectionCount != 0) return "absent FILE state carries INI payload or dirty flag";
+    }
+    if (cached && state->dirty) return "cachedIni dirty flag is nonzero";
+    if (!state->pathPresent) {
+        if (state->pathLength != 0) return "absent FILE path has nonzero length";
+    } else if (!chunk_string_shape(state->path, state->pathLength, false)) {
+        return "FILE path invalid UTF-8/NUL";
+    }
+    return file_validate_ini(&state->ini, cached ? "cachedIni" : "currentIni");
+}
+
+const char* vssnap_file_validate_wire_shape(const VssnapFile* file) {
+    if (file == NULL) return "FILE object is null";
+    const char* reason = file_validate_state(&file->current, false);
+    if (reason != NULL) return reason;
+    return file_validate_state(&file->cached, true);
+}
+
+static bool file_write_ini(VssnapWireWriter* writer, const VssnapFileIni* ini) {
+    if (!vssnap_wire_write_u32(writer, ini->sectionCount)) return false;
+    for (uint32_t si = 0; si < ini->sectionCount; si++) {
+        const VssnapFileIniSection* section = &ini->sections[si];
+        if (!chunk_write_counted_bytes(writer, section->name, section->nameLength) ||
+            !vssnap_wire_write_u32(writer, section->keyCount)) return false;
+        for (uint32_t ki = 0; ki < section->keyCount; ki++) {
+            const VssnapFileIniKey* key = &section->keys[ki];
+            if (!chunk_write_counted_bytes(writer, key->key, key->keyLength) ||
+                !chunk_write_counted_bytes(writer, key->value, key->valueLength)) return false;
+        }
+    }
+    return true;
+}
+
+static bool file_write_state(VssnapWireWriter* writer, const VssnapFileIniState* state) {
+    if (!vssnap_wire_write_u8(writer, state->present) ||
+        !vssnap_wire_write_u8(writer, state->dirty) ||
+        !vssnap_wire_write_u8(writer, state->pathPresent) ||
+        !chunk_write_counted_bytes(writer, state->path, state->pathPresent ? state->pathLength : 0)) return false;
+    return file_write_ini(writer, &state->ini);
+}
+
+bool vssnap_file_encode_wire(const VssnapFile* file, VssnapWireWriter* writer) {
+    if (file == NULL || writer == NULL || writer->error || vssnap_file_validate_wire_shape(file) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!file_write_state(writer, &file->current) ||
+        !file_write_state(writer, &file->cached) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+    return !writer->error;
+}
+
+static void file_free_ini(VssnapFileIni* ini) {
+    if (ini->sections == NULL) return;
+    for (uint32_t si = 0; si < ini->sectionCount; si++) {
+        VssnapFileIniSection* section = &ini->sections[si];
+        if (section->keys != NULL) {
+            for (uint32_t ki = 0; ki < section->keyCount; ki++) {
+                free(section->keys[ki].key);
+                free(section->keys[ki].value);
+            }
+            free(section->keys);
+        }
+        free(section->name);
+    }
+    free(ini->sections);
+    ini->sections = NULL;
+}
+
+static void file_free_state(VssnapFileIniState* state) {
+    free(state->path);
+    state->path = NULL;
+    file_free_ini(&state->ini);
+}
+
+void vssnap_file_free(VssnapFile* file) {
+    if (file == NULL) return;
+    file_free_state(&file->current);
+    file_free_state(&file->cached);
+    free(file);
+}
+
+static bool file_read_ini(ChunkDecodeCtx* ctx, VssnapFileIni* ini) {
+    if (!vssnap_wire_read_u32(&ctx->reader, &ini->sectionCount) ||
+        !chunk_account_units(ctx, ini->sectionCount, 128)) return false;
+    if (ini->sectionCount != 0) {
+        ini->sections = (VssnapFileIniSection*)chunk_calloc(ctx, ini->sectionCount, sizeof(*ini->sections));
+        if (ini->sections == NULL) return false;
+    }
+    for (uint32_t si = 0; si < ini->sectionCount; si++) {
+        VssnapFileIniSection* section = &ini->sections[si];
+        if (!chunk_read_counted_string(ctx, &section->name, &section->nameLength) ||
+            !vssnap_wire_read_u32(&ctx->reader, &section->keyCount) ||
+            !chunk_account_units(ctx, section->keyCount, 128)) return false;
+        if (section->keyCount != 0) {
+            section->keys = (VssnapFileIniKey*)chunk_calloc(ctx, section->keyCount, sizeof(*section->keys));
+            if (section->keys == NULL) return false;
+        }
+        for (uint32_t ki = 0; ki < section->keyCount; ki++) {
+            if (!chunk_read_counted_string(ctx, &section->keys[ki].key, &section->keys[ki].keyLength) ||
+                !chunk_read_counted_string(ctx, &section->keys[ki].value, &section->keys[ki].valueLength)) return false;
+        }
+    }
+    return true;
+}
+
+static bool file_read_state(ChunkDecodeCtx* ctx, VssnapFileIniState* state) {
+    if (!vssnap_wire_read_u8(&ctx->reader, &state->present) ||
+        !vssnap_wire_read_u8(&ctx->reader, &state->dirty) ||
+        !vssnap_wire_read_u8(&ctx->reader, &state->pathPresent) ||
+        !chunk_read_counted_string(ctx, &state->path, &state->pathLength)) return false;
+    return file_read_ini(ctx, &state->ini);
+}
+
+bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outFile) {
+    if (outFile == NULL) return false;
+    *outFile = NULL;
+    ChunkDecodeCtx ctx;
+    chunk_decode_init(&ctx, bytes, len, VSSNAP_FILE_MAX_DECODE_MEMORY_BYTES);
+    VssnapFile* file = (VssnapFile*)chunk_calloc(&ctx, 1, sizeof(VssnapFile));
+    if (file == NULL) return false;
+    uint32_t reserved0 = UINT32_MAX;
+    bool ok = file_read_state(&ctx, &file->current) &&
+        file_read_state(&ctx, &file->cached) &&
+        vssnap_wire_read_u32(&ctx.reader, &reserved0) && reserved0 == 0 &&
+        vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
+        vssnap_file_validate_wire_shape(file) == NULL;
+    if (!ok) {
+        vssnap_file_free(file);
+        return false;
+    }
+    *outFile = file;
+    return true;
+}
+
+/* ===[ TIME codec ]=== */
+
+const char* vssnap_time_validate_wire_shape(const VssnapTime* timeValue) {
+    if (timeValue == NULL) return "TIME object is null";
+    if (!chunk_finite_f64(timeValue->deltaTime)) return "deltaTime is not finite";
+    if (!chunk_finite_f64(timeValue->osTimeMs)) return "osTimeMs is not finite";
+    if (!chunk_finite_f64(timeValue->gameSpeedOverride)) return "gameSpeedOverride is not finite";
+    if (!chunk_finite_f64(timeValue->fps)) return "fps is not finite";
+    if (!chunk_finite_f64(timeValue->fpsReal)) return "fpsReal is not finite";
+    if (timeValue->randomIndex >= VSSNAP_TIME_RANDOM_STATE_COUNT) return "randomIndex outside 0..15";
+    if (!chunk_bool(timeValue->randomizeEntropyEnabled)) return "randomizeEntropyEnabled is not a bool";
+    return NULL;
+}
+
+bool vssnap_time_encode_wire(const VssnapTime* timeValue, VssnapWireWriter* writer) {
+    if (timeValue == NULL || writer == NULL || writer->error || vssnap_time_validate_wire_shape(timeValue) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_f64(writer, timeValue->deltaTime) ||
+        !vssnap_wire_write_f64(writer, timeValue->osTimeMs) ||
+        !vssnap_wire_write_u64(writer, timeValue->sessionTimeNanos)) return false;
+    for (size_t i = 0; i < VSSNAP_TIME_RANDOM_STATE_COUNT; i++) {
+        if (!vssnap_wire_write_u32(writer, timeValue->randomState[i])) return false;
+    }
+    if (!vssnap_wire_write_u32(writer, timeValue->randomIndex) ||
+        !vssnap_wire_write_u32(writer, timeValue->initialRandomSeed) ||
+        !vssnap_wire_write_u8(writer, timeValue->randomizeEntropyEnabled) ||
+        !vssnap_wire_write_f64(writer, timeValue->gameSpeedOverride) ||
+        !vssnap_wire_write_f64(writer, timeValue->fps) ||
+        !vssnap_wire_write_f64(writer, timeValue->fpsReal) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+    return !writer->error;
+}
+
+void vssnap_time_free(VssnapTime* timeValue) {
+    free(timeValue);
+}
+
+bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outTime) {
+    if (outTime == NULL) return false;
+    *outTime = NULL;
+    VssnapWireReader reader;
+    vssnap_wire_reader_init(&reader, bytes, len);
+    VssnapTime* timeValue = (VssnapTime*)calloc(1, sizeof(VssnapTime));
+    if (timeValue == NULL) return false;
+    uint32_t reserved0 = UINT32_MAX;
+    bool ok = vssnap_wire_read_f64(&reader, &timeValue->deltaTime) &&
+        vssnap_wire_read_f64(&reader, &timeValue->osTimeMs) &&
+        vssnap_wire_read_u64(&reader, &timeValue->sessionTimeNanos);
+    for (size_t i = 0; ok && i < VSSNAP_TIME_RANDOM_STATE_COUNT; i++) {
+        ok = vssnap_wire_read_u32(&reader, &timeValue->randomState[i]);
+    }
+    ok = ok && vssnap_wire_read_u32(&reader, &timeValue->randomIndex) &&
+        vssnap_wire_read_u32(&reader, &timeValue->initialRandomSeed) &&
+        vssnap_wire_read_u8(&reader, &timeValue->randomizeEntropyEnabled) &&
+        vssnap_wire_read_f64(&reader, &timeValue->gameSpeedOverride) &&
+        vssnap_wire_read_f64(&reader, &timeValue->fps) &&
+        vssnap_wire_read_f64(&reader, &timeValue->fpsReal) &&
+        vssnap_wire_read_u32(&reader, &reserved0) && reserved0 == 0 &&
+        vssnap_wire_remaining(&reader) == 0 && !reader.error &&
+        vssnap_time_validate_wire_shape(timeValue) == NULL;
+    if (!ok) {
+        free(timeValue);
+        return false;
+    }
+    *outTime = timeValue;
+    return true;
+}
+
+/* ===[ INPT codec ]=== */
+
+const char* vssnap_inpt_validate_wire_shape(const VssnapInpt* input) {
+    if (input == NULL) return "INPT object is null";
+    if (!chunk_u8_array_bool_shape(input->keyboard.keyDown, VSSNAP_INPT_KEY_COUNT) ||
+        !chunk_u8_array_bool_shape(input->keyboard.keyPressed, VSSNAP_INPT_KEY_COUNT) ||
+        !chunk_u8_array_bool_shape(input->keyboard.keyReleased, VSSNAP_INPT_KEY_COUNT))
+        return "keyboard bool array contains non-bool byte";
+    if (input->keyboard.stringLength >= VSSNAP_INPT_KEYBOARD_STRING_CAP) return "keyboard string length outside cap";
+    if (!chunk_string_shape(input->keyboard.string, input->keyboard.stringLength, true)) return "keyboard string invalid UTF-8/NUL";
+    if (!chunk_u8_array_bool_shape(input->mouse.buttonDown, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !chunk_u8_array_bool_shape(input->mouse.buttonPressed, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !chunk_u8_array_bool_shape(input->mouse.buttonReleased, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !chunk_bool(input->mouse.wheelUp) || !chunk_bool(input->mouse.wheelDown))
+        return "mouse bool state contains non-bool byte";
+    if (input->connectedCount < 0 || input->connectedCount > (int32_t)VSSNAP_INPT_GAMEPAD_COUNT)
+        return "gamepad connectedCount outside 0..16";
+    for (size_t slot = 0; slot < VSSNAP_INPT_GAMEPAD_COUNT; slot++) {
+        const VssnapInptGamepad* pad = &input->gamepads[slot];
+        if (!chunk_bool(pad->connectedPrev) || !chunk_bool(pad->connected)) return "gamepad connected flag non-bool";
+        if (pad->descriptionLength >= VSSNAP_INPT_GAMEPAD_DESCRIPTION_CAP) return "gamepad description length outside cap";
+        if (!chunk_string_shape(pad->description, pad->descriptionLength, true)) return "gamepad description invalid UTF-8/NUL";
+        if (pad->guidLength >= VSSNAP_INPT_GAMEPAD_GUID_CAP) return "gamepad guid length outside cap";
+        if (!chunk_string_shape(pad->guid, pad->guidLength, true)) return "gamepad guid invalid UTF-8/NUL";
+        if (!chunk_u8_array_bool_shape(pad->buttonDownPrev, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_u8_array_bool_shape(pad->buttonDown, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_u8_array_bool_shape(pad->buttonPressed, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_u8_array_bool_shape(pad->buttonReleased, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT))
+            return "gamepad bool array contains non-bool byte";
+    }
+    return NULL;
+}
+
+bool vssnap_inpt_encode_wire(const VssnapInpt* input, VssnapWireWriter* writer) {
+    if (input == NULL || writer == NULL || writer->error || vssnap_inpt_validate_wire_shape(input) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!chunk_write_u8_array(writer, input->keyboard.keyDown, VSSNAP_INPT_KEY_COUNT) ||
+        !chunk_write_u8_array(writer, input->keyboard.keyPressed, VSSNAP_INPT_KEY_COUNT) ||
+        !chunk_write_u8_array(writer, input->keyboard.keyReleased, VSSNAP_INPT_KEY_COUNT)) return false;
+    for (size_t i = 0; i < VSSNAP_INPT_KEY_COUNT; i++) {
+        if (!chunk_write_i32(writer, input->keyboard.keyMap[i])) return false;
+    }
+    if (!chunk_write_i32(writer, input->keyboard.lastKey) ||
+        !chunk_write_i32(writer, input->keyboard.lastNonSaveStateKey) ||
+        !vssnap_wire_write_bytes(writer, input->keyboard.lastChar, 2) ||
+        !chunk_write_counted_bytes(writer, input->keyboard.string, input->keyboard.stringLength)) return false;
+
+    const double mouseDoubles[] = {
+        input->mouse.screenX, input->mouse.screenY, input->mouse.normalizedX,
+        input->mouse.normalizedY, input->mouse.roomX, input->mouse.roomY
+    };
+    for (size_t i = 0; i < sizeof(mouseDoubles) / sizeof(mouseDoubles[0]); i++) {
+        if (!vssnap_wire_write_f64(writer, mouseDoubles[i])) return false;
+    }
+    if (!chunk_write_u8_array(writer, input->mouse.buttonDown, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !chunk_write_u8_array(writer, input->mouse.buttonPressed, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !chunk_write_u8_array(writer, input->mouse.buttonReleased, VSSNAP_INPT_MOUSE_BUTTON_COUNT) ||
+        !vssnap_wire_write_u8(writer, input->mouse.wheelUp) ||
+        !vssnap_wire_write_u8(writer, input->mouse.wheelDown) ||
+        !chunk_write_i32(writer, input->mouse.currentButton) ||
+        !chunk_write_i32(writer, input->mouse.lastButton) ||
+        !chunk_write_i32(writer, input->connectedCount)) return false;
+
+    for (size_t slot = 0; slot < VSSNAP_INPT_GAMEPAD_COUNT; slot++) {
+        const VssnapInptGamepad* pad = &input->gamepads[slot];
+        if (!vssnap_wire_write_u8(writer, pad->connectedPrev) ||
+            !vssnap_wire_write_u8(writer, pad->connected) ||
+            !chunk_write_i32(writer, pad->jid) ||
+            !chunk_write_counted_bytes(writer, pad->description, pad->descriptionLength) ||
+            !chunk_write_counted_bytes(writer, pad->guid, pad->guidLength) ||
+            !chunk_write_u8_array(writer, pad->buttonDownPrev, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_write_u8_array(writer, pad->buttonDown, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_write_u8_array(writer, pad->buttonPressed, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) ||
+            !chunk_write_u8_array(writer, pad->buttonReleased, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT)) return false;
+        for (size_t i = 0; i < VSSNAP_INPT_GAMEPAD_BUTTON_COUNT; i++) {
+            if (!vssnap_wire_write_f32(writer, pad->buttonValue[i])) return false;
+        }
+        for (size_t i = 0; i < VSSNAP_INPT_GAMEPAD_AXIS_COUNT; i++) {
+            if (!vssnap_wire_write_f32(writer, pad->axisValue[i])) return false;
+        }
+        if (!vssnap_wire_write_f32(writer, pad->deadzone) ||
+            !vssnap_wire_write_f32(writer, pad->triggerThreshold)) return false;
+    }
+    if (!vssnap_wire_write_u32(writer, 0)) return false;
+    return !writer->error;
+}
+
+void vssnap_inpt_free(VssnapInpt* input) {
+    if (input == NULL) return;
+    free(input->keyboard.string);
+    for (size_t slot = 0; slot < VSSNAP_INPT_GAMEPAD_COUNT; slot++) {
+        free(input->gamepads[slot].description);
+        free(input->gamepads[slot].guid);
+    }
+    free(input);
+}
+
+bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outInput) {
+    if (outInput == NULL) return false;
+    *outInput = NULL;
+    VssnapWireReader reader;
+    vssnap_wire_reader_init(&reader, bytes, len);
+    VssnapInpt* input = (VssnapInpt*)calloc(1, sizeof(VssnapInpt));
+    if (input == NULL) return false;
+    bool ok = chunk_read_u8_array(&reader, input->keyboard.keyDown, VSSNAP_INPT_KEY_COUNT) &&
+        chunk_read_u8_array(&reader, input->keyboard.keyPressed, VSSNAP_INPT_KEY_COUNT) &&
+        chunk_read_u8_array(&reader, input->keyboard.keyReleased, VSSNAP_INPT_KEY_COUNT);
+    for (size_t i = 0; ok && i < VSSNAP_INPT_KEY_COUNT; i++) {
+        uint32_t raw = 0;
+        ok = vssnap_wire_read_u32(&reader, &raw);
+        input->keyboard.keyMap[i] = (int32_t)raw;
+    }
+    uint32_t raw = 0;
+    ok = ok && vssnap_wire_read_u32(&reader, &raw);
+    input->keyboard.lastKey = (int32_t)raw;
+    ok = ok && vssnap_wire_read_u32(&reader, &raw);
+    input->keyboard.lastNonSaveStateKey = (int32_t)raw;
+    ok = ok && vssnap_wire_read_bytes(&reader, input->keyboard.lastChar, 2) &&
+        vssnap_wire_read_u32(&reader, &input->keyboard.stringLength);
+    if (ok && input->keyboard.stringLength < VSSNAP_INPT_KEYBOARD_STRING_CAP) {
+        input->keyboard.string = (char*)calloc((size_t)input->keyboard.stringLength + 1u, 1);
+        ok = input->keyboard.string != NULL &&
+            vssnap_wire_read_bytes(&reader, input->keyboard.string, input->keyboard.stringLength);
+    } else if (ok) {
+        ok = false;
+    }
+
+    double* mouseDoubles[] = {
+        &input->mouse.screenX, &input->mouse.screenY, &input->mouse.normalizedX,
+        &input->mouse.normalizedY, &input->mouse.roomX, &input->mouse.roomY
+    };
+    for (size_t i = 0; ok && i < sizeof(mouseDoubles) / sizeof(mouseDoubles[0]); i++) {
+        ok = vssnap_wire_read_f64(&reader, mouseDoubles[i]);
+    }
+    ok = ok && chunk_read_u8_array(&reader, input->mouse.buttonDown, VSSNAP_INPT_MOUSE_BUTTON_COUNT) &&
+        chunk_read_u8_array(&reader, input->mouse.buttonPressed, VSSNAP_INPT_MOUSE_BUTTON_COUNT) &&
+        chunk_read_u8_array(&reader, input->mouse.buttonReleased, VSSNAP_INPT_MOUSE_BUTTON_COUNT) &&
+        vssnap_wire_read_u8(&reader, &input->mouse.wheelUp) &&
+        vssnap_wire_read_u8(&reader, &input->mouse.wheelDown) &&
+        vssnap_wire_read_u32(&reader, &raw);
+    input->mouse.currentButton = (int32_t)raw;
+    ok = ok && vssnap_wire_read_u32(&reader, &raw);
+    input->mouse.lastButton = (int32_t)raw;
+    ok = ok && vssnap_wire_read_u32(&reader, &raw);
+    input->connectedCount = (int32_t)raw;
+
+    for (size_t slot = 0; ok && slot < VSSNAP_INPT_GAMEPAD_COUNT; slot++) {
+        VssnapInptGamepad* pad = &input->gamepads[slot];
+        ok = vssnap_wire_read_u8(&reader, &pad->connectedPrev) &&
+            vssnap_wire_read_u8(&reader, &pad->connected) &&
+            vssnap_wire_read_u32(&reader, &raw);
+        pad->jid = (int32_t)raw;
+        ok = ok && vssnap_wire_read_u32(&reader, &pad->descriptionLength);
+        if (ok && pad->descriptionLength < VSSNAP_INPT_GAMEPAD_DESCRIPTION_CAP) {
+            pad->description = (char*)calloc((size_t)pad->descriptionLength + 1u, 1);
+            ok = pad->description != NULL &&
+                vssnap_wire_read_bytes(&reader, pad->description, pad->descriptionLength);
+        } else if (ok) {
+            ok = false;
+        }
+        ok = ok && vssnap_wire_read_u32(&reader, &pad->guidLength);
+        if (ok && pad->guidLength < VSSNAP_INPT_GAMEPAD_GUID_CAP) {
+            pad->guid = (char*)calloc((size_t)pad->guidLength + 1u, 1);
+            ok = pad->guid != NULL &&
+                vssnap_wire_read_bytes(&reader, pad->guid, pad->guidLength);
+        } else if (ok) {
+            ok = false;
+        }
+        ok = ok && chunk_read_u8_array(&reader, pad->buttonDownPrev, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) &&
+            chunk_read_u8_array(&reader, pad->buttonDown, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) &&
+            chunk_read_u8_array(&reader, pad->buttonPressed, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT) &&
+            chunk_read_u8_array(&reader, pad->buttonReleased, VSSNAP_INPT_GAMEPAD_BUTTON_COUNT);
+        for (size_t i = 0; ok && i < VSSNAP_INPT_GAMEPAD_BUTTON_COUNT; i++) {
+            ok = vssnap_wire_read_f32(&reader, &pad->buttonValue[i]);
+        }
+        for (size_t i = 0; ok && i < VSSNAP_INPT_GAMEPAD_AXIS_COUNT; i++) {
+            ok = vssnap_wire_read_f32(&reader, &pad->axisValue[i]);
+        }
+        ok = ok && vssnap_wire_read_f32(&reader, &pad->deadzone) &&
+            vssnap_wire_read_f32(&reader, &pad->triggerThreshold);
+    }
+    uint32_t reserved0 = UINT32_MAX;
+    ok = ok && vssnap_wire_read_u32(&reader, &reserved0) && reserved0 == 0 &&
+        vssnap_wire_remaining(&reader) == 0 && !reader.error &&
+        vssnap_inpt_validate_wire_shape(input) == NULL;
+    if (!ok) {
+        vssnap_inpt_free(input);
+        return false;
+    }
+    *outInput = input;
+    return true;
+}
+
+/* ===[ ROOM codec ]=== */
+
+#define ROOM_ELEMENT_BACKGROUND 1u
+#define ROOM_ELEMENT_INSTANCE 2u
+#define ROOM_ELEMENT_SPRITE 4u
+#define ROOM_ELEMENT_TILEMAP 5u
+#define ROOM_ELEMENT_TILE 7u
+
+static bool room_write_i32(VssnapWireWriter* writer, int32_t value) {
+    return chunk_write_i32(writer, value);
+}
+
+static bool room_read_i32(VssnapWireReader* reader, int32_t* out) {
+    uint32_t raw = 0;
+    if (!vssnap_wire_read_u32(reader, &raw)) return false;
+    *out = (int32_t)raw;
+    return true;
+}
+
+static bool room_write_rebind(VssnapWireWriter* writer, const VssnapRoomRebind* rebind) {
+    return vssnap_wire_write_u8(writer, rebind->present) &&
+        room_write_i32(writer, rebind->roomIndex) &&
+        vssnap_wire_write_u32(writer, rebind->layerId) &&
+        vssnap_wire_write_u32(writer, rebind->elementIndex);
+}
+
+static bool room_read_rebind(VssnapWireReader* reader, VssnapRoomRebind* rebind) {
+    return vssnap_wire_read_u8(reader, &rebind->present) &&
+        room_read_i32(reader, &rebind->roomIndex) &&
+        vssnap_wire_read_u32(reader, &rebind->layerId) &&
+        vssnap_wire_read_u32(reader, &rebind->elementIndex);
+}
+
+static bool room_rebind_shape(const VssnapRoomRebind* rebind) {
+    if (!chunk_bool(rebind->present)) return false;
+    if (!rebind->present)
+        return rebind->roomIndex == 0 && rebind->layerId == 0 && rebind->elementIndex == 0;
+    return rebind->roomIndex >= 0;
+}
+
+static bool room_view_shape(const VssnapRoomView* view) {
+    return chunk_bool(view->enabled);
+}
+
+static bool room_camera_shape(const VssnapRoomCamera* camera) {
+    return chunk_bool(camera->allocated);
+}
+
+static bool room_background_shape(const VssnapRoomBackground* background) {
+    return chunk_bool(background->visible) && chunk_bool(background->foreground) &&
+        chunk_bool(background->tileX) && chunk_bool(background->tileY) && chunk_bool(background->stretch);
+}
+
+static bool room_background_element_shape(const VssnapRoomBackgroundElement* element) {
+    return chunk_bool(element->visible) && chunk_bool(element->hTiled) &&
+        chunk_bool(element->vTiled) && chunk_bool(element->stretch);
+}
+
+static bool room_tile_layers_sorted(const VssnapRoomTileLayer* layers, uint32_t count) {
+    for (uint32_t i = 1; i < count; i++) {
+        if (layers[i - 1].depth >= layers[i].depth) return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!chunk_bool(layers[i].visible)) return false;
+    }
+    return true;
+}
+
+static bool room_tile_shape(const VssnapRoomTile* tile) {
+    return chunk_bool(tile->useSpriteDefinition);
+}
+
+static bool room_element_shape(const VssnapRoomElement* element) {
+    if (!chunk_bool(element->visible) || !chunk_bool(element->backgroundPresent) ||
+        !chunk_bool(element->spritePresent) || !chunk_bool(element->tilePresent) ||
+        !chunk_bool(element->tileOwned) || !chunk_bool(element->tilemapPresent) ||
+        !chunk_bool(element->instanceLive)) return false;
+    bool isBackground = element->type == ROOM_ELEMENT_BACKGROUND;
+    bool isInstance = element->type == ROOM_ELEMENT_INSTANCE;
+    bool isSprite = element->type == ROOM_ELEMENT_SPRITE;
+    bool isTilemap = element->type == ROOM_ELEMENT_TILEMAP;
+    bool isTile = element->type == ROOM_ELEMENT_TILE;
+    if (!isBackground && !isInstance && !isSprite && !isTilemap && !isTile) return false;
+    if (element->backgroundPresent != (uint8_t)isBackground ||
+        element->spritePresent != (uint8_t)isSprite ||
+        element->tilePresent != (uint8_t)isTile ||
+        element->tilemapPresent != (uint8_t)isTilemap) return false;
+    if (!isInstance && (element->instanceId != 0 || element->instanceLive != 0)) return false;
+    if (isBackground && !room_background_element_shape(&element->background)) return false;
+    if (isSprite) {
+        if (element->sprite.nameKind != VSSNAP_ROOM_SPRITE_NAME_NULL &&
+            element->sprite.nameKind != VSSNAP_ROOM_SPRITE_NAME_BORROWED) return false;
+        if (element->sprite.nameKind == VSSNAP_ROOM_SPRITE_NAME_NULL) {
+            if (element->sprite.nameRebind.present != 0) return false;
+        } else if (element->sprite.nameRebind.present != 1) {
+            return false;
+        }
+        if (!room_rebind_shape(&element->sprite.nameRebind)) return false;
+    }
+    if (isTile) {
+        if (!room_tile_shape(&element->tile) || !room_rebind_shape(&element->tileRebind)) return false;
+        if (element->tileOwned) {
+            if (element->tileRebind.present != 0) return false;
+        } else if (element->tileRebind.present != 1) {
+            return false;
+        }
+    }
+    if (isTilemap) {
+        if (!room_rebind_shape(&element->tilemap.rebind) || element->tilemap.rebind.present != 1) return false;
+        if (element->tilemap.tilesX == 0 || element->tilemap.tilesY == 0) return false;
+        uint64_t expected = (uint64_t)element->tilemap.tilesX * (uint64_t)element->tilemap.tilesY;
+        if (element->tilemap.cellCount != expected || element->tilemap.tileData == NULL) return false;
+    }
+    return true;
+}
+
+static bool room_runtime_layer_shape(const VssnapRoomRuntimeLayer* layer) {
+    if (!chunk_bool(layer->automaticDepth) || !chunk_bool(layer->visible) || !chunk_bool(layer->dynamic)) return false;
+    if (!chunk_string_shape(layer->dynamicName, layer->dynamicNameLength, true)) return false;
+    if (layer->elementCount != 0 && layer->elements == NULL) return false;
+    for (uint32_t i = 0; i < layer->elementCount; i++) {
+        if (!room_element_shape(&layer->elements[i])) return false;
+    }
+    return true;
+}
+
+static bool room_saved_state_shape(const VssnapRoomSavedState* state) {
+    if (!chunk_bool(state->drawBackgroundColor) || !chunk_bool(state->viewsEnabled)) return false;
+    if (!room_tile_layers_sorted(state->tileLayers, state->tileLayerCount)) return false;
+    if ((state->tileLayerCount != 0) != (state->tileLayers != NULL)) return false;
+    if ((state->runtimeLayerCount != 0) != (state->runtimeLayers != NULL)) return false;
+    if ((state->instanceCount != 0) != (state->instances != NULL)) return false;
+    for (uint32_t i = 0; i < state->runtimeLayerCount; i++) {
+        if (!room_runtime_layer_shape(&state->runtimeLayers[i])) return false;
+    }
+    for (uint32_t i = 0; i < state->instanceCount; i++) {
+        if (state->instances[i].kind != VSSNAP_GRAPH_REF_INSTANCE) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
+        if (!room_view_shape(&state->views[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
+        if (!room_background_shape(&state->backgrounds[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
+        if (!room_camera_shape(&state->defaultCameras[i])) return false;
+    }
+    return true;
+}
+
+const char* vssnap_room_validate_wire_shape(const VssnapRoom* room) {
+    if (room == NULL) return "ROOM object is null";
+    if (!chunk_bool(room->drawBackgroundColor) || !chunk_bool(room->viewsEnabled)) return "ROOM bool scalar malformed";
+    if ((room->tileLayerCount != 0) != (room->tileLayers != NULL)) return "tileLayers count/pointer mismatch";
+    if ((room->runtimeLayerCount != 0) != (room->runtimeLayers != NULL)) return "runtimeLayers count/pointer mismatch";
+    if ((room->savedRoomCount != 0) != (room->savedRooms != NULL)) return "savedRooms count/pointer mismatch";
+    if (!room_tile_layers_sorted(room->tileLayers, room->tileLayerCount)) return "tileLayerMap not ascending-depth canonical order";
+    for (uint32_t i = 0; i < room->runtimeLayerCount; i++) {
+        if (!room_runtime_layer_shape(&room->runtimeLayers[i])) return "runtime layer shape malformed";
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
+        if (!room_view_shape(&room->views[i])) return "view bool shape malformed";
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
+        if (!room_background_shape(&room->backgrounds[i])) return "background bool shape malformed";
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
+        if (!room_camera_shape(&room->defaultCameras[i])) return "default camera bool shape malformed";
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_USER_CAMERA_COUNT; i++) {
+        if (!room_camera_shape(&room->userCameras[i])) return "user camera bool shape malformed";
+    }
+    if (!room_camera_shape(&room->surfaceCamera) || !room_camera_shape(&room->guiCamera)) return "special camera bool shape malformed";
+    for (uint32_t i = 0; i < room->savedRoomCount; i++) {
+        if (!room_saved_state_shape(&room->savedRooms[i])) return "saved room state shape malformed";
+        if (i != 0 && room->savedRooms[i - 1].roomIndex >= room->savedRooms[i].roomIndex)
+            return "savedRooms not ascending roomIndex canonical order";
+    }
+    return NULL;
+}
+
+static bool room_write_view(VssnapWireWriter* writer, const VssnapRoomView* view) {
+    return vssnap_wire_write_u8(writer, view->enabled) &&
+        room_write_i32(writer, view->portX) && room_write_i32(writer, view->portY) &&
+        room_write_i32(writer, view->portWidth) && room_write_i32(writer, view->portHeight) &&
+        room_write_i32(writer, view->cameraId) && room_write_i32(writer, view->surfaceId);
+}
+
+static bool room_read_view(VssnapWireReader* reader, VssnapRoomView* view) {
+    return vssnap_wire_read_u8(reader, &view->enabled) &&
+        room_read_i32(reader, &view->portX) && room_read_i32(reader, &view->portY) &&
+        room_read_i32(reader, &view->portWidth) && room_read_i32(reader, &view->portHeight) &&
+        room_read_i32(reader, &view->cameraId) && room_read_i32(reader, &view->surfaceId);
+}
+
+static bool room_write_camera(VssnapWireWriter* writer, const VssnapRoomCamera* camera) {
+    if (!vssnap_wire_write_u8(writer, camera->allocated) ||
+        !vssnap_wire_write_f32(writer, camera->viewX) ||
+        !vssnap_wire_write_f32(writer, camera->viewY) ||
+        !room_write_i32(writer, camera->viewWidth) ||
+        !room_write_i32(writer, camera->viewHeight) ||
+        !vssnap_wire_write_u32(writer, camera->borderX) ||
+        !vssnap_wire_write_u32(writer, camera->borderY) ||
+        !room_write_i32(writer, camera->speedX) ||
+        !room_write_i32(writer, camera->speedY) ||
+        !room_write_i32(writer, camera->objectId) ||
+        !vssnap_wire_write_f32(writer, camera->viewAngle)) return false;
+    for (size_t i = 0; i < 16; i++) {
+        if (!vssnap_wire_write_f32(writer, camera->viewMatrix[i])) return false;
+    }
+    for (size_t i = 0; i < 16; i++) {
+        if (!vssnap_wire_write_f32(writer, camera->projectionMatrix[i])) return false;
+    }
+    return true;
+}
+
+static bool room_read_camera(VssnapWireReader* reader, VssnapRoomCamera* camera) {
+    if (!vssnap_wire_read_u8(reader, &camera->allocated) ||
+        !vssnap_wire_read_f32(reader, &camera->viewX) ||
+        !vssnap_wire_read_f32(reader, &camera->viewY) ||
+        !room_read_i32(reader, &camera->viewWidth) ||
+        !room_read_i32(reader, &camera->viewHeight) ||
+        !vssnap_wire_read_u32(reader, &camera->borderX) ||
+        !vssnap_wire_read_u32(reader, &camera->borderY) ||
+        !room_read_i32(reader, &camera->speedX) ||
+        !room_read_i32(reader, &camera->speedY) ||
+        !room_read_i32(reader, &camera->objectId) ||
+        !vssnap_wire_read_f32(reader, &camera->viewAngle)) return false;
+    for (size_t i = 0; i < 16; i++) {
+        if (!vssnap_wire_read_f32(reader, &camera->viewMatrix[i])) return false;
+    }
+    for (size_t i = 0; i < 16; i++) {
+        if (!vssnap_wire_read_f32(reader, &camera->projectionMatrix[i])) return false;
+    }
+    return true;
+}
+
+static bool room_write_background(VssnapWireWriter* writer, const VssnapRoomBackground* background) {
+    return vssnap_wire_write_u8(writer, background->visible) &&
+        vssnap_wire_write_u8(writer, background->foreground) &&
+        room_write_i32(writer, background->backgroundIndex) &&
+        vssnap_wire_write_f32(writer, background->x) &&
+        vssnap_wire_write_f32(writer, background->y) &&
+        vssnap_wire_write_u8(writer, background->tileX) &&
+        vssnap_wire_write_u8(writer, background->tileY) &&
+        vssnap_wire_write_f32(writer, background->speedX) &&
+        vssnap_wire_write_f32(writer, background->speedY) &&
+        vssnap_wire_write_f32(writer, background->xScale) &&
+        vssnap_wire_write_f32(writer, background->yScale) &&
+        vssnap_wire_write_u8(writer, background->stretch) &&
+        vssnap_wire_write_f32(writer, background->alpha);
+}
+
+static bool room_read_background(VssnapWireReader* reader, VssnapRoomBackground* background) {
+    return vssnap_wire_read_u8(reader, &background->visible) &&
+        vssnap_wire_read_u8(reader, &background->foreground) &&
+        room_read_i32(reader, &background->backgroundIndex) &&
+        vssnap_wire_read_f32(reader, &background->x) &&
+        vssnap_wire_read_f32(reader, &background->y) &&
+        vssnap_wire_read_u8(reader, &background->tileX) &&
+        vssnap_wire_read_u8(reader, &background->tileY) &&
+        vssnap_wire_read_f32(reader, &background->speedX) &&
+        vssnap_wire_read_f32(reader, &background->speedY) &&
+        vssnap_wire_read_f32(reader, &background->xScale) &&
+        vssnap_wire_read_f32(reader, &background->yScale) &&
+        vssnap_wire_read_u8(reader, &background->stretch) &&
+        vssnap_wire_read_f32(reader, &background->alpha);
+}
+
+static bool room_write_tile_layer(VssnapWireWriter* writer, const VssnapRoomTileLayer* layer) {
+    return room_write_i32(writer, layer->depth) &&
+        vssnap_wire_write_u8(writer, layer->visible) &&
+        vssnap_wire_write_f32(writer, layer->offsetX) &&
+        vssnap_wire_write_f32(writer, layer->offsetY);
+}
+
+static bool room_read_tile_layer(VssnapWireReader* reader, VssnapRoomTileLayer* layer) {
+    return room_read_i32(reader, &layer->depth) &&
+        vssnap_wire_read_u8(reader, &layer->visible) &&
+        vssnap_wire_read_f32(reader, &layer->offsetX) &&
+        vssnap_wire_read_f32(reader, &layer->offsetY);
+}
+
+static bool room_write_tile(VssnapWireWriter* writer, const VssnapRoomTile* tile) {
+    return room_write_i32(writer, tile->x) && room_write_i32(writer, tile->y) &&
+        vssnap_wire_write_u8(writer, tile->useSpriteDefinition) &&
+        room_write_i32(writer, tile->backgroundDefinition) &&
+        room_write_i32(writer, tile->sourceX) && room_write_i32(writer, tile->sourceY) &&
+        vssnap_wire_write_u32(writer, tile->width) && vssnap_wire_write_u32(writer, tile->height) &&
+        room_write_i32(writer, tile->tileDepth) && vssnap_wire_write_u32(writer, tile->instanceID) &&
+        vssnap_wire_write_f32(writer, tile->scaleX) && vssnap_wire_write_f32(writer, tile->scaleY) &&
+        vssnap_wire_write_u32(writer, tile->color) && vssnap_wire_write_f32(writer, tile->alpha);
+}
+
+static bool room_read_tile(VssnapWireReader* reader, VssnapRoomTile* tile) {
+    return room_read_i32(reader, &tile->x) && room_read_i32(reader, &tile->y) &&
+        vssnap_wire_read_u8(reader, &tile->useSpriteDefinition) &&
+        room_read_i32(reader, &tile->backgroundDefinition) &&
+        room_read_i32(reader, &tile->sourceX) && room_read_i32(reader, &tile->sourceY) &&
+        vssnap_wire_read_u32(reader, &tile->width) && vssnap_wire_read_u32(reader, &tile->height) &&
+        room_read_i32(reader, &tile->tileDepth) && vssnap_wire_read_u32(reader, &tile->instanceID) &&
+        vssnap_wire_read_f32(reader, &tile->scaleX) && vssnap_wire_read_f32(reader, &tile->scaleY) &&
+        vssnap_wire_read_u32(reader, &tile->color) && vssnap_wire_read_f32(reader, &tile->alpha);
+}
+
+static bool room_write_background_element(VssnapWireWriter* writer, const VssnapRoomBackgroundElement* element) {
+    return room_write_i32(writer, element->spriteIndex) &&
+        vssnap_wire_write_u8(writer, element->visible) &&
+        vssnap_wire_write_u8(writer, element->hTiled) &&
+        vssnap_wire_write_u8(writer, element->vTiled) &&
+        vssnap_wire_write_u8(writer, element->stretch) &&
+        vssnap_wire_write_f32(writer, element->xScale) &&
+        vssnap_wire_write_f32(writer, element->yScale) &&
+        vssnap_wire_write_u32(writer, element->blend) &&
+        vssnap_wire_write_f32(writer, element->alpha) &&
+        vssnap_wire_write_f32(writer, element->xOffset) &&
+        vssnap_wire_write_f32(writer, element->yOffset) &&
+        room_write_i32(writer, element->imageIndex);
+}
+
+static bool room_read_background_element(VssnapWireReader* reader, VssnapRoomBackgroundElement* element) {
+    return room_read_i32(reader, &element->spriteIndex) &&
+        vssnap_wire_read_u8(reader, &element->visible) &&
+        vssnap_wire_read_u8(reader, &element->hTiled) &&
+        vssnap_wire_read_u8(reader, &element->vTiled) &&
+        vssnap_wire_read_u8(reader, &element->stretch) &&
+        vssnap_wire_read_f32(reader, &element->xScale) &&
+        vssnap_wire_read_f32(reader, &element->yScale) &&
+        vssnap_wire_read_u32(reader, &element->blend) &&
+        vssnap_wire_read_f32(reader, &element->alpha) &&
+        vssnap_wire_read_f32(reader, &element->xOffset) &&
+        vssnap_wire_read_f32(reader, &element->yOffset) &&
+        room_read_i32(reader, &element->imageIndex);
+}
+
+static bool room_write_sprite_element(VssnapWireWriter* writer, const VssnapRoomSpriteElement* sprite) {
+    return vssnap_wire_write_u8(writer, sprite->nameKind) &&
+        room_write_rebind(writer, &sprite->nameRebind) &&
+        room_write_i32(writer, sprite->spriteIndex) &&
+        room_write_i32(writer, sprite->x) && room_write_i32(writer, sprite->y) &&
+        vssnap_wire_write_f32(writer, sprite->scaleX) &&
+        vssnap_wire_write_f32(writer, sprite->scaleY) &&
+        vssnap_wire_write_u32(writer, sprite->color) &&
+        vssnap_wire_write_f32(writer, sprite->animationSpeed) &&
+        vssnap_wire_write_u32(writer, sprite->animationSpeedType) &&
+        vssnap_wire_write_f32(writer, sprite->frameIndex) &&
+        vssnap_wire_write_f32(writer, sprite->rotation);
+}
+
+static bool room_read_sprite_element(VssnapWireReader* reader, VssnapRoomSpriteElement* sprite) {
+    return vssnap_wire_read_u8(reader, &sprite->nameKind) &&
+        room_read_rebind(reader, &sprite->nameRebind) &&
+        room_read_i32(reader, &sprite->spriteIndex) &&
+        room_read_i32(reader, &sprite->x) && room_read_i32(reader, &sprite->y) &&
+        vssnap_wire_read_f32(reader, &sprite->scaleX) &&
+        vssnap_wire_read_f32(reader, &sprite->scaleY) &&
+        vssnap_wire_read_u32(reader, &sprite->color) &&
+        vssnap_wire_read_f32(reader, &sprite->animationSpeed) &&
+        vssnap_wire_read_u32(reader, &sprite->animationSpeedType) &&
+        vssnap_wire_read_f32(reader, &sprite->frameIndex) &&
+        vssnap_wire_read_f32(reader, &sprite->rotation);
+}
+
+static bool room_write_tilemap(VssnapWireWriter* writer, const VssnapRoomTilemapData* tilemap) {
+    if (!room_write_rebind(writer, &tilemap->rebind) ||
+        !room_write_i32(writer, tilemap->backgroundIndex) ||
+        !vssnap_wire_write_u32(writer, tilemap->tilesX) ||
+        !vssnap_wire_write_u32(writer, tilemap->tilesY) ||
+        !vssnap_wire_write_u64(writer, tilemap->cellCount)) return false;
+    for (uint64_t i = 0; i < tilemap->cellCount; i++) {
+        if (!vssnap_wire_write_u32(writer, tilemap->tileData[i])) return false;
+    }
+    return true;
+}
+
+static bool room_read_tilemap(ChunkDecodeCtx* ctx, VssnapRoomTilemapData* tilemap) {
+    if (!room_read_rebind(&ctx->reader, &tilemap->rebind) ||
+        !room_read_i32(&ctx->reader, &tilemap->backgroundIndex) ||
+        !vssnap_wire_read_u32(&ctx->reader, &tilemap->tilesX) ||
+        !vssnap_wire_read_u32(&ctx->reader, &tilemap->tilesY) ||
+        !vssnap_wire_read_u64(&ctx->reader, &tilemap->cellCount) ||
+        !chunk_account_units(ctx, tilemap->cellCount, 4)) return false;
+    if (tilemap->cellCount != 0) {
+        if (tilemap->cellCount > SIZE_MAX / sizeof(uint32_t)) return false;
+        tilemap->tileData = (uint32_t*)chunk_calloc(ctx, (size_t)tilemap->cellCount, sizeof(uint32_t));
+        if (tilemap->tileData == NULL) return false;
+    }
+    for (uint64_t i = 0; i < tilemap->cellCount; i++) {
+        if (!vssnap_wire_read_u32(&ctx->reader, &tilemap->tileData[i])) return false;
+    }
+    return true;
+}
+
+static bool room_write_element(VssnapWireWriter* writer, const VssnapRoomElement* element) {
+    if (!vssnap_wire_write_u32(writer, element->id) ||
+        !vssnap_wire_write_u8(writer, element->type) ||
+        !vssnap_wire_write_u8(writer, element->visible) ||
+        !vssnap_wire_write_f32(writer, element->alpha) ||
+        !vssnap_wire_write_u32(writer, element->blend) ||
+        !vssnap_wire_write_u8(writer, element->backgroundPresent) ||
+        !vssnap_wire_write_u8(writer, element->spritePresent) ||
+        !vssnap_wire_write_u8(writer, element->tilePresent) ||
+        !vssnap_wire_write_u8(writer, element->tileOwned) ||
+        !vssnap_wire_write_u8(writer, element->tilemapPresent) ||
+        !vssnap_wire_write_u8(writer, element->instanceLive) ||
+        !room_write_i32(writer, element->instanceId)) return false;
+    if (element->backgroundPresent && !room_write_background_element(writer, &element->background)) return false;
+    if (element->spritePresent && !room_write_sprite_element(writer, &element->sprite)) return false;
+    if (element->tilePresent) {
+        if (!room_write_rebind(writer, &element->tileRebind) || !room_write_tile(writer, &element->tile)) return false;
+    }
+    if (element->tilemapPresent && !room_write_tilemap(writer, &element->tilemap)) return false;
+    return true;
+}
+
+static bool room_read_element(ChunkDecodeCtx* ctx, VssnapRoomElement* element) {
+    if (!vssnap_wire_read_u32(&ctx->reader, &element->id) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->type) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->visible) ||
+        !vssnap_wire_read_f32(&ctx->reader, &element->alpha) ||
+        !vssnap_wire_read_u32(&ctx->reader, &element->blend) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->backgroundPresent) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->spritePresent) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->tilePresent) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->tileOwned) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->tilemapPresent) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->instanceLive) ||
+        !room_read_i32(&ctx->reader, &element->instanceId)) return false;
+    if (element->backgroundPresent && !room_read_background_element(&ctx->reader, &element->background)) return false;
+    if (element->spritePresent && !room_read_sprite_element(&ctx->reader, &element->sprite)) return false;
+    if (element->tilePresent) {
+        if (!room_read_rebind(&ctx->reader, &element->tileRebind) || !room_read_tile(&ctx->reader, &element->tile)) return false;
+    }
+    if (element->tilemapPresent && !room_read_tilemap(ctx, &element->tilemap)) return false;
+    return true;
+}
+
+static bool room_write_runtime_layer(VssnapWireWriter* writer, const VssnapRoomRuntimeLayer* layer) {
+    if (!vssnap_wire_write_u32(writer, layer->id) ||
+        !room_write_i32(writer, layer->depth) ||
+        !vssnap_wire_write_u32(writer, layer->drawOrder) ||
+        !vssnap_wire_write_u8(writer, layer->automaticDepth) ||
+        !vssnap_wire_write_u8(writer, layer->visible) ||
+        !vssnap_wire_write_f32(writer, layer->xOffset) ||
+        !vssnap_wire_write_f32(writer, layer->yOffset) ||
+        !vssnap_wire_write_f32(writer, layer->hSpeed) ||
+        !vssnap_wire_write_f32(writer, layer->vSpeed) ||
+        !vssnap_wire_write_u8(writer, layer->dynamic) ||
+        !chunk_write_counted_bytes(writer, layer->dynamicName, layer->dynamicNameLength) ||
+        !room_write_i32(writer, layer->beginScript) ||
+        !room_write_i32(writer, layer->endScript) ||
+        !room_write_i32(writer, layer->shaderIndex) ||
+        !vssnap_wire_write_u32(writer, layer->elementCount)) return false;
+    for (uint32_t i = 0; i < layer->elementCount; i++) {
+        if (!room_write_element(writer, &layer->elements[i])) return false;
+    }
+    return true;
+}
+
+static bool room_read_runtime_layer(ChunkDecodeCtx* ctx, VssnapRoomRuntimeLayer* layer) {
+    if (!vssnap_wire_read_u32(&ctx->reader, &layer->id) ||
+        !room_read_i32(&ctx->reader, &layer->depth) ||
+        !vssnap_wire_read_u32(&ctx->reader, &layer->drawOrder) ||
+        !vssnap_wire_read_u8(&ctx->reader, &layer->automaticDepth) ||
+        !vssnap_wire_read_u8(&ctx->reader, &layer->visible) ||
+        !vssnap_wire_read_f32(&ctx->reader, &layer->xOffset) ||
+        !vssnap_wire_read_f32(&ctx->reader, &layer->yOffset) ||
+        !vssnap_wire_read_f32(&ctx->reader, &layer->hSpeed) ||
+        !vssnap_wire_read_f32(&ctx->reader, &layer->vSpeed) ||
+        !vssnap_wire_read_u8(&ctx->reader, &layer->dynamic) ||
+        !chunk_read_counted_string(ctx, &layer->dynamicName, &layer->dynamicNameLength) ||
+        !room_read_i32(&ctx->reader, &layer->beginScript) ||
+        !room_read_i32(&ctx->reader, &layer->endScript) ||
+        !room_read_i32(&ctx->reader, &layer->shaderIndex) ||
+        !vssnap_wire_read_u32(&ctx->reader, &layer->elementCount) ||
+        !chunk_account_units(ctx, layer->elementCount, 96)) return false;
+    if (layer->elementCount != 0) {
+        layer->elements = (VssnapRoomElement*)chunk_calloc(ctx, layer->elementCount, sizeof(*layer->elements));
+        if (layer->elements == NULL) return false;
+    }
+    for (uint32_t i = 0; i < layer->elementCount; i++) {
+        if (!room_read_element(ctx, &layer->elements[i])) return false;
+    }
+    return true;
+}
+
+static bool room_write_fixed_visual_state(VssnapWireWriter* writer,
+    const VssnapRoomView views[VSSNAP_ROOM_VIEW_COUNT],
+    const VssnapRoomBackground backgrounds[VSSNAP_ROOM_BACKGROUND_COUNT],
+    const VssnapRoomCamera defaultCameras[VSSNAP_ROOM_DEFAULT_CAMERA_COUNT]) {
+    for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
+        if (!room_write_view(writer, &views[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
+        if (!room_write_background(writer, &backgrounds[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
+        if (!room_write_camera(writer, &defaultCameras[i])) return false;
+    }
+    return true;
+}
+
+static bool room_read_fixed_visual_state(ChunkDecodeCtx* ctx,
+    VssnapRoomView views[VSSNAP_ROOM_VIEW_COUNT],
+    VssnapRoomBackground backgrounds[VSSNAP_ROOM_BACKGROUND_COUNT],
+    VssnapRoomCamera defaultCameras[VSSNAP_ROOM_DEFAULT_CAMERA_COUNT]) {
+    for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
+        if (!room_read_view(&ctx->reader, &views[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
+        if (!room_read_background(&ctx->reader, &backgrounds[i])) return false;
+    }
+    for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
+        if (!room_read_camera(&ctx->reader, &defaultCameras[i])) return false;
+    }
+    return true;
+}
+
+static bool room_write_saved_state(VssnapWireWriter* writer, const VssnapRoomSavedState* state) {
+    if (!vssnap_wire_write_u32(writer, state->roomIndex) ||
+        !vssnap_wire_write_u32(writer, state->backgroundColor) ||
+        !vssnap_wire_write_u8(writer, state->drawBackgroundColor) ||
+        !vssnap_wire_write_u8(writer, state->viewsEnabled) ||
+        !vssnap_wire_write_u32(writer, state->tileLayerCount) ||
+        !vssnap_wire_write_u32(writer, state->runtimeLayerCount) ||
+        !vssnap_wire_write_u32(writer, state->instanceCount) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+    for (uint32_t i = 0; i < state->tileLayerCount; i++) {
+        if (!room_write_tile_layer(writer, &state->tileLayers[i])) return false;
+    }
+    if (!room_write_fixed_visual_state(writer, state->views, state->backgrounds, state->defaultCameras)) return false;
+    for (uint32_t i = 0; i < state->runtimeLayerCount; i++) {
+        if (!room_write_runtime_layer(writer, &state->runtimeLayers[i])) return false;
+    }
+    for (uint32_t i = 0; i < state->instanceCount; i++) {
+        if (!vssnap_wire_write_graph_ref(writer, state->instances[i])) return false;
+    }
+    return true;
+}
+
+static bool room_read_saved_state(ChunkDecodeCtx* ctx, VssnapRoomSavedState* state) {
+    uint32_t reserved0 = UINT32_MAX;
+    if (!vssnap_wire_read_u32(&ctx->reader, &state->roomIndex) ||
+        !vssnap_wire_read_u32(&ctx->reader, &state->backgroundColor) ||
+        !vssnap_wire_read_u8(&ctx->reader, &state->drawBackgroundColor) ||
+        !vssnap_wire_read_u8(&ctx->reader, &state->viewsEnabled) ||
+        !vssnap_wire_read_u32(&ctx->reader, &state->tileLayerCount) ||
+        !vssnap_wire_read_u32(&ctx->reader, &state->runtimeLayerCount) ||
+        !vssnap_wire_read_u32(&ctx->reader, &state->instanceCount) ||
+        !vssnap_wire_read_u32(&ctx->reader, &reserved0) || reserved0 != 0 ||
+        !chunk_account_units(ctx, state->tileLayerCount, 24) ||
+        !chunk_account_units(ctx, state->runtimeLayerCount, 256) ||
+        !chunk_account_units(ctx, state->instanceCount, 8)) return false;
+    if (state->tileLayerCount != 0) {
+        state->tileLayers = (VssnapRoomTileLayer*)chunk_calloc(ctx, state->tileLayerCount, sizeof(*state->tileLayers));
+        if (state->tileLayers == NULL) return false;
+    }
+    for (uint32_t i = 0; i < state->tileLayerCount; i++) {
+        if (!room_read_tile_layer(&ctx->reader, &state->tileLayers[i])) return false;
+    }
+    if (!room_read_fixed_visual_state(ctx, state->views, state->backgrounds, state->defaultCameras)) return false;
+    if (state->runtimeLayerCount != 0) {
+        state->runtimeLayers = (VssnapRoomRuntimeLayer*)chunk_calloc(ctx, state->runtimeLayerCount, sizeof(*state->runtimeLayers));
+        if (state->runtimeLayers == NULL) return false;
+    }
+    for (uint32_t i = 0; i < state->runtimeLayerCount; i++) {
+        if (!room_read_runtime_layer(ctx, &state->runtimeLayers[i])) return false;
+    }
+    if (state->instanceCount != 0) {
+        state->instances = (VssnapGraphRef*)chunk_calloc(ctx, state->instanceCount, sizeof(*state->instances));
+        if (state->instances == NULL) return false;
+    }
+    for (uint32_t i = 0; i < state->instanceCount; i++) {
+        if (!vssnap_wire_read_graph_ref(&ctx->reader, &state->instances[i])) return false;
+    }
+    return true;
+}
+
+bool vssnap_room_encode_wire(const VssnapRoom* room, VssnapWireWriter* writer) {
+    if (room == NULL || writer == NULL || writer->error || vssnap_room_validate_wire_shape(room) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!room_write_i32(writer, room->currentRoomIndex) ||
+        !room_write_i32(writer, room->currentRoomOrderPosition) ||
+        !vssnap_wire_write_u32(writer, room->backgroundColor) ||
+        !vssnap_wire_write_u8(writer, room->drawBackgroundColor) ||
+        !vssnap_wire_write_u8(writer, room->viewsEnabled) ||
+        !vssnap_wire_write_u32(writer, room->nextLayerId) ||
+        !vssnap_wire_write_u32(writer, room->nextLayerDrawOrder) ||
+        !vssnap_wire_write_u32(writer, room->tileLayerCount) ||
+        !vssnap_wire_write_u32(writer, room->runtimeLayerCount) ||
+        !vssnap_wire_write_u32(writer, room->savedRoomCount) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+    for (uint32_t i = 0; i < room->tileLayerCount; i++) {
+        if (!room_write_tile_layer(writer, &room->tileLayers[i])) return false;
+    }
+    if (!room_write_fixed_visual_state(writer, room->views, room->backgrounds, room->defaultCameras)) return false;
+    for (size_t i = 0; i < VSSNAP_ROOM_USER_CAMERA_COUNT; i++) {
+        if (!room_write_camera(writer, &room->userCameras[i])) return false;
+    }
+    if (!room_write_camera(writer, &room->surfaceCamera) || !room_write_camera(writer, &room->guiCamera)) return false;
+    for (uint32_t i = 0; i < room->runtimeLayerCount; i++) {
+        if (!room_write_runtime_layer(writer, &room->runtimeLayers[i])) return false;
+    }
+    for (uint32_t i = 0; i < room->savedRoomCount; i++) {
+        if (!room_write_saved_state(writer, &room->savedRooms[i])) return false;
+    }
+    return !writer->error;
+}
+
+static void room_free_elements(VssnapRoomElement* elements, uint32_t count) {
+    if (elements == NULL) return;
+    for (uint32_t i = 0; i < count; i++) free(elements[i].tilemap.tileData);
+    free(elements);
+}
+
+static void room_free_runtime_layers(VssnapRoomRuntimeLayer* layers, uint32_t count) {
+    if (layers == NULL) return;
+    for (uint32_t i = 0; i < count; i++) {
+        free(layers[i].dynamicName);
+        room_free_elements(layers[i].elements, layers[i].elementCount);
+    }
+    free(layers);
+}
+
+static void room_free_saved_states(VssnapRoomSavedState* states, uint32_t count) {
+    if (states == NULL) return;
+    for (uint32_t i = 0; i < count; i++) {
+        free(states[i].tileLayers);
+        room_free_runtime_layers(states[i].runtimeLayers, states[i].runtimeLayerCount);
+        free(states[i].instances);
+    }
+    free(states);
+}
+
+void vssnap_room_free(VssnapRoom* room) {
+    if (room == NULL) return;
+    free(room->tileLayers);
+    room_free_runtime_layers(room->runtimeLayers, room->runtimeLayerCount);
+    room_free_saved_states(room->savedRooms, room->savedRoomCount);
+    free(room);
+}
+
+bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outRoom) {
+    if (outRoom == NULL) return false;
+    *outRoom = NULL;
+    ChunkDecodeCtx ctx;
+    chunk_decode_init(&ctx, bytes, len, VSSNAP_ROOM_MAX_DECODE_MEMORY_BYTES);
+    VssnapRoom* room = (VssnapRoom*)chunk_calloc(&ctx, 1, sizeof(VssnapRoom));
+    if (room == NULL) return false;
+    uint32_t reserved0 = UINT32_MAX;
+    bool ok = room_read_i32(&ctx.reader, &room->currentRoomIndex) &&
+        room_read_i32(&ctx.reader, &room->currentRoomOrderPosition) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->backgroundColor) &&
+        vssnap_wire_read_u8(&ctx.reader, &room->drawBackgroundColor) &&
+        vssnap_wire_read_u8(&ctx.reader, &room->viewsEnabled) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->nextLayerId) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->nextLayerDrawOrder) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->tileLayerCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->runtimeLayerCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &room->savedRoomCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &reserved0) && reserved0 == 0 &&
+        chunk_account_units(&ctx, room->tileLayerCount, 24) &&
+        chunk_account_units(&ctx, room->runtimeLayerCount, 256) &&
+        chunk_account_units(&ctx, room->savedRoomCount, 512);
+    if (ok && room->tileLayerCount != 0) {
+        room->tileLayers = (VssnapRoomTileLayer*)chunk_calloc(&ctx, room->tileLayerCount, sizeof(*room->tileLayers));
+        ok = room->tileLayers != NULL;
+    }
+    for (uint32_t i = 0; ok && i < room->tileLayerCount; i++) {
+        ok = room_read_tile_layer(&ctx.reader, &room->tileLayers[i]);
+    }
+    ok = ok && room_read_fixed_visual_state(&ctx, room->views, room->backgrounds, room->defaultCameras);
+    for (size_t i = 0; ok && i < VSSNAP_ROOM_USER_CAMERA_COUNT; i++) {
+        ok = room_read_camera(&ctx.reader, &room->userCameras[i]);
+    }
+    ok = ok && room_read_camera(&ctx.reader, &room->surfaceCamera) &&
+        room_read_camera(&ctx.reader, &room->guiCamera);
+    if (ok && room->runtimeLayerCount != 0) {
+        room->runtimeLayers = (VssnapRoomRuntimeLayer*)chunk_calloc(&ctx, room->runtimeLayerCount, sizeof(*room->runtimeLayers));
+        ok = room->runtimeLayers != NULL;
+    }
+    for (uint32_t i = 0; ok && i < room->runtimeLayerCount; i++) {
+        ok = room_read_runtime_layer(&ctx, &room->runtimeLayers[i]);
+    }
+    if (ok && room->savedRoomCount != 0) {
+        room->savedRooms = (VssnapRoomSavedState*)chunk_calloc(&ctx, room->savedRoomCount, sizeof(*room->savedRooms));
+        ok = room->savedRooms != NULL;
+    }
+    for (uint32_t i = 0; ok && i < room->savedRoomCount; i++) {
+        ok = room_read_saved_state(&ctx, &room->savedRooms[i]);
+    }
+    ok = ok && vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
+        vssnap_room_validate_wire_shape(room) == NULL;
+    if (!ok) {
+        vssnap_room_free(room);
+        return false;
+    }
+    *outRoom = room;
+    return true;
+}
+
+/* ===[ VSPC codec ]=== */
+
+const char* vssnap_vspc_validate_wire_shape(const VssnapVspc* vspc) {
+    if (vspc == NULL) return "VSPC object is null";
+    if (!chunk_bool(vspc->present)) return "VSPC present is not a bool";
+    if (!vspc->present) {
+        for (size_t i = 0; i < 32; i++) {
+            if (vspc->sha256[i] != 0) return "VSPC absent digest is nonzero";
+        }
+    }
+    return NULL;
+}
+
+bool vssnap_vspc_encode_wire(const VssnapVspc* vspc, VssnapWireWriter* writer) {
+    if (vspc == NULL || writer == NULL || writer->error || vssnap_vspc_validate_wire_shape(vspc) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    return vssnap_wire_write_u8(writer, vspc->present) &&
+        vssnap_wire_write_bytes(writer, vspc->sha256, 32) && !writer->error;
+}
+
+void vssnap_vspc_free(VssnapVspc* vspc) {
+    free(vspc);
+}
+
+bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc) {
+    if (outVspc == NULL) return false;
+    *outVspc = NULL;
+    if (len != VSSNAP_VSPC_WIRE_SIZE) return false;
+    VssnapVspc* vspc = (VssnapVspc*)calloc(1, sizeof(VssnapVspc));
+    if (vspc == NULL) return false;
+    vspc->present = bytes[0];
+    memcpy(vspc->sha256, bytes + 1, 32);
+    if (vssnap_vspc_validate_wire_shape(vspc) != NULL) {
+        free(vspc);
+        return false;
+    }
+    *outVspc = vspc;
+    return true;
+}

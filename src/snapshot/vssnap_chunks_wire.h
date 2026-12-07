@@ -1,0 +1,495 @@
+#ifndef BUTTERSCOTCH_SNAPSHOT_VSSNAP_CHUNKS_WIRE_H
+#define BUTTERSCOTCH_SNAPSHOT_VSSNAP_CHUNKS_WIRE_H
+
+/*
+ * Semantic chunk wire structs for DSCR/FILE/TIME/INPT/ROOM/VSPC.
+ * This header is included by vssnap_wire.h after the generic RValue/ref and
+ * cursor types exist. It intentionally remains engine-independent.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ===[ DSCR logical wire schema (schema version 1) ]===
+ * DSCR covers the six explicit ds pools, GML buffers, and mp grids in exact
+ * pool-slot order. dsList/Queue/Stack/Priority/Grid tombstones have a freed
+ * flag and carry no items/cells; dsMapPool has no freed flag at all: each
+ * slot is simply an exact stb_ds table-order entry list, so a zero-entry slot
+ * means empty-or-destroyed exactly as the runner does. Decode is strict about
+ * duplicate map keys, invalid booleans, malformed dimensions, trailing bytes,
+ * buffer invariants, and resource fences.
+ */
+#define VSSNAP_DSCR_WIRE_VERSION 1u
+#define VSSNAP_DSCR_MAX_POOL_SLOTS (UINT32_C(1024) * UINT32_C(1024))
+#define VSSNAP_DSCR_MAX_DECODE_MEMORY_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES UINT64_C(48)
+
+typedef struct {
+    uint8_t freed;
+    uint32_t itemCount;
+    VssnapWireRValue* items;
+} VssnapDscrRValuePoolSlot;
+
+typedef struct {
+    double depth;
+    VssnapWireRValue item;
+} VssnapDscrDsPriorityItem;
+
+typedef struct {
+    uint8_t freed;
+    uint32_t itemCount;
+    VssnapDscrDsPriorityItem* items;
+} VssnapDscrDsPrioritySlot;
+
+typedef struct {
+    uint8_t freed;
+    int32_t width;
+    int32_t height;
+    uint64_t cellCount;
+    VssnapWireRValue* cells;
+} VssnapDscrDsGridSlot;
+
+typedef struct {
+    uint32_t keyLength;
+    char* key; /* NUL-terminated in memory; wire bytes never contain NUL. */
+    VssnapWireRValue value;
+} VssnapDscrDsMapEntry;
+
+typedef struct {
+    uint32_t entryCount;
+    VssnapDscrDsMapEntry* entries;
+} VssnapDscrDsMapSlot;
+
+typedef struct {
+    uint8_t isValid;
+    int32_t size;
+    int32_t position;
+    int32_t usedSize;
+    int32_t alignment;
+    int32_t type;
+    uint64_t byteLength;
+    uint8_t* bytes;
+} VssnapDscrBufferSlot;
+
+typedef struct {
+    uint8_t inUse;
+    double left;
+    double top;
+    int32_t hcells;
+    int32_t vcells;
+    double cellWidth;
+    double cellHeight;
+    uint64_t cellCount;
+    uint8_t* cells;
+} VssnapDscrMpGridSlot;
+
+typedef struct {
+    uint32_t dsListCount;
+    uint32_t dsQueueCount;
+    uint32_t dsStackCount;
+    uint32_t dsPriorityCount;
+    uint32_t dsGridCount;
+    uint32_t dsMapCount;
+    uint32_t bufferCount;
+    uint32_t mpGridCount;
+    VssnapDscrRValuePoolSlot* dsLists;
+    VssnapDscrRValuePoolSlot* dsQueues;
+    VssnapDscrRValuePoolSlot* dsStacks;
+    VssnapDscrDsPrioritySlot* dsPriorities;
+    VssnapDscrDsGridSlot* dsGrids;
+    VssnapDscrDsMapSlot* dsMaps;
+    VssnapDscrBufferSlot* buffers;
+    VssnapDscrMpGridSlot* mpGrids;
+} VssnapDscr;
+
+/* ===[ FILE logical wire schema (schema version 1) ]===
+ * FILE owns exact IniFile insertion order for both currentIni and cachedIni.
+ * Paths live here, not in INST. cachedIni is never dirty. Strings are valid
+ * UTF-8, counted without a terminator, and may not contain embedded NULs.
+ */
+#define VSSNAP_FILE_WIRE_VERSION 1u
+#define VSSNAP_FILE_MAX_DECODE_MEMORY_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
+
+typedef struct {
+    uint32_t keyLength;
+    char* key;
+    uint32_t valueLength;
+    char* value;
+} VssnapFileIniKey;
+
+typedef struct {
+    uint32_t nameLength;
+    char* name;
+    uint32_t keyCount;
+    VssnapFileIniKey* keys;
+} VssnapFileIniSection;
+
+typedef struct {
+    uint32_t sectionCount;
+    VssnapFileIniSection* sections;
+} VssnapFileIni;
+
+typedef struct {
+    uint8_t present;
+    uint8_t dirty;
+    uint8_t pathPresent;
+    uint32_t pathLength;
+    char* path;
+    VssnapFileIni ini;
+} VssnapFileIniState;
+
+typedef struct {
+    VssnapFileIniState current;
+    VssnapFileIniState cached;
+} VssnapFile;
+
+/* ===[ TIME logical wire schema (schema version 1) ]===
+ * TIME owns the logical time base and complete RNG provenance. All floating
+ * fields are required finite; capture of NaN or +/-Inf is a hard failure.
+ */
+#define VSSNAP_TIME_WIRE_VERSION 1u
+#define VSSNAP_TIME_RANDOM_STATE_COUNT 16u
+
+typedef struct {
+    double deltaTime;
+    double osTimeMs;
+    uint64_t sessionTimeNanos;
+    uint32_t randomState[VSSNAP_TIME_RANDOM_STATE_COUNT];
+    uint32_t randomIndex;
+    uint32_t initialRandomSeed;
+    uint8_t randomizeEntropyEnabled;
+    double gameSpeedOverride;
+    double fps;
+    double fpsReal;
+} VssnapTime;
+
+/* ===[ INPT logical wire schema (schema version 1) ]===
+ * INPT is the persistent+boundary keyboard/mouse/gamepad state. Bool arrays
+ * are encoded byte-for-byte as 0/1 and strings are counted valid UTF-8.
+ */
+#define VSSNAP_INPT_WIRE_VERSION 1u
+#define VSSNAP_INPT_KEY_COUNT 256u
+#define VSSNAP_INPT_MOUSE_BUTTON_COUNT 5u
+#define VSSNAP_INPT_GAMEPAD_COUNT 16u
+#define VSSNAP_INPT_GAMEPAD_BUTTON_COUNT 17u
+#define VSSNAP_INPT_GAMEPAD_AXIS_COUNT 4u
+#define VSSNAP_INPT_KEYBOARD_STRING_CAP 1024u
+#define VSSNAP_INPT_GAMEPAD_DESCRIPTION_CAP 256u
+#define VSSNAP_INPT_GAMEPAD_GUID_CAP 64u
+
+typedef struct {
+    uint8_t keyDown[VSSNAP_INPT_KEY_COUNT];
+    uint8_t keyPressed[VSSNAP_INPT_KEY_COUNT];
+    uint8_t keyReleased[VSSNAP_INPT_KEY_COUNT];
+    int32_t keyMap[VSSNAP_INPT_KEY_COUNT];
+    int32_t lastKey;
+    int32_t lastNonSaveStateKey;
+    uint8_t lastChar[2];
+    uint32_t stringLength;
+    char* string;
+} VssnapInptKeyboard;
+
+typedef struct {
+    double screenX;
+    double screenY;
+    double normalizedX;
+    double normalizedY;
+    double roomX;
+    double roomY;
+    uint8_t buttonDown[VSSNAP_INPT_MOUSE_BUTTON_COUNT];
+    uint8_t buttonPressed[VSSNAP_INPT_MOUSE_BUTTON_COUNT];
+    uint8_t buttonReleased[VSSNAP_INPT_MOUSE_BUTTON_COUNT];
+    uint8_t wheelUp;
+    uint8_t wheelDown;
+    int32_t currentButton;
+    int32_t lastButton;
+} VssnapInptMouse;
+
+typedef struct {
+    uint8_t connectedPrev;
+    uint8_t connected;
+    int32_t jid;
+    uint32_t descriptionLength;
+    char* description;
+    uint32_t guidLength;
+    char* guid;
+    uint8_t buttonDownPrev[VSSNAP_INPT_GAMEPAD_BUTTON_COUNT];
+    uint8_t buttonDown[VSSNAP_INPT_GAMEPAD_BUTTON_COUNT];
+    uint8_t buttonPressed[VSSNAP_INPT_GAMEPAD_BUTTON_COUNT];
+    uint8_t buttonReleased[VSSNAP_INPT_GAMEPAD_BUTTON_COUNT];
+    float buttonValue[VSSNAP_INPT_GAMEPAD_BUTTON_COUNT];
+    float axisValue[VSSNAP_INPT_GAMEPAD_AXIS_COUNT];
+    float deadzone;
+    float triggerThreshold;
+} VssnapInptGamepad;
+
+typedef struct {
+    VssnapInptKeyboard keyboard;
+    VssnapInptMouse mouse;
+    int32_t connectedCount;
+    VssnapInptGamepad gamepads[VSSNAP_INPT_GAMEPAD_COUNT];
+} VssnapInpt;
+
+/* ===[ ROOM logical wire schema (schema version 1) ]===
+ * ROOM owns runtime layer order and room-scoped visual/camera state. Legacy
+ * tiles and tilemaps carry full payload copies plus a typed rebind key for
+ * borrowed identity: (roomIndex, layerId, elementIndex). Dead instance ids
+ * are legal and carry instanceLive=0 rather than failing capture.
+ */
+#define VSSNAP_ROOM_WIRE_VERSION 1u
+#define VSSNAP_ROOM_MAX_DECODE_MEMORY_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+#define VSSNAP_ROOM_VIEW_COUNT 8u
+#define VSSNAP_ROOM_DEFAULT_CAMERA_COUNT 8u
+#define VSSNAP_ROOM_USER_CAMERA_COUNT 56u
+#define VSSNAP_ROOM_BACKGROUND_COUNT 8u
+
+typedef enum {
+    VSSNAP_ROOM_SPRITE_NAME_NULL = 0,
+    VSSNAP_ROOM_SPRITE_NAME_BORROWED = 1
+} VssnapRoomSpriteNameKind;
+
+typedef struct {
+    uint8_t present;
+    int32_t roomIndex;
+    uint32_t layerId;
+    uint32_t elementIndex;
+} VssnapRoomRebind;
+
+typedef struct {
+    uint8_t enabled;
+    int32_t portX;
+    int32_t portY;
+    int32_t portWidth;
+    int32_t portHeight;
+    int32_t cameraId;
+    int32_t surfaceId;
+} VssnapRoomView;
+
+typedef struct {
+    uint8_t allocated;
+    float viewX;
+    float viewY;
+    int32_t viewWidth;
+    int32_t viewHeight;
+    uint32_t borderX;
+    uint32_t borderY;
+    int32_t speedX;
+    int32_t speedY;
+    int32_t objectId;
+    float viewAngle;
+    float viewMatrix[16];
+    float projectionMatrix[16];
+} VssnapRoomCamera;
+
+typedef struct {
+    uint8_t visible;
+    uint8_t foreground;
+    int32_t backgroundIndex;
+    float x;
+    float y;
+    uint8_t tileX;
+    uint8_t tileY;
+    float speedX;
+    float speedY;
+    float xScale;
+    float yScale;
+    uint8_t stretch;
+    float alpha;
+} VssnapRoomBackground;
+
+typedef struct {
+    int32_t depth;
+    uint8_t visible;
+    float offsetX;
+    float offsetY;
+} VssnapRoomTileLayer;
+
+typedef struct {
+    int32_t spriteIndex;
+    uint8_t visible;
+    uint8_t hTiled;
+    uint8_t vTiled;
+    uint8_t stretch;
+    float xScale;
+    float yScale;
+    uint32_t blend;
+    float alpha;
+    float xOffset;
+    float yOffset;
+    int32_t imageIndex;
+} VssnapRoomBackgroundElement;
+
+typedef struct {
+    uint8_t nameKind;
+    VssnapRoomRebind nameRebind;
+    int32_t spriteIndex;
+    int32_t x;
+    int32_t y;
+    float scaleX;
+    float scaleY;
+    uint32_t color;
+    float animationSpeed;
+    uint32_t animationSpeedType;
+    float frameIndex;
+    float rotation;
+} VssnapRoomSpriteElement;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    uint8_t useSpriteDefinition;
+    int32_t backgroundDefinition;
+    int32_t sourceX;
+    int32_t sourceY;
+    uint32_t width;
+    uint32_t height;
+    int32_t tileDepth;
+    uint32_t instanceID;
+    float scaleX;
+    float scaleY;
+    uint32_t color;
+    float alpha;
+} VssnapRoomTile;
+
+typedef struct {
+    VssnapRoomRebind rebind;
+    int32_t backgroundIndex;
+    uint32_t tilesX;
+    uint32_t tilesY;
+    uint64_t cellCount;
+    uint32_t* tileData;
+} VssnapRoomTilemapData;
+
+typedef struct {
+    uint32_t id;
+    uint8_t type; /* exact GML layerelementtype_* value: 1/2/4/5/7. */
+    uint8_t visible;
+    float alpha;
+    uint32_t blend;
+    uint8_t backgroundPresent;
+    VssnapRoomBackgroundElement background;
+    uint8_t spritePresent;
+    VssnapRoomSpriteElement sprite;
+    uint8_t tilePresent;
+    uint8_t tileOwned;
+    VssnapRoomRebind tileRebind;
+    VssnapRoomTile tile;
+    uint8_t tilemapPresent;
+    VssnapRoomTilemapData tilemap;
+    int32_t instanceId;
+    uint8_t instanceLive;
+} VssnapRoomElement;
+
+typedef struct {
+    uint32_t id;
+    int32_t depth;
+    uint32_t drawOrder;
+    uint8_t automaticDepth;
+    uint8_t visible;
+    float xOffset;
+    float yOffset;
+    float hSpeed;
+    float vSpeed;
+    uint8_t dynamic;
+    uint32_t dynamicNameLength;
+    char* dynamicName;
+    int32_t beginScript;
+    int32_t endScript;
+    int32_t shaderIndex;
+    uint32_t elementCount;
+    VssnapRoomElement* elements;
+} VssnapRoomRuntimeLayer;
+
+typedef struct {
+    uint32_t roomIndex;
+    uint32_t backgroundColor;
+    uint8_t drawBackgroundColor;
+    uint8_t viewsEnabled;
+    uint32_t tileLayerCount;
+    VssnapRoomTileLayer* tileLayers;
+    uint32_t runtimeLayerCount;
+    VssnapRoomRuntimeLayer* runtimeLayers;
+    uint32_t instanceCount;
+    VssnapGraphRef* instances; /* all INSTANCE refs */
+    VssnapRoomView views[VSSNAP_ROOM_VIEW_COUNT];
+    VssnapRoomBackground backgrounds[VSSNAP_ROOM_BACKGROUND_COUNT];
+    VssnapRoomCamera defaultCameras[VSSNAP_ROOM_DEFAULT_CAMERA_COUNT];
+} VssnapRoomSavedState;
+
+typedef struct {
+    int32_t currentRoomIndex;
+    int32_t currentRoomOrderPosition;
+    uint32_t backgroundColor;
+    uint8_t drawBackgroundColor;
+    uint8_t viewsEnabled;
+    uint32_t nextLayerId;
+    uint32_t nextLayerDrawOrder;
+    uint32_t tileLayerCount;
+    VssnapRoomTileLayer* tileLayers; /* canonical ascending depth */
+    uint32_t runtimeLayerCount;
+    VssnapRoomRuntimeLayer* runtimeLayers; /* exact runner order */
+    VssnapRoomView views[VSSNAP_ROOM_VIEW_COUNT];
+    VssnapRoomBackground backgrounds[VSSNAP_ROOM_BACKGROUND_COUNT];
+    VssnapRoomCamera defaultCameras[VSSNAP_ROOM_DEFAULT_CAMERA_COUNT];
+    VssnapRoomCamera userCameras[VSSNAP_ROOM_USER_CAMERA_COUNT];
+    VssnapRoomCamera surfaceCamera;
+    VssnapRoomCamera guiCamera;
+    uint32_t savedRoomCount;
+    VssnapRoomSavedState* savedRooms;
+} VssnapRoom;
+
+/* ===[ VSPC logical wire schema (schema version 1) ]=== */
+#define VSSNAP_VSPC_WIRE_VERSION 1u
+#define VSSNAP_VSPC_WIRE_SIZE 33u
+
+typedef struct {
+    uint8_t present;
+    uint8_t sha256[32];
+} VssnapVspc;
+
+/* Whole-chunk codecs. Decode allocates logical POD objects owned by the
+ * caller; release with the matching free function. Decoders are strict:
+ * trailing bytes, malformed enum/bool shapes, invalid UTF-8 or embedded NULs,
+ * inconsistent counts/pointers, duplicate ds_map keys, noncanonical sorted
+ * orders, resource-limit violations, and impossible dimensions fail closed.
+ */
+const char* vssnap_dscr_validate_wire_shape(const VssnapDscr* dscr);
+bool vssnap_dscr_encode_wire(const VssnapDscr* dscr, VssnapWireWriter* writer);
+bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outDscr);
+void vssnap_dscr_free(VssnapDscr* dscr);
+
+const char* vssnap_file_validate_wire_shape(const VssnapFile* file);
+bool vssnap_file_encode_wire(const VssnapFile* file, VssnapWireWriter* writer);
+bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outFile);
+void vssnap_file_free(VssnapFile* file);
+
+const char* vssnap_time_validate_wire_shape(const VssnapTime* timeValue);
+bool vssnap_time_encode_wire(const VssnapTime* timeValue, VssnapWireWriter* writer);
+bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outTime);
+void vssnap_time_free(VssnapTime* timeValue);
+
+const char* vssnap_inpt_validate_wire_shape(const VssnapInpt* input);
+bool vssnap_inpt_encode_wire(const VssnapInpt* input, VssnapWireWriter* writer);
+bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outInput);
+void vssnap_inpt_free(VssnapInpt* input);
+
+const char* vssnap_room_validate_wire_shape(const VssnapRoom* room);
+bool vssnap_room_encode_wire(const VssnapRoom* room, VssnapWireWriter* writer);
+bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outRoom);
+void vssnap_room_free(VssnapRoom* room);
+
+const char* vssnap_vspc_validate_wire_shape(const VssnapVspc* vspc);
+bool vssnap_vspc_encode_wire(const VssnapVspc* vspc, VssnapWireWriter* writer);
+bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc);
+void vssnap_vspc_free(VssnapVspc* vspc);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BUTTERSCOTCH_SNAPSHOT_VSSNAP_CHUNKS_WIRE_H */

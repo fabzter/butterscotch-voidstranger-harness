@@ -433,6 +433,7 @@ bool vssnap_wire_write_u32(VssnapWireWriter* writer, uint32_t value);
 bool vssnap_wire_write_u64(VssnapWireWriter* writer, uint64_t value);
 bool vssnap_wire_write_f32(VssnapWireWriter* writer, float value);
 bool vssnap_wire_write_f64(VssnapWireWriter* writer, double value);
+#include "snapshot/vssnap_chunks_wire.h"
 
 void vssnap_meta_encode_wire(const VssnapMeta* meta, uint8_t out[VSSNAP_META_WIRE_SIZE]);
 bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out);

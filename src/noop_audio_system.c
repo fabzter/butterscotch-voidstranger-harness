@@ -103,6 +103,10 @@ static int32_t noopGetTrackPositions(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUS
     return 0;
 }
 
+static bool noopHasActiveStreams(MAYBE_UNUSED const AudioSystem* audio) {
+    return false;
+}
+
 static AudioSystemVtable noopVtable;
 
 NoopAudioSystem* NoopAudioSystem_create(void) {
@@ -140,6 +144,7 @@ NoopAudioSystem* NoopAudioSystem_create(void) {
     noopVtable.destroyStream = noopDestroyStream,
     noopVtable.playEncoded = noopPlayEncoded,
     noopVtable.getTrackPositions = noopGetTrackPositions,
+    noopVtable.hasActiveStreams = noopHasActiveStreams,
     audio->base.vtable = &noopVtable;
     return audio;
 }

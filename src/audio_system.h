@@ -134,6 +134,11 @@ typedef struct {
     // that do not implement this hook simply expose no positions to the time
     // recorder; the hook must not mutate playback state.
     int32_t (*getTrackPositions)(AudioSystem* audio, AudioTrackPosition* outPositions, int32_t maxPositions);
+    // Optional observational hook used by snapshot capture. True when any
+    // backend-owned stream/voice lane is active. Backends that cannot observe
+    // this state leave the hook null and capture treats it as unavailable/no
+    // streams rather than manufacturing audio state.
+    bool (*hasActiveStreams)(const AudioSystem* audio);
     // Optional restore-fast-forward controls. Suppressed allocation returns the
     // same deterministic instance-id sequence without touching finite mixer
     // voices; realizeVoice materializes one virtual voice at handback with its

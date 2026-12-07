@@ -1129,6 +1129,14 @@ static int32_t maPlaySoundWithInstanceId(AudioSystem* audio, int32_t soundIndex,
     return instanceId;
 }
 
+static bool maHasActiveStreams(const AudioSystem* audio) {
+    const MaAudioSystem* ma = (const MaAudioSystem*) audio;
+    repeat(MAX_AUDIO_STREAMS, i) {
+        if (ma->streams[i].active) return true;
+    }
+    return false;
+}
+
 // ===[ Vtable ]===
 
 static AudioSystemVtable maAudioSystemVtable;
@@ -1171,6 +1179,7 @@ MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     maAudioSystemVtable.destroyStream = maDestroyStream;
     maAudioSystemVtable.playEncoded = maPlayEncoded;
     maAudioSystemVtable.getTrackPositions = maGetTrackPositions;
+    maAudioSystemVtable.hasActiveStreams = maHasActiveStreams;
     maAudioSystemVtable.setVoiceAllocationSuppressed = maSetVoiceAllocationSuppressed;
     maAudioSystemVtable.playSoundWithInstanceId = maPlaySoundWithInstanceId;
     ma->base.vtable = &maAudioSystemVtable;

@@ -1,0 +1,1004 @@
+// P1b Phase-1 Task-4 capture/codec tests. Written before the implementation
+// target exists as the TDD red step.
+
+#include "runner.h"
+#include "snapshot/capture_pools.h"
+#include "snapshot/capture_file.h"
+#include "snapshot/capture_time.h"
+#include "snapshot/capture_input.h"
+#include "snapshot/capture_layers.h"
+#include "snapshot/capture_vspc.h"
+#include "snapshot/graph.h"
+#include "snapshot/vssnap.h"
+#include "d3d_state.h"
+
+#include "gml_array.h"
+#include "instance.h"
+#include "int_rvalue_hashmap.h"
+#include "log.h"
+#include "stb_ds.h"
+#include "vm.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void platformLog(const logType type, const char* format, va_list va) {
+    (void) type;
+    vfprintf(stderr, format, va);
+}
+
+bool DataWin_isVersionAtLeast(const DataWin* dw, uint32_t major, uint32_t minor, uint32_t release, uint32_t build) {
+    if (dw->detectedFormat.major != major) return dw->detectedFormat.major > major;
+    if (dw->detectedFormat.minor != minor) return dw->detectedFormat.minor > minor;
+    if (dw->detectedFormat.release != release) return dw->detectedFormat.release > release;
+    return dw->detectedFormat.build >= build;
+}
+
+BuiltinFunc VM_findBuiltin(VMContext* ctx, const char* name) {
+    ptrdiff_t idx = shgeti(ctx->builtinMap, (char*) name);
+    if (idx < 0) return nullptr;
+    return ctx->builtinMap[idx].value;
+}
+
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fputc('\n', stderr); \
+        return false; \
+    } \
+} while (0)
+
+static char* copy_string(const char* string) {
+    size_t len = strlen(string);
+    char* out = (char*) malloc(len + 1);
+    memcpy(out, string, len + 1);
+    return out;
+}
+
+static VssnapWireRValue wire_real(double value) {
+    VssnapWireRValue out = {0};
+    out.type = VSSNAP_WIRE_RVALUE_REAL;
+    out.gmlStackType = VSSNAP_WIRE_GML_TYPE_DOUBLE;
+    out.real = value;
+    return out;
+}
+
+static VssnapWireRValue wire_i32(int32_t value) {
+    VssnapWireRValue out = {0};
+    out.type = VSSNAP_WIRE_RVALUE_INT32;
+    out.gmlStackType = VSSNAP_WIRE_GML_TYPE_INT32;
+    out.int32 = value;
+    return out;
+}
+
+static bool encode_decode_dscr(VssnapDscr* value, VssnapDscr** outDecoded, uint8_t** outBytes, size_t* outLen) {
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    if (!vssnap_dscr_encode_wire(value, &writer) || writer.error) {
+        vssnap_wire_writer_free(&writer);
+        return false;
+    }
+    if (!vssnap_dscr_decode_wire(writer.bytes, writer.len, outDecoded)) {
+        vssnap_wire_writer_free(&writer);
+        return false;
+    }
+    *outBytes = writer.bytes;
+    *outLen = writer.len;
+    return true;
+}
+
+static bool reencode_equal_dscr(VssnapDscr* decoded, const uint8_t* bytes, size_t len) {
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    bool ok = vssnap_dscr_encode_wire(decoded, &writer) && !writer.error &&
+        writer.len == len && memcmp(writer.bytes, bytes, len) == 0;
+    vssnap_wire_writer_free(&writer);
+    return ok;
+}
+
+static bool test_dscr_wire_roundtrip(void) {
+    VssnapDscr value = {0};
+    value.dsListCount = 2;
+    value.dsLists = (VssnapDscrRValuePoolSlot*) calloc(2, sizeof(*value.dsLists));
+    value.dsLists[0].itemCount = 2;
+    value.dsLists[0].items = (VssnapWireRValue*) calloc(2, sizeof(VssnapWireRValue));
+    value.dsLists[0].items[0] = wire_real(1.25);
+    value.dsLists[0].items[1] = wire_i32(-4);
+    value.dsLists[1].freed = 1;
+
+    value.dsQueueCount = 1;
+    value.dsQueues = (VssnapDscrRValuePoolSlot*) calloc(1, sizeof(*value.dsQueues));
+    value.dsQueues[0].itemCount = 1;
+    value.dsQueues[0].items = (VssnapWireRValue*) calloc(1, sizeof(VssnapWireRValue));
+    value.dsQueues[0].items[0] = wire_real(2.5);
+
+    value.dsStackCount = 1;
+    value.dsStacks = (VssnapDscrRValuePoolSlot*) calloc(1, sizeof(*value.dsStacks));
+    value.dsStacks[0].freed = 1;
+
+    value.dsPriorityCount = 1;
+    value.dsPriorities = (VssnapDscrDsPrioritySlot*) calloc(1, sizeof(*value.dsPriorities));
+    value.dsPriorities[0].itemCount = 2;
+    value.dsPriorities[0].items = (VssnapDscrDsPriorityItem*) calloc(2, sizeof(VssnapDscrDsPriorityItem));
+    value.dsPriorities[0].items[0].depth = -3.5;
+    value.dsPriorities[0].items[0].item = wire_i32(10);
+    value.dsPriorities[0].items[1].depth = 8.25;
+    value.dsPriorities[0].items[1].item = wire_real(20.0);
+
+    value.dsGridCount = 2;
+    value.dsGrids = (VssnapDscrDsGridSlot*) calloc(2, sizeof(*value.dsGrids));
+    value.dsGrids[0].freed = 1;
+    value.dsGrids[1].width = 2;
+    value.dsGrids[1].height = 2;
+    value.dsGrids[1].cellCount = 4;
+    value.dsGrids[1].cells = (VssnapWireRValue*) calloc(4, sizeof(VssnapWireRValue));
+    for (int i = 0; i < 4; i++) value.dsGrids[1].cells[i] = wire_i32(i + 1);
+
+    value.dsMapCount = 2;
+    value.dsMaps = (VssnapDscrDsMapSlot*) calloc(2, sizeof(*value.dsMaps));
+    value.dsMaps[1].entryCount = 2;
+    value.dsMaps[1].entries = (VssnapDscrDsMapEntry*) calloc(2, sizeof(VssnapDscrDsMapEntry));
+    value.dsMaps[1].entries[0].key = copy_string("z-first-in-table");
+    value.dsMaps[1].entries[0].keyLength = (uint32_t) strlen(value.dsMaps[1].entries[0].key);
+    value.dsMaps[1].entries[0].value = wire_real(30.0);
+    value.dsMaps[1].entries[1].key = copy_string("a-first-in-table");
+    value.dsMaps[1].entries[1].keyLength = (uint32_t) strlen(value.dsMaps[1].entries[1].key);
+    value.dsMaps[1].entries[1].value = wire_i32(31);
+
+    value.bufferCount = 2;
+    value.buffers = (VssnapDscrBufferSlot*) calloc(2, sizeof(*value.buffers));
+    value.buffers[0].isValid = 1;
+    value.buffers[0].size = 5;
+    value.buffers[0].position = 3;
+    value.buffers[0].usedSize = 4;
+    value.buffers[0].alignment = 2;
+    value.buffers[0].type = 1;
+    value.buffers[0].byteLength = 5;
+    value.buffers[0].bytes = (uint8_t*) malloc(5);
+    memcpy(value.buffers[0].bytes, "abcde", 5);
+    value.buffers[1].isValid = 0;
+    value.buffers[1].size = 8;
+    value.buffers[1].position = 7;
+    value.buffers[1].usedSize = 6;
+    value.buffers[1].alignment = 4;
+    value.buffers[1].type = 2;
+
+    value.mpGridCount = 2;
+    value.mpGrids = (VssnapDscrMpGridSlot*) calloc(2, sizeof(*value.mpGrids));
+    value.mpGrids[0].inUse = 0;
+    value.mpGrids[1].inUse = 1;
+    value.mpGrids[1].left = 1.5;
+    value.mpGrids[1].top = -2.5;
+    value.mpGrids[1].hcells = 2;
+    value.mpGrids[1].vcells = 3;
+    value.mpGrids[1].cellWidth = 8.0;
+    value.mpGrids[1].cellHeight = 4.0;
+    value.mpGrids[1].cellCount = 6;
+    value.mpGrids[1].cells = (uint8_t*) malloc(6);
+    uint8_t mpBytes[6] = {0, 1, 0, 1, 1, 0};
+    memcpy(value.mpGrids[1].cells, mpBytes, 6);
+
+    VssnapDscr* decoded = nullptr;
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(encode_decode_dscr(&value, &decoded, &bytes, &len), "DSCR valid wire shape encode/decode failed");
+    CHECK(reencode_equal_dscr(decoded, bytes, len), "DSCR decode/re-encode is not byte equal");
+    CHECK(decoded->dsListCount == 2 && decoded->dsLists[1].freed == 1 && decoded->dsLists[1].itemCount == 0,
+        "DSCR dsList tombstone position did not round-trip exactly");
+    CHECK(decoded->dsMapCount == 2 && decoded->dsMaps[0].entryCount == 0 && decoded->dsMaps[1].entryCount == 2,
+        "DSCR dsMap append-only nullptr slot semantics did not round-trip");
+    CHECK(strcmp(decoded->dsMaps[1].entries[0].key, "z-first-in-table") == 0 &&
+        strcmp(decoded->dsMaps[1].entries[1].key, "a-first-in-table") == 0,
+        "DSCR dsMap exact stb_ds table order was not preserved");
+    CHECK(decoded->buffers[0].position == 3 && decoded->buffers[0].usedSize == 4 &&
+        decoded->buffers[0].byteLength == 5 && memcmp(decoded->buffers[0].bytes, "abcde", 5) == 0 &&
+        decoded->buffers[1].byteLength == 0,
+        "DSCR buffer bytes/position/usedSize/tombstone invariants did not round-trip");
+    CHECK(decoded->mpGrids[1].cellCount == 6 && memcmp(decoded->mpGrids[1].cells, mpBytes, 6) == 0,
+        "DSCR mp-grid cell bytes did not round-trip");
+
+    // Duplicate keys are malformed even though stb_ds itself cannot normally
+    // represent them; decode must name the hard failure rather than collapse.
+    size_t firstKeyOffset = 0;
+    bool found = false;
+    for (size_t i = 0; i + 16 < len; i++) {
+        if (memcmp(bytes + i, "z-first-in-table", 16) == 0) {
+            firstKeyOffset = i;
+            found = true;
+            break;
+        }
+    }
+    CHECK(found, "DSCR test fixture could not locate first serialized key");
+    memcpy(bytes + firstKeyOffset, "a-first-in-table", 16);
+    VssnapDscr* duplicateDecode = nullptr;
+    CHECK(!vssnap_dscr_decode_wire(bytes, len, &duplicateDecode) && duplicateDecode == nullptr,
+        "DSCR duplicate ds_map key on decode did not hard-fail");
+
+    free(bytes);
+    vssnap_dscr_free(decoded);
+    // Manual fixture cleanup. Values are POD wire references; strings are the only owned entries.
+    free(value.dsLists[0].items); free(value.dsLists[1].items); free(value.dsLists);
+    free(value.dsQueues[0].items); free(value.dsQueues);
+    free(value.dsStacks);
+    free(value.dsPriorities[0].items); free(value.dsPriorities);
+    free(value.dsGrids[1].cells); free(value.dsGrids);
+    free(value.dsMaps[1].entries[0].key); free(value.dsMaps[1].entries[1].key); free(value.dsMaps[1].entries); free(value.dsMaps);
+    free(value.buffers[0].bytes); free(value.buffers);
+    free(value.mpGrids[1].cells); free(value.mpGrids);
+    return true;
+}
+
+static bool test_file_time_input_wire_roundtrip(void) {
+    VssnapFile file = {0};
+    file.current.present = 1;
+    file.current.dirty = 1;
+    file.current.pathPresent = 1;
+    file.current.path = copy_string("save.ini");
+    file.current.pathLength = 8;
+    file.current.ini.sectionCount = 2;
+    file.current.ini.sections = (VssnapFileIniSection*) calloc(2, sizeof(VssnapFileIniSection));
+    file.current.ini.sections[0].name = copy_string("z-section");
+    file.current.ini.sections[0].nameLength = 9;
+    file.current.ini.sections[0].keyCount = 2;
+    file.current.ini.sections[0].keys = (VssnapFileIniKey*) calloc(2, sizeof(VssnapFileIniKey));
+    file.current.ini.sections[0].keys[0].key = copy_string("b");
+    file.current.ini.sections[0].keys[0].keyLength = 1;
+    file.current.ini.sections[0].keys[0].value = copy_string("2");
+    file.current.ini.sections[0].keys[0].valueLength = 1;
+    file.current.ini.sections[0].keys[1].key = copy_string("a");
+    file.current.ini.sections[0].keys[1].keyLength = 1;
+    file.current.ini.sections[0].keys[1].value = copy_string("1");
+    file.current.ini.sections[0].keys[1].valueLength = 1;
+    file.current.ini.sections[1].name = copy_string("empty");
+    file.current.ini.sections[1].nameLength = 5;
+    file.cached.present = 1;
+    file.cached.pathPresent = 1;
+    file.cached.path = copy_string("cache.ini");
+    file.cached.pathLength = 9;
+
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_file_encode_wire(&file, &writer) && !writer.error, "FILE valid wire encode failed");
+    VssnapFile* decodedFile = nullptr;
+    CHECK(vssnap_file_decode_wire(writer.bytes, writer.len, &decodedFile), "FILE decode failed");
+    CHECK(decodedFile->current.dirty == 1 && decodedFile->current.ini.sectionCount == 2 &&
+        strcmp(decodedFile->current.ini.sections[0].name, "z-section") == 0 &&
+        strcmp(decodedFile->current.ini.sections[0].keys[0].key, "b") == 0 &&
+        strcmp(decodedFile->current.ini.sections[0].keys[1].key, "a") == 0,
+        "FILE dirty flag or exact IniFile array order did not survive");
+    vssnap_file_free(decodedFile);
+    vssnap_wire_writer_free(&writer);
+
+    VssnapTime timeValue = {0};
+    timeValue.deltaTime = 16666.6666667;
+    timeValue.osTimeMs = 1765000000123.25;
+    timeValue.sessionTimeNanos = UINT64_C(123456789012345);
+    for (int i = 0; i < 16; i++) timeValue.randomState[i] = 0x10000000u + (uint32_t) i;
+    timeValue.randomIndex = 7;
+    timeValue.initialRandomSeed = 0xdeadbeefu;
+    timeValue.randomizeEntropyEnabled = 1;
+    timeValue.gameSpeedOverride = 60.0;
+    timeValue.fps = 59.75;
+    timeValue.fpsReal = 61.25;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_time_encode_wire(&timeValue, &writer) && !writer.error, "TIME valid wire encode failed");
+    VssnapTime* decodedTime = nullptr;
+    CHECK(vssnap_time_decode_wire(writer.bytes, writer.len, &decodedTime), "TIME decode failed");
+    CHECK(decodedTime->randomIndex == 7 && decodedTime->randomState[15] == 0x1000000fu &&
+        decodedTime->initialRandomSeed == 0xdeadbeefu && decodedTime->fpsReal == 61.25,
+        "TIME RNG lane/index/entropy provenance did not round-trip exactly");
+    vssnap_time_free(decodedTime);
+    vssnap_wire_writer_free(&writer);
+
+    VssnapInpt input = {0};
+    input.keyboard.keyDown[39] = 1;
+    input.keyboard.keyPressed[39] = 1;
+    input.keyboard.keyReleased[38] = 1;
+    input.keyboard.keyMap[39] = 37;
+    input.keyboard.lastKey = 39;
+    input.keyboard.lastNonSaveStateKey = 39;
+    input.keyboard.lastChar[0] = 'x';
+    input.keyboard.stringLength = 3;
+    input.keyboard.string = copy_string("abc");
+    input.mouse.screenX = 10.5;
+    input.mouse.screenY = 20.25;
+    input.mouse.normalizedX = 0.25;
+    input.mouse.normalizedY = 0.75;
+    input.mouse.roomX = 33.0;
+    input.mouse.roomY = 44.0;
+    input.mouse.buttonDown[0] = 1;
+    input.mouse.buttonPressed[1] = 1;
+    input.mouse.wheelUp = 1;
+    input.mouse.currentButton = 1;
+    input.mouse.lastButton = 2;
+    input.connectedCount = 1;
+    input.gamepads[0].connectedPrev = 1;
+    input.gamepads[0].connected = 1;
+    input.gamepads[0].jid = 4;
+    input.gamepads[0].description = copy_string("pad desc");
+    input.gamepads[0].descriptionLength = 8;
+    input.gamepads[0].guid = copy_string("guid");
+    input.gamepads[0].guidLength = 4;
+    input.gamepads[0].buttonDown[2] = 1;
+    input.gamepads[0].buttonPressed[2] = 1;
+    input.gamepads[0].buttonValue[2] = 0.5f;
+    input.gamepads[0].axisValue[3] = -0.75f;
+    input.gamepads[0].deadzone = 0.2f;
+    input.gamepads[0].triggerThreshold = 0.3f;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_inpt_encode_wire(&input, &writer) && !writer.error, "INPT valid wire encode failed");
+    VssnapInpt* decodedInput = nullptr;
+    CHECK(vssnap_inpt_decode_wire(writer.bytes, writer.len, &decodedInput), "INPT decode failed");
+    CHECK(decodedInput->keyboard.keyDown[39] == 1 && decodedInput->keyboard.keyMap[39] == 37 &&
+        strcmp(decodedInput->keyboard.string, "abc") == 0 && decodedInput->mouse.roomY == 44.0 &&
+        decodedInput->gamepads[0].axisValue[3] == -0.75f,
+        "INPT keyboard/mouse/gamepad persistent state did not round-trip exactly");
+    vssnap_inpt_free(decodedInput);
+    vssnap_wire_writer_free(&writer);
+
+    // FILE manual fixture cleanup.
+    for (uint32_t si = 0; si < file.current.ini.sectionCount; si++) {
+        for (uint32_t ki = 0; ki < file.current.ini.sections[si].keyCount; ki++) {
+            free(file.current.ini.sections[si].keys[ki].key);
+            free(file.current.ini.sections[si].keys[ki].value);
+        }
+        free(file.current.ini.sections[si].keys);
+        free(file.current.ini.sections[si].name);
+    }
+    free(file.current.ini.sections);
+    free(file.current.path);
+    free(file.cached.path);
+    free(input.keyboard.string);
+    free(input.gamepads[0].description);
+    free(input.gamepads[0].guid);
+    return true;
+}
+
+static bool test_capture_pools_dsmap_scramble(void) {
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+
+    DsMapEntry* map = nullptr;
+    shput(map, copy_string("aaa"), RValue_makeReal(1.0));
+    shput(map, copy_string("bbb"), RValue_makeReal(2.0));
+    shput(map, copy_string("ccc"), RValue_makeReal(3.0));
+    shput(map, copy_string("ddd"), RValue_makeReal(4.0));
+    // stb_ds shdel swap-removes, so the observable iteration order is neither
+    // insertion order nor sorted order. The wire must preserve exactly this.
+    char* doomed = nullptr;
+    ptrdiff_t doomedIndex = shgeti(map, "bbb");
+    CHECK(doomedIndex >= 0, "test ds_map missing key before delete");
+    doomed = map[doomedIndex].key;
+    RValue_free(&map[doomedIndex].value);
+    shdel(map, "bbb");
+    free(doomed);
+    arrput(runner.dsMapPool, map);
+
+    GraphEncoder* encoder = GraphEncoder_create(&vm, &dw);
+    CHECK(encoder != nullptr, "GraphEncoder_create failed for DSCR capture");
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CaptureInstancesError error = {0};
+    CHECK(capture_pools(&runner, encoder, &bytes, &len, &error), "capture_pools failed: %s", error.message);
+    VssnapDscr* decoded = nullptr;
+    CHECK(vssnap_dscr_decode_wire(bytes, len, &decoded), "captured DSCR decode failed");
+    CHECK(decoded->dsMapCount == 1 && decoded->dsMaps[0].entryCount == (uint32_t) shlen(map),
+        "captured dsMap count mismatch after swap-remove scramble");
+    for (uint32_t i = 0; i < decoded->dsMaps[0].entryCount; i++) {
+        CHECK(strcmp(decoded->dsMaps[0].entries[i].key, map[i].key) == 0,
+            "captured dsMap order mismatch at %u after swap-remove: got '%s' expected '%s'",
+            i, decoded->dsMaps[0].entries[i].key, map[i].key);
+    }
+    CHECK(reencode_equal_dscr(decoded, bytes, len), "captured DSCR re-encode not byte equal");
+
+    vssnap_dscr_free(decoded);
+    free(bytes);
+    GraphEncoder_free(encoder);
+    for (ptrdiff_t i = 0; i < shlen(map); i++) free(map[i].key);
+    shfree(map);
+    arrfree(runner.dsMapPool);
+    return true;
+}
+
+static IniFile* make_ini(void) {
+    IniFile* ini = (IniFile*) calloc(1, sizeof(IniFile));
+    ini->capacity = 2;
+    ini->count = 2;
+    ini->sections = (IniSection*) calloc(2, sizeof(IniSection));
+    ini->sections[0].name = copy_string("z-first");
+    ini->sections[0].capacity = 2;
+    ini->sections[0].count = 2;
+    ini->sections[0].keys = (char**) calloc(2, sizeof(char*));
+    ini->sections[0].values = (char**) calloc(2, sizeof(char*));
+    ini->sections[0].keys[0] = copy_string("b");
+    ini->sections[0].values[0] = copy_string("2");
+    ini->sections[0].keys[1] = copy_string("a");
+    ini->sections[0].values[1] = copy_string("1");
+    ini->sections[1].name = copy_string("later");
+    return ini;
+}
+
+static void free_ini(IniFile* ini) {
+    if (ini == nullptr) return;
+    for (int si = 0; si < ini->count; si++) {
+        for (int ki = 0; ki < ini->sections[si].count; ki++) {
+            free(ini->sections[si].keys[ki]);
+            free(ini->sections[si].values[ki]);
+        }
+        free(ini->sections[si].keys);
+        free(ini->sections[si].values);
+        free(ini->sections[si].name);
+    }
+    free(ini->sections);
+    free(ini);
+}
+
+static bool test_capture_file_time_input(void) {
+    Runner runner;
+    memset(&runner, 0, sizeof(runner));
+    runner.currentIni = make_ini();
+    runner.currentIniPath = copy_string("current.ini");
+    runner.currentIniDirty = true;
+    runner.cachedIni = make_ini();
+    runner.cachedIniPath = copy_string("cached.ini");
+
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_file(&runner, &bytes, &len, &error), "capture_file failed: %s", error.message);
+    VssnapFile* decodedFile = nullptr;
+    CHECK(vssnap_file_decode_wire(bytes, len, &decodedFile), "captured FILE decode failed");
+    CHECK(decodedFile->current.dirty == 1 && strcmp(decodedFile->current.path, "current.ini") == 0 &&
+        strcmp(decodedFile->cached.path, "cached.ini") == 0 &&
+        strcmp(decodedFile->current.ini.sections[0].name, "z-first") == 0 &&
+        strcmp(decodedFile->current.ini.sections[0].keys[0].key, "b") == 0,
+        "captured FILE paths/dirty/exact INI array order mismatch");
+    vssnap_file_free(decodedFile);
+    free(bytes);
+
+    runner.deltaTime = 16666.75;
+    runner.virtualTimeEnabled = true;
+    runner.virtualTimeFrameLocked = true;
+    runner.virtualOsTimeMs = 123456789.5;
+    runner.virtualSessionNanos = 987654321;
+    runner.gameSpeedOverride = 30.0;
+    runner.fps = 29.5;
+    runner.fpsReal = 31.5;
+    for (int i = 0; i < 16; i++) runner.random.state[i] = 0xabc00000u + (uint32_t) i;
+    runner.random.index = 13;
+    runner.initialRandomSeed = 424242u;
+    runner.randomizeEntropyEnabled = true;
+    CHECK(capture_time(&runner, &bytes, &len, &error), "capture_time failed: %s", error.message);
+    VssnapTime* decodedTime = nullptr;
+    CHECK(vssnap_time_decode_wire(bytes, len, &decodedTime), "captured TIME decode failed");
+    CHECK(decodedTime->randomIndex == 13 && decodedTime->randomState[3] == 0xabc00003u &&
+        decodedTime->osTimeMs == 123456789.5 && decodedTime->sessionTimeNanos == 987654321 &&
+        decodedTime->initialRandomSeed == 424242u && decodedTime->randomizeEntropyEnabled == 1,
+        "captured TIME logical base/RNG/entropy mismatch");
+    vssnap_time_free(decodedTime);
+    free(bytes);
+
+    runner.deltaTime = NAN;
+    CHECK(!capture_time(&runner, &bytes, &len, &error),
+        "capture_time accepted NaN deltaTime; required-finite negative missing");
+    runner.deltaTime = 16666.75;
+
+    RunnerKeyboardState keyboard = {0};
+    RunnerMouseState mouse = {0};
+    RunnerGamepadState gamepads = {0};
+    keyboard.keyDown[39] = true;
+    keyboard.keyMap[39] = 37;
+    keyboard.lastKey = 39;
+    keyboard.lastNonSaveStateKey = 39;
+    keyboard.lastChar[0] = 'q';
+    memcpy(keyboard.string, "hi", 3);
+    keyboard.stringLen = 2;
+    mouse.screenX = 1.5;
+    mouse.roomY = 88.0;
+    mouse.buttonDown[0] = true;
+    gamepads.connectedCount = 1;
+    gamepads.slots[0].connected = true;
+    gamepads.slots[0].axisValue[1] = 0.25f;
+    snprintf(gamepads.slots[0].description, sizeof(gamepads.slots[0].description), "pad");
+    snprintf(gamepads.slots[0].guid, sizeof(gamepads.slots[0].guid), "guid");
+    runner.keyboard = &keyboard;
+    runner.mouse = &mouse;
+    runner.gamepads = &gamepads;
+    CHECK(capture_input(&runner, &bytes, &len, &error), "capture_input failed: %s", error.message);
+    VssnapInpt* decodedInput = nullptr;
+    CHECK(vssnap_inpt_decode_wire(bytes, len, &decodedInput), "captured INPT decode failed");
+    CHECK(decodedInput->keyboard.keyDown[39] == 1 && decodedInput->keyboard.keyMap[39] == 37 &&
+        strcmp(decodedInput->keyboard.string, "hi") == 0 && decodedInput->mouse.roomY == 88.0 &&
+        decodedInput->gamepads[0].axisValue[1] == 0.25f,
+        "captured INPT exact state mismatch");
+    vssnap_inpt_free(decodedInput);
+    free(bytes);
+
+    free_ini(runner.currentIni);
+    free_ini(runner.cachedIni);
+    free(runner.currentIniPath);
+    free(runner.cachedIniPath);
+    return true;
+}
+
+typedef struct {
+    DataWin dw;
+    VMContext vm;
+    Runner runner;
+    Room rooms[2];
+    RoomLayer layers[2];
+    RoomLayerAssetsData assets;
+    RoomLayerTilesData tilesData;
+    RoomTile legacyTile;
+    SpriteInstance sprite;
+    RoomLayer savedLayers[1];
+    RoomLayerAssetsData savedAssets;
+    RoomTile savedTile;
+    uint32_t tilePixels[4];
+    Instance* savedInstance;
+} RoomFixture;
+
+static void room_fixture_free(RoomFixture* f) {
+    // tileLayerMap is a hash map and TileLayerState is by-value; no per-entry heap allocations in this fixture.
+    if (f->runner.tileLayerMap != nullptr) hmfree(f->runner.tileLayerMap);
+    if (f->runner.savedRoomStates[1].tileLayerMap != nullptr) hmfree(f->runner.savedRoomStates[1].tileLayerMap);
+    size_t runtimeLayerCount = (size_t)arrlen(f->runner.runtimeLayers);
+    for (size_t li = 0; li < runtimeLayerCount; li++) {
+        arrfree(f->runner.runtimeLayers[li].elements);
+        free(f->runner.runtimeLayers[li].dynamicName);
+    }
+    arrfree(f->runner.runtimeLayers);
+    size_t savedRuntimeLayerCount = (size_t)arrlen(f->runner.savedRoomStates[1].runtimeLayers);
+    for (size_t li = 0; li < savedRuntimeLayerCount; li++) {
+        arrfree(f->runner.savedRoomStates[1].runtimeLayers[li].elements);
+        free(f->runner.savedRoomStates[1].runtimeLayers[li].dynamicName);
+    }
+    arrfree(f->runner.savedRoomStates[1].runtimeLayers);
+    arrfree(f->runner.savedRoomStates[1].instances);
+    free(f->runner.savedRoomStates);
+    if (f->runner.instancesById != nullptr) hmfree(f->runner.instancesById);
+    arrfree(f->runner.instances);
+    if (f->savedInstance != nullptr) {
+        if (f->savedInstance->selfVars.entries != nullptr) free(f->savedInstance->selfVars.entries);
+        arrfree(f->savedInstance->collisionCells);
+        free(f->savedInstance);
+    }
+}
+
+static bool test_capture_layers_room(void) {
+    RoomFixture f;
+    memset(&f, 0, sizeof(f));
+    f.runner.vmContext = &f.vm;
+    f.runner.dataWin = &f.dw;
+    f.vm.runner = &f.runner;
+    f.vm.dataWin = &f.dw;
+    f.dw.room.count = 2;
+    f.dw.room.rooms = f.rooms;
+
+    f.sprite.name = "spr_asset_instance";
+    f.sprite.spriteIndex = 9;
+    f.legacyTile.x = 3;
+    f.legacyTile.y = 4;
+    f.legacyTile.width = 16;
+    f.legacyTile.height = 16;
+    f.legacyTile.instanceID = 777;
+    f.assets.legacyTileCount = 1;
+    f.assets.legacyTiles = &f.legacyTile;
+    f.assets.spriteCount = 1;
+    f.assets.sprites = &f.sprite;
+    f.tilePixels[0] = 10; f.tilePixels[1] = 11; f.tilePixels[2] = 12; f.tilePixels[3] = 13;
+    f.tilesData.backgroundIndex = 5;
+    f.tilesData.tilesX = 2;
+    f.tilesData.tilesY = 2;
+    f.tilesData.tileData = f.tilePixels;
+
+    f.layers[0].name = "assets";
+    f.layers[0].id = 77;
+    f.layers[0].type = RoomLayerType_Assets;
+    f.layers[0].depth = -100;
+    f.layers[0].assetsData = &f.assets;
+    f.layers[1].name = "tiles";
+    f.layers[1].id = 88;
+    f.layers[1].type = RoomLayerType_Tiles;
+    f.layers[1].depth = -200;
+    f.layers[1].tilesData = &f.tilesData;
+
+    f.rooms[0].present = true;
+    f.rooms[0].name = "rm_current";
+    f.rooms[0].persistent = false;
+    f.rooms[0].payloadLoaded = true;
+    f.rooms[0].layerCount = 2;
+    f.rooms[0].layers = f.layers;
+    f.rooms[1].present = true;
+    f.rooms[1].name = "rm_saved";
+    f.rooms[1].persistent = true;
+    f.rooms[1].payloadLoaded = true;
+    f.savedTile.x = 8;
+    f.savedAssets.legacyTileCount = 1;
+    f.savedAssets.legacyTiles = &f.savedTile;
+    f.savedLayers[0].name = "saved_assets";
+    f.savedLayers[0].id = 99;
+    f.savedLayers[0].type = RoomLayerType_Assets;
+    f.savedLayers[0].assetsData = &f.savedAssets;
+    f.rooms[1].layerCount = 1;
+    f.rooms[1].layers = f.savedLayers;
+
+    f.runner.currentRoom = &f.rooms[0];
+    f.runner.currentRoomIndex = 0;
+    f.runner.currentRoomOrderPosition = 0;
+    f.runner.backgroundColor = 0x112233;
+    f.runner.drawBackgroundColor = true;
+    f.runner.viewsEnabled = true;
+    f.runner.nextLayerId = 500;
+    f.runner.nextLayerDrawOrder = 44;
+    f.runner.views[0].enabled = true;
+    f.runner.views[0].cameraId = 0;
+    f.runner.defaultCameras[0].allocated = true;
+    f.runner.defaultCameras[0].viewWidth = 320;
+    f.runner.userCameras[0].allocated = true;
+    f.runner.userCameras[0].viewWidth = 640;
+    f.runner.surfaceCamera.allocated = true;
+    f.runner.guiCamera.allocated = true;
+    f.runner.backgrounds[0].visible = true;
+    f.runner.backgrounds[0].backgroundIndex = 3;
+    int32_t tileDepthA = 20;
+    int32_t tileDepthB = -10;
+    hmput(f.runner.tileLayerMap, tileDepthA, ((TileLayerState){ .visible = true, .offsetX = 2.0f, .offsetY = 3.0f }));
+    hmput(f.runner.tileLayerMap, tileDepthB, ((TileLayerState){ .visible = false, .offsetX = -1.0f, .offsetY = -2.0f }));
+
+    RuntimeLayer rl0 = {0};
+    rl0.id = 77; rl0.depth = -100; rl0.drawOrder = 1; rl0.visible = true; rl0.beginScript = -1; rl0.endScript = -1; rl0.shaderIndex = -1;
+    RuntimeLayerElement spriteEl = {0};
+    spriteEl.id = 101; spriteEl.type = RuntimeLayerElementType_Sprite; spriteEl.visible = true; spriteEl.alpha = 0.75f; spriteEl.blend = 0xff00ff;
+    RuntimeSpriteElement spritePayload = {0};
+    spritePayload.name = f.sprite.name;
+    spritePayload.spriteIndex = 9; spritePayload.x = 12; spritePayload.y = 13; spritePayload.scaleX = 2.0f; spritePayload.frameIndex = 1.0f;
+    spriteEl.spriteElement = &spritePayload;
+    arrput(rl0.elements, spriteEl);
+    RuntimeLayerElement tileEl = {0};
+    tileEl.id = 102; tileEl.type = RuntimeLayerElementType_Tile; tileEl.visible = true; tileEl.alpha = 1.0f; tileEl.blend = 0xffffff;
+    tileEl.tileElement = &f.legacyTile;
+    arrput(rl0.elements, tileEl);
+    RuntimeLayerElement deadInstanceEl = {0};
+    deadInstanceEl.id = 103; deadInstanceEl.type = RuntimeLayerElementType_Instance; deadInstanceEl.visible = true;
+    deadInstanceEl.instanceId = 123456;
+    arrput(rl0.elements, deadInstanceEl);
+    arrput(f.runner.runtimeLayers, rl0);
+
+    RuntimeLayer rl1 = {0};
+    rl1.id = 88; rl1.depth = -200; rl1.drawOrder = 2; rl1.visible = true; rl1.beginScript = -1; rl1.endScript = -1; rl1.shaderIndex = -1;
+    RuntimeLayerElement mapEl = {0};
+    mapEl.id = 104; mapEl.type = RuntimeLayerElementType_Tilemap; mapEl.visible = true; mapEl.alpha = 1.0f; mapEl.blend = 0xffffff;
+    mapEl.tilemapData = &f.tilesData;
+    arrput(rl1.elements, mapEl);
+    arrput(f.runner.runtimeLayers, rl1);
+
+    f.runner.savedRoomStates = (SavedRoomState*) calloc(2, sizeof(SavedRoomState));
+    SavedRoomState* saved = &f.runner.savedRoomStates[1];
+    saved->initialized = true;
+    saved->backgroundColor = 0x445566;
+    saved->drawBackgroundColor = true;
+    saved->viewsEnabled = true;
+    saved->backgrounds[1].visible = true;
+    saved->views[0].enabled = true;
+    saved->defaultCameras[0].allocated = true;
+    int32_t savedTileDepth = 7;
+    hmput(saved->tileLayerMap, savedTileDepth, ((TileLayerState){ .visible = true, .offsetX = 5.0f, .offsetY = 6.0f }));
+    RuntimeLayer sl = {0};
+    sl.id = 99; sl.depth = 7; sl.drawOrder = 9; sl.visible = true; sl.dynamic = true; sl.dynamicName = copy_string("saved_dynamic");
+    sl.beginScript = -1; sl.endScript = -1; sl.shaderIndex = -1;
+    RuntimeLayerElement st = {0};
+    st.id = 105; st.type = RuntimeLayerElementType_Tile; st.visible = true; st.tileElement = &f.savedTile;
+    arrput(sl.elements, st);
+    arrput(saved->runtimeLayers, sl);
+    f.savedInstance = Instance_create(100777, 0, 1.0, 2.0);
+    arrput(saved->instances, f.savedInstance);
+
+    GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
+    CHECK(encoder != nullptr, "GraphEncoder_create failed for ROOM capture");
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_layers(&f.runner, encoder, &bytes, &len, &error), "capture_layers failed: %s", error.message);
+    VssnapRoom* decoded = nullptr;
+    CHECK(vssnap_room_decode_wire(bytes, len, &decoded), "captured ROOM decode failed");
+    CHECK(decoded->currentRoomIndex == 0 && decoded->nextLayerId == 500 && decoded->nextLayerDrawOrder == 44,
+        "ROOM scalar layer counters did not round-trip");
+    CHECK(decoded->tileLayerCount == 2 && decoded->tileLayers[0].depth == -10 && decoded->tileLayers[1].depth == 20,
+        "ROOM tileLayerMap is not canonical ascending depth");
+    CHECK(decoded->runtimeLayerCount == 2 && decoded->runtimeLayers[0].id == 77 && decoded->runtimeLayers[1].id == 88,
+        "ROOM runtime layer order not exact");
+    CHECK(decoded->runtimeLayers[0].elementCount == 3 &&
+        decoded->runtimeLayers[0].elements[0].type == RuntimeLayerElementType_Sprite &&
+        decoded->runtimeLayers[0].elements[1].type == RuntimeLayerElementType_Tile &&
+        decoded->runtimeLayers[0].elements[2].type == RuntimeLayerElementType_Instance,
+        "ROOM element order/types not exact");
+    VssnapRoomElement* wireSprite = &decoded->runtimeLayers[0].elements[0];
+    CHECK(wireSprite->spritePresent == 1 && wireSprite->sprite.nameKind == VSSNAP_ROOM_SPRITE_NAME_BORROWED &&
+        wireSprite->sprite.nameRebind.roomIndex == 0 && wireSprite->sprite.nameRebind.layerId == 77 &&
+        wireSprite->sprite.nameRebind.elementIndex == 0,
+        "RuntimeSpriteElement.name borrowed-pointer rebind key mismatch");
+    VssnapRoomElement* wireTile = &decoded->runtimeLayers[0].elements[1];
+    CHECK(wireTile->tilePresent == 1 && wireTile->tileOwned == 0 &&
+        wireTile->tileRebind.roomIndex == 0 && wireTile->tileRebind.layerId == 77 && wireTile->tileRebind.elementIndex == 0 &&
+        wireTile->tile.instanceID == 777,
+        "borrowed tileElement rebind key/full tile payload mismatch");
+    VssnapRoomElement* wireDead = &decoded->runtimeLayers[0].elements[2];
+    CHECK(wireDead->instanceId == 123456 && wireDead->instanceLive == 0,
+        "dead RuntimeLayerElement.instanceId was not serialized as dead instead of hard-failing");
+    VssnapRoomElement* wireMap = &decoded->runtimeLayers[1].elements[0];
+    CHECK(wireMap->tilemapPresent == 1 && wireMap->tilemap.cellCount == 4 &&
+        wireMap->tilemap.tileData[0] == 10 && wireMap->tilemap.tileData[3] == 13 &&
+        wireMap->tilemap.rebind.roomIndex == 0 && wireMap->tilemap.rebind.layerId == 88,
+        "tilemapData full flat integer array/rebind mismatch");
+    CHECK(decoded->savedRoomCount == 1 && decoded->savedRooms[0].roomIndex == 1 &&
+        decoded->savedRooms[0].runtimeLayerCount == 1 && decoded->savedRooms[0].instanceCount == 1 &&
+        decoded->savedRooms[0].tileLayerCount == 1,
+        "savedRoomStates initialized persistent room did not round-trip");
+    CHECK(decoded->savedRooms[0].tileLayers[0].depth == 7,
+        "savedRoomStates tileLayerMap canonical order mismatch");
+    CHECK(decoded->savedRooms[0].instances[0].kind == VSSNAP_GRAPH_REF_INSTANCE,
+        "savedRoomStates instance is not a pure INSTANCE graph ref");
+
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_room_encode_wire(decoded, &writer) && !writer.error && writer.len == len &&
+        memcmp(writer.bytes, bytes, len) == 0, "ROOM decode/re-encode not byte equal");
+    vssnap_wire_writer_free(&writer);
+
+    vssnap_room_free(decoded);
+    free(bytes);
+    GraphEncoder_free(encoder);
+    room_fixture_free(&f);
+    return true;
+}
+
+static void vspc_set_cell(DsGrid* grid, int x, int y, RValue value) {
+    grid->items[x + y * grid->width] = value;
+}
+
+static bool test_capture_vspc_golden(void) {
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    GameObject object;
+    Variable variable;
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    memset(&object, 0, sizeof(object));
+    memset(&variable, 0, sizeof(variable));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+    object.present = true;
+    object.name = "obj_inventory";
+    dw.objt.count = 1;
+    dw.objt.objects = &object;
+    variable.name = "ds_player_info";
+    variable.instanceType = INSTANCE_SELF;
+    variable.varID = 42;
+    dw.vari.variableCount = 1;
+    dw.vari.variables = &variable;
+
+    Instance* inventory = Instance_create(100001, 0, 0.0, 0.0);
+    arrput(runner.instances, inventory);
+    DsGrid empty0 = {0};
+    empty0.freed = true;
+    arrput(runner.dsGridPool, empty0);
+    arrput(runner.dsGridPool, empty0);
+    arrput(runner.dsGridPool, empty0);
+    DsGrid grid = {0};
+    grid.width = 23;
+    grid.height = 4;
+    grid.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
+    for (int i = 0; i < 23 * 4; i++) grid.items[i] = RValue_makeUndefined();
+    vspc_set_cell(&grid, 2, 0, RValue_makeReal(1.5));
+    vspc_set_cell(&grid, 2, 1, RValue_makeInt32(2));
+    vspc_set_cell(&grid, 2, 2, RValue_makeInt64(3));
+    vspc_set_cell(&grid, 2, 3, RValue_makeReal(-0.0));
+    vspc_set_cell(&grid, 4, 2, RValue_makeBool(true));
+    vspc_set_cell(&grid, 4, 3, RValue_makeBool(false));
+    vspc_set_cell(&grid, 5, 2, RValue_makeReal(5.25));
+    vspc_set_cell(&grid, 5, 3, RValue_makeString("lineage"));
+    vspc_set_cell(&grid, 6, 1, RValue_makeInt32(-7));
+    vspc_set_cell(&grid, 6, 3, RValue_makeReal(8.5));
+    vspc_set_cell(&grid, 8, 0, RValue_makeUndefined());
+    vspc_set_cell(&grid, 8, 1, RValue_makeInt64(INT64_C(9000000000000)));
+    vspc_set_cell(&grid, 9, 0, RValue_makeReal(11.0));
+    vspc_set_cell(&grid, 9, 1, RValue_makeString("x"));
+    vspc_set_cell(&grid, 9, 2, RValue_makeReal(13.0));
+    vspc_set_cell(&grid, 9, 3, RValue_makeInt32(14));
+    vspc_set_cell(&grid, 10, 0, RValue_makeReal(15.0));
+    vspc_set_cell(&grid, 10, 1, RValue_makeBool(true));
+    arrput(runner.dsGridPool, grid);
+    RValue* varSlot = IntRValueHashMap_getOrInsertUndefined(&inventory->selfVars, 42);
+    *varSlot = RValue_makeReal(3.0);
+
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "capture_vspc failed: %s", error.message);
+    CHECK(len == 33, "VSPC payload length is %zu, expected exactly 33", len);
+    VssnapVspc* decoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &decoded), "VSPC decode failed");
+    static const uint8_t expected[32] = {
+        0xac,0x05,0xe6,0x3b,0xc4,0xda,0xd2,0xa4,0x03,0xa2,0x00,0x56,0xd4,0x2d,0xfc,0x64,
+        0xe6,0x7f,0xe3,0xbf,0x36,0x51,0xf2,0xc9,0xe8,0x8a,0x4f,0xbf,0xb8,0x74,0x51,0xea
+    };
+    CHECK(decoded->present == 1 && memcmp(decoded->sha256, expected, 32) == 0,
+        "VSPC golden digest mismatch (literal canonical tag table)");
+    vssnap_vspc_free(decoded);
+    free(bytes);
+
+    // Duplicate obj_inventory hard-fails.
+    Instance* duplicate = Instance_create(100002, 0, 0.0, 0.0);
+    arrput(runner.instances, duplicate);
+    CHECK(!capture_vspc(&runner, &bytes, &len, &error), "VSPC accepted >1 obj_inventory instance");
+    arrpop(runner.instances);
+
+    // A non-scalar lineage cell hard-fails.
+    RValue nonScalar = {0};
+    nonScalar.type = RVALUE_ARRAY;
+    vspc_set_cell(&grid, 2, 0, nonScalar);
+    CHECK(!capture_vspc(&runner, &bytes, &len, &error), "VSPC accepted non-scalar lineage cell");
+    vspc_set_cell(&grid, 2, 0, RValue_makeReal(1.5));
+
+    free(grid.items);
+    arrfree(runner.dsGridPool);
+    arrfree(runner.instances);
+    if (inventory->selfVars.entries != nullptr) free(inventory->selfVars.entries);
+    arrfree(inventory->collisionCells);
+    arrfree(duplicate->collisionCells);
+    free(inventory);
+    free(duplicate);
+    return true;
+}
+
+static bool test_has_streams_true(const AudioSystem* audio) {
+    (void) audio;
+    return true;
+}
+
+static bool test_unsupported_matrix(void) {
+    Runner runner;
+    memset(&runner, 0, sizeof(runner));
+    runner.currentVertexFormatId = 1;
+    runner.xboxAccountPickerPendingId = -1;
+    CHECK(capture_unsupported_find_active(&runner) == nullptr,
+        "idle runner was not idle: %s", capture_unsupported_find_active(&runner));
+
+    runner.physics = (struct PhysicsEngine*) (uintptr_t) 1;
+    const char* reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "physics") != nullptr, "physics hard-fail reason missing");
+    runner.physics = nullptr;
+
+    ParticleSystem particleSystem = {0};
+    arrput(runner.particleSystemPool, particleSystem);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "particles") != nullptr, "particles hard-fail reason missing");
+    arrfree(runner.particleSystemPool);
+    runner.particleSystemPool = nullptr;
+
+    runner.vertexFormatBit = 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "vertex") != nullptr, "vertexFormatBit hard-fail reason missing");
+    runner.vertexFormatBit = 0;
+    runner.currentVertexFormatId = 0;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "currentVertexFormatId") != nullptr,
+        "currentVertexFormatId idle sentinel wrong (idle is 1, not 0)");
+    runner.currentVertexFormatId = 1;
+
+    runner.xboxAccountPickerPendingId = 0;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "xboxAccountPickerPendingId") != nullptr,
+        "xboxAccountPickerPendingId idle sentinel wrong (idle is -1, not 0)");
+    runner.xboxAccountPickerPendingId = -1;
+    runner.asyncBufferGroupActive = true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "async") != nullptr, "async hard-fail reason missing");
+    runner.asyncBufferGroupActive = false;
+
+    CallLaterEntry callLater = {0};
+    arrput(runner.callLaterEntries, callLater);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "call_later") != nullptr, "call_later hard-fail reason missing");
+    arrfree(runner.callLaterEntries);
+    runner.callLaterEntries = nullptr;
+
+    AudioSystem audio;
+    AudioSystemVtable audioVtable;
+    memset(&audio, 0, sizeof(audio));
+    memset(&audioVtable, 0, sizeof(audioVtable));
+    audio.vtable = &audioVtable;
+    runner.audioSystem = &audio;
+    CHECK(capture_unsupported_find_active(&runner) == nullptr,
+        "guarded missing hasActiveStreams vtable hook was not treated as no streams");
+    audioVtable.hasActiveStreams = test_has_streams_true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "audio") != nullptr, "active audio stream hard-fail reason missing");
+    audioVtable.hasActiveStreams = nullptr;
+    int dummyFmod = 0;
+    audio.fmodSystem = (struct FmodSystem*) &dummyFmod;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "fmodSystem") != nullptr, "fmodSystem hard-fail reason missing");
+    audio.fmodSystem = nullptr;
+    runner.audioSystem = nullptr;
+
+    runner.openTextFiles[3].isOpen = true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "openTextFiles") != nullptr, "open text file hard-fail reason missing");
+    runner.openTextFiles[3].isOpen = false;
+    runner.openBinaryFiles[2].isOpen = true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "openBinaryFiles") != nullptr, "open binary file hard-fail reason missing");
+    runner.openBinaryFiles[2].isOpen = false;
+    arrput(runner.fileFindResults, copy_string("file.txt"));
+    runner.fileFindPosition = 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "file_find") != nullptr, "active file_find hard-fail reason missing");
+    free(runner.fileFindResults[0]);
+    arrfree(runner.fileFindResults);
+    runner.fileFindResults = nullptr;
+    runner.fileFindPosition = 0;
+
+    Renderer renderer;
+    memset(&renderer, 0, sizeof(renderer));
+    runner.renderer = &renderer;
+    CHECK(capture_unsupported_find_active(&runner) == nullptr,
+        "null/default D3D state was incorrectly nontrivial");
+    renderer.d3d = (D3DState*) calloc(1, sizeof(D3DState));
+    renderer.d3d->write = true;
+    renderer.d3d->perspective = true;
+    CHECK(capture_unsupported_find_active(&runner) == nullptr,
+        "default allocated D3D state was incorrectly nontrivial");
+    renderer.d3d->write = false;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "d3d") != nullptr, "d3d write=false hard-fail reason missing");
+    free(renderer.d3d);
+    renderer.d3d = nullptr;
+    renderer.drawDepth = 0.01f;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "drawDepth") != nullptr, "d3d drawDepth hard-fail reason missing");
+
+    return true;
+}
+
+typedef bool (*TestFn)(void);
+
+static bool run_test(const char* name, TestFn fn) {
+    bool ok = fn();
+    printf("%s: %s\n", name, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int main(void) {
+    int failures = 0;
+    if (!run_test("dscr wire roundtrip", test_dscr_wire_roundtrip)) failures++;
+    if (!run_test("file/time/input wire roundtrip", test_file_time_input_wire_roundtrip)) failures++;
+    if (!run_test("capture pools ds_map scramble", test_capture_pools_dsmap_scramble)) failures++;
+    if (!run_test("capture file/time/input", test_capture_file_time_input)) failures++;
+    if (!run_test("capture layers room", test_capture_layers_room)) failures++;
+    if (!run_test("capture vspc golden", test_capture_vspc_golden)) failures++;
+    if (!run_test("unsupported matrix", test_unsupported_matrix)) failures++;
+    if (failures != 0) {
+        fprintf(stderr, "capture_pools: %d test group(s) failed\n", failures);
+        return 1;
+    }
+    puts("capture_pools: PASS");
+    return 0;
+}
