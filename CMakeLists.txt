@@ -432,9 +432,16 @@ add_library(butterscotch_vssnap STATIC
     src/snapshot/digs.c
     src/snapshot/vssnap.c
     src/snapshot/vssnap_chunks.c
+    src/snapshot/vssnap_json.c
 )
 target_include_directories(butterscotch_vssnap PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
+
+# Host inspection tool for VSSNAP1 containers. It is deliberately outside the
+# engine src glob and links the dependency-free layer-1 wire library only:
+# JSON rendering is diagnostic output, never an authoritative decode/restore path.
+add_executable(snapdump tools/snapdump.c)
+target_link_libraries(snapdump PRIVATE butterscotch_vssnap)
 
 # Layer-2 production object-graph adapter. This library intentionally contains
 # only snapshot/*.c production translation units; engine model objects stay in
@@ -1282,6 +1289,23 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_capture_semantic PRIVATE m)
     endif()
     add_test(NAME capture_semantic COMMAND test_capture_semantic)
+
+    add_executable(test_capture_completeness
+        tests/test_capture_completeness.c
+    )
+    target_include_directories(test_capture_completeness PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/tests
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_link_libraries(test_capture_completeness PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_capture_completeness PRIVATE m)
+    endif()
+    add_test(NAME capture_completeness COMMAND test_capture_completeness)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph
