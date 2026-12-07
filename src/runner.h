@@ -242,9 +242,11 @@ typedef struct {
     uint32_t blend; // GameMaker-HTML5's m_imageBlend
     RuntimeBackgroundElement* backgroundElement; // owned; set for every background element
     RuntimeSpriteElement* spriteElement; // owned; nullptr if type != Sprite
-    RoomTile* tileElement; // borrowed (legacyTiles) or owned (layer_tile_create); nullptr if type != Tile
+    RoomTile* tileElement; // borrowed (legacyTiles) or owned (layer_tile_create/persistent-room copy); nullptr if type != Tile
     bool tileElementOwned; // true if tileElement was heap-allocated and must be freed
-    RoomLayerTilesData* tilemapData; // borrowed, points into the parsed RoomLayer; nullptr if type != Tilemap
+    bool tileElementDynamic; // true only for layer_tile_create elements; owned persisted copies of parsed tiles are not dynamic drawables
+    RoomLayerTilesData* tilemapData; // borrowed parsed RoomLayer data or owned persistent-room copy; nullptr if type != Tilemap
+    bool tilemapDataOwned; // true if tilemapData and its tileData cells were heap-allocated and must be freed
     int32_t instanceId; // only valid if type == Instance; the instance may have died since, so callers must check liveness
 } RuntimeLayerElement;
 
@@ -1052,6 +1054,7 @@ void Runner_moveInstanceToDepthLayer(Runner* runner, Instance* inst, int32_t dep
 void Runner_removeInstanceLayerElement(Runner* runner, int32_t instanceId);
 uint32_t Runner_getNextLayerId(Runner* runner);
 void Runner_freeRuntimeLayer(RuntimeLayer* runtimeLayer);
+void Runner_makeRuntimeLayersTileDataSelfContained(RuntimeLayer* runtimeLayers);
 // Sets the active state of the instance
 static inline void Runner_setActiveState(Runner* runner, Instance* instance, bool active) {
 #ifdef ENABLE_VM_TRACING

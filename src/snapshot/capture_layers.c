@@ -129,6 +129,12 @@ static bool capture_layers_find_parsed_layer(Runner* runner, int32_t roomIndex, 
             "borrowed room layer payload roomIndex %d outside ROOM chunk", roomIndex);
     }
     Room* room = &runner->dataWin->room.rooms[roomIndex];
+    if (!room->payloadLoaded && runner->dataWin->lazyLoadRooms && runner->dataWin->lazyLoadFile != nullptr) {
+        // Rebinding borrowed immutable payloads (notably RuntimeSpriteElement.name)
+        // requires the parsed layer table. Room payloads are a reloadable cache;
+        // use the engine's lazy loader rather than reading or trusting borrowed memory.
+        DataWin_loadRoomPayload(runner->dataWin, roomIndex);
+    }
     if (!room->payloadLoaded || room->layers == nullptr) {
         return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
             "borrowed room layer payload for room %d is not loaded", roomIndex);
@@ -218,9 +224,19 @@ static bool capture_layers_instance_live(Runner* runner, int32_t instanceId) {
 }
 
 static bool capture_layers_fill_tilemap(Runner* runner, int32_t roomIndex, uint32_t layerId,
-                                        const RoomLayerTilesData* src, VssnapRoomTilemapData* out,
-                                        CaptureInstancesError* error) {
-    if (!capture_layers_rebind_tilemap(runner, roomIndex, layerId, src, &out->rebind, error)) return false;
+                                        const RoomLayerTilesData* src, bool ownedCopy,
+                                        VssnapRoomTilemapData* out, CaptureInstancesError* error) {
+    if (ownedCopy) {
+        // Persistent-room copies are self-contained. The rebind remains the
+        // semantic parsed-room/layer identity needed by restore, but capture must
+        // not require (or dereference) the possibly-unloaded payload to prove it.
+        out->rebind.present = 1;
+        out->rebind.roomIndex = roomIndex;
+        out->rebind.layerId = layerId;
+        out->rebind.elementIndex = 0;
+    } else if (!capture_layers_rebind_tilemap(runner, roomIndex, layerId, src, &out->rebind, error)) {
+        return false;
+    }
     out->backgroundIndex = src->backgroundIndex;
     out->tilesX = src->tilesX;
     out->tilesY = src->tilesY;
@@ -305,10 +321,13 @@ static bool capture_layers_fill_element(Runner* runner, int32_t roomIndex, uint3
             else {
                 out->tilePresent = 1;
                 out->tileOwned = src->tileElementOwned ? 1 : 0;
-                capture_layers_copy_tile(src->tileElement, &out->tile);
+                // Validate/rebind borrowed storage before copying it. Reordering
+                // these operations is load-bearing: a borrowed pointer may belong
+                // to a lazily-unloaded payload, so copying first is a UAF.
                 if (!src->tileElementOwned &&
                     !capture_layers_rebind_tile(runner, roomIndex, layerId, src->tileElement,
                         &out->tileRebind, error)) return false;
+                capture_layers_copy_tile(src->tileElement, &out->tile);
             }
             break;
         case RuntimeLayerElementType_Tilemap:
@@ -317,7 +336,7 @@ static bool capture_layers_fill_element(Runner* runner, int32_t roomIndex, uint3
             else {
                 out->tilemapPresent = 1;
                 if (!capture_layers_fill_tilemap(runner, roomIndex, layerId, src->tilemapData,
-                    &out->tilemap, error)) return false;
+                    src->tilemapDataOwned, &out->tilemap, error)) return false;
             }
             break;
         default:

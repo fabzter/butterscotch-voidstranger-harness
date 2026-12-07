@@ -30,13 +30,6 @@ void platformLog(const logType type, const char* format, va_list va) {
     vfprintf(stderr, format, va);
 }
 
-bool DataWin_isVersionAtLeast(const DataWin* dw, uint32_t major, uint32_t minor, uint32_t release, uint32_t build) {
-    if (dw->detectedFormat.major != major) return dw->detectedFormat.major > major;
-    if (dw->detectedFormat.minor != minor) return dw->detectedFormat.minor > minor;
-    if (dw->detectedFormat.release != release) return dw->detectedFormat.release > release;
-    return dw->detectedFormat.build >= build;
-}
-
 BuiltinFunc VM_findBuiltin(VMContext* ctx, const char* name) {
     ptrdiff_t idx = shgeti(ctx->builtinMap, (char*) name);
     if (idx < 0) return nullptr;
@@ -215,8 +208,11 @@ static bool test_dscr_wire_roundtrip(void) {
     CHECK(found, "DSCR test fixture could not locate first serialized key");
     memcpy(bytes + firstKeyOffset, "a-first-in-table", 16);
     VssnapDscr* duplicateDecode = nullptr;
-    CHECK(!vssnap_dscr_decode_wire(bytes, len, &duplicateDecode) && duplicateDecode == nullptr,
+    const char* duplicateReason = nullptr;
+    CHECK(!vssnap_dscr_decode_wire_ex(bytes, len, &duplicateDecode, &duplicateReason) && duplicateDecode == nullptr,
         "DSCR duplicate ds_map key on decode did not hard-fail");
+    CHECK(duplicateReason != nullptr && strcmp(duplicateReason, "duplicate ds_map key") == 0,
+        "DSCR duplicate-key failure reason mismatch: %s", duplicateReason != nullptr ? duplicateReason : "(null)");
 
     free(bytes);
     vssnap_dscr_free(decoded);
@@ -230,6 +226,19 @@ static bool test_dscr_wire_roundtrip(void) {
     free(value.buffers[0].bytes); free(value.buffers);
     free(value.mpGrids[1].cells); free(value.mpGrids);
     return true;
+}
+
+static void write_test_file_state_wire(VssnapWireWriter* writer, uint8_t present, uint8_t dirty, uint8_t pathPresent) {
+    vssnap_wire_write_u8(writer, present);
+    vssnap_wire_write_u8(writer, dirty);
+    vssnap_wire_write_u8(writer, pathPresent);
+    if (pathPresent) {
+        vssnap_wire_write_u32(writer, 1);
+        vssnap_wire_write_bytes(writer, "x", 1);
+    } else {
+        vssnap_wire_write_u32(writer, 0);
+    }
+    vssnap_wire_write_u32(writer, 0); // INI sectionCount
 }
 
 static bool test_file_time_input_wire_roundtrip(void) {
@@ -272,6 +281,52 @@ static bool test_file_time_input_wire_roundtrip(void) {
         "FILE dirty flag or exact IniFile array order did not survive");
     vssnap_file_free(decodedFile);
     vssnap_wire_writer_free(&writer);
+
+    // An absent current/cached INI must not carry path identity. Encode fails
+    // at validation, and hand-built wire bytes with the same impossible shape
+    // fail decode validation too.
+    VssnapFile absentWithPath = {0};
+    absentWithPath.current.present = 0;
+    absentWithPath.current.dirty = 1; // legal residual bit; path is the illegal part
+    absentWithPath.current.pathPresent = 1;
+    absentWithPath.current.path = copy_string("x");
+    absentWithPath.current.pathLength = 1;
+    CHECK(vssnap_file_validate_wire_shape(&absentWithPath) != nullptr,
+        "absent current FILE state with pathPresent did not fail validation");
+    VssnapWireWriter invalidEncodeWriter;
+    vssnap_wire_writer_init(&invalidEncodeWriter);
+    CHECK(!vssnap_file_encode_wire(&absentWithPath, &invalidEncodeWriter),
+        "absent current FILE state with pathPresent did not fail encode");
+    vssnap_wire_writer_free(&invalidEncodeWriter);
+    free(absentWithPath.current.path);
+
+    vssnap_wire_writer_init(&invalidEncodeWriter);
+    write_test_file_state_wire(&invalidEncodeWriter, 0, 1, 1); // current: absent, dirty, impossible path
+    write_test_file_state_wire(&invalidEncodeWriter, 0, 0, 0); // cached
+    vssnap_wire_write_u32(&invalidEncodeWriter, 0);
+    VssnapFile* invalidDecoded = nullptr;
+    CHECK(!vssnap_file_decode_wire(invalidEncodeWriter.bytes, invalidEncodeWriter.len, &invalidDecoded) && invalidDecoded == nullptr,
+        "wire absent current FILE state with pathPresent did not fail decode");
+    vssnap_wire_writer_free(&invalidEncodeWriter);
+
+    absentWithPath.current.pathPresent = 0;
+    absentWithPath.current.dirty = 0;
+    absentWithPath.cached.present = 0;
+    absentWithPath.cached.pathPresent = 1;
+    absentWithPath.cached.path = copy_string("x");
+    absentWithPath.cached.pathLength = 1;
+    CHECK(vssnap_file_validate_wire_shape(&absentWithPath) != nullptr,
+        "absent cached FILE state with pathPresent did not fail validation");
+    free(absentWithPath.cached.path);
+
+    vssnap_wire_writer_init(&invalidEncodeWriter);
+    write_test_file_state_wire(&invalidEncodeWriter, 0, 0, 0); // current
+    write_test_file_state_wire(&invalidEncodeWriter, 0, 0, 1); // cached: absent, impossible path
+    vssnap_wire_write_u32(&invalidEncodeWriter, 0);
+    invalidDecoded = nullptr;
+    CHECK(!vssnap_file_decode_wire(invalidEncodeWriter.bytes, invalidEncodeWriter.len, &invalidDecoded) && invalidDecoded == nullptr,
+        "wire absent cached FILE state with pathPresent did not fail decode");
+    vssnap_wire_writer_free(&invalidEncodeWriter);
 
     VssnapTime timeValue = {0};
     timeValue.deltaTime = 16666.6666667;
@@ -386,6 +441,27 @@ static bool test_capture_pools_dsmap_scramble(void) {
     free(doomed);
     arrput(runner.dsMapPool, map);
 
+    // Zero-width/zero-height live ds_grids are legal GMS shapes. They carry no
+    // cell allocation at all and must not be confused with inconsistent state.
+    DsGrid zeroHeightGrid = {0};
+    zeroHeightGrid.width = 0;
+    zeroHeightGrid.height = 3;
+    arrput(runner.dsGridPool, zeroHeightGrid);
+    DsGrid zeroWidthGrid = {0};
+    zeroWidthGrid.width = 2;
+    zeroWidthGrid.height = 0;
+    arrput(runner.dsGridPool, zeroWidthGrid);
+    DsGrid zeroZeroGrid = {0};
+    arrput(runner.dsGridPool, zeroZeroGrid);
+
+    // A valid fixed buffer created from an empty file is exactly size=0,
+    // position=0, usedSize=0 with no backing bytes.
+    GmlBuffer emptyBuffer = {0};
+    emptyBuffer.isValid = true;
+    emptyBuffer.alignment = 1;
+    emptyBuffer.type = GML_BUFFER_FIXED;
+    arrput(runner.gmlBufferPool, emptyBuffer);
+
     GraphEncoder* encoder = GraphEncoder_create(&vm, &dw);
     CHECK(encoder != nullptr, "GraphEncoder_create failed for DSCR capture");
     uint8_t* bytes = nullptr;
@@ -401,6 +477,19 @@ static bool test_capture_pools_dsmap_scramble(void) {
             "captured dsMap order mismatch at %u after swap-remove: got '%s' expected '%s'",
             i, decoded->dsMaps[0].entries[i].key, map[i].key);
     }
+    CHECK(decoded->dsGridCount == 3 &&
+        decoded->dsGrids[0].width == 0 && decoded->dsGrids[0].height == 3 &&
+        decoded->dsGrids[1].width == 2 && decoded->dsGrids[1].height == 0 &&
+        decoded->dsGrids[2].width == 0 && decoded->dsGrids[2].height == 0,
+        "zero-dimension dsGrid shapes did not round-trip");
+    for (uint32_t i = 0; i < 3; i++) {
+        CHECK(decoded->dsGrids[i].freed == 0 && decoded->dsGrids[i].cellCount == 0 && decoded->dsGrids[i].cells == nullptr,
+            "zero-dimension dsGrid slot %u did not serialize as zero cells/null payload", i);
+    }
+    CHECK(decoded->bufferCount == 1 && decoded->buffers[0].isValid == 1 &&
+        decoded->buffers[0].size == 0 && decoded->buffers[0].position == 0 && decoded->buffers[0].usedSize == 0 &&
+        decoded->buffers[0].byteLength == 0 && decoded->buffers[0].bytes == nullptr,
+        "empty-file zero-size buffer did not round-trip exactly");
     CHECK(reencode_equal_dscr(decoded, bytes, len), "captured DSCR re-encode not byte equal");
 
     vssnap_dscr_free(decoded);
@@ -409,6 +498,139 @@ static bool test_capture_pools_dsmap_scramble(void) {
     for (ptrdiff_t i = 0; i < shlen(map); i++) free(map[i].key);
     shfree(map);
     arrfree(runner.dsMapPool);
+    arrfree(runner.dsGridPool);
+    arrfree(runner.gmlBufferPool);
+    return true;
+}
+
+static void write_dscr_counts(VssnapWireWriter* writer, uint32_t gridCount, uint32_t bufferCount) {
+    vssnap_wire_write_u32(writer, 0); // dsListCount
+    vssnap_wire_write_u32(writer, 0); // dsQueueCount
+    vssnap_wire_write_u32(writer, 0); // dsStackCount
+    vssnap_wire_write_u32(writer, 0); // dsPriorityCount
+    vssnap_wire_write_u32(writer, gridCount);
+    vssnap_wire_write_u32(writer, 0); // dsMapCount
+    vssnap_wire_write_u32(writer, bufferCount);
+    vssnap_wire_write_u32(writer, 0); // mpGridCount
+    vssnap_wire_write_u32(writer, 0); // reserved0
+}
+
+static bool test_dscr_zero_shape_negative_validation(void) {
+    // Malformed negative dimensions must survive the full decode path and then
+    // fail validation with a named reason (not be reinterpreted as huge u32s).
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    write_dscr_counts(&writer, 1, 0);
+    vssnap_wire_write_u8(&writer, 0);
+    vssnap_wire_write_u32(&writer, (uint32_t)-1);
+    vssnap_wire_write_u32(&writer, 1);
+    vssnap_wire_write_u64(&writer, 0);
+    VssnapDscr* decoded = nullptr;
+    const char* reason = nullptr;
+    CHECK(!vssnap_dscr_decode_wire_ex(writer.bytes, writer.len, &decoded, &reason) && decoded == nullptr,
+        "negative-width dsGrid wire did not hard-fail");
+    CHECK(reason != nullptr && strstr(reason, "negative") != nullptr,
+        "negative-width dsGrid decode reason mismatch: %s", reason != nullptr ? reason : "(null)");
+    vssnap_wire_writer_free(&writer);
+
+    // width*height/cellCount disagreement is malformed even when dimensions are positive.
+    vssnap_wire_writer_init(&writer);
+    write_dscr_counts(&writer, 1, 0);
+    vssnap_wire_write_u8(&writer, 0);
+    vssnap_wire_write_u32(&writer, 1);
+    vssnap_wire_write_u32(&writer, 1);
+    vssnap_wire_write_u64(&writer, 0);
+    decoded = nullptr;
+    reason = nullptr;
+    CHECK(!vssnap_dscr_decode_wire_ex(writer.bytes, writer.len, &decoded, &reason) && decoded == nullptr,
+        "cellCount mismatch dsGrid wire did not hard-fail");
+    CHECK(reason != nullptr && strstr(reason, "width*height") != nullptr,
+        "cellCount mismatch dsGrid decode reason mismatch: %s", reason != nullptr ? reason : "(null)");
+    vssnap_wire_writer_free(&writer);
+
+    // Nonzero cellCount with a null cell payload is impossible on a valid wire;
+    // validate the decoded-shape fence directly as well.
+    VssnapDscr manual = {0};
+    VssnapDscrDsGridSlot nullCells = {0};
+    nullCells.width = 1;
+    nullCells.height = 1;
+    nullCells.cellCount = 1;
+    manual.dsGridCount = 1;
+    manual.dsGrids = &nullCells;
+    CHECK(vssnap_dscr_validate_wire_shape(&manual) != nullptr,
+        "nonzero dsGrid cellCount/null cells wire shape did not hard-fail validation");
+    VssnapWireRValue strayCell = wire_i32(1);
+    nullCells.cellCount = 0;
+    nullCells.width = 0;
+    nullCells.height = 0;
+    nullCells.cells = &strayCell;
+    CHECK(vssnap_dscr_validate_wire_shape(&manual) != nullptr,
+        "zero dsGrid cellCount/nonnull cells wire shape did not hard-fail validation");
+
+    // Negative buffer size is malformed even with a zero byte payload.
+    vssnap_wire_writer_init(&writer);
+    write_dscr_counts(&writer, 0, 1);
+    vssnap_wire_write_u8(&writer, 1);
+    vssnap_wire_write_u32(&writer, (uint32_t)-1);
+    vssnap_wire_write_u32(&writer, 0);
+    vssnap_wire_write_u32(&writer, 0);
+    vssnap_wire_write_u32(&writer, 1);
+    vssnap_wire_write_u32(&writer, GML_BUFFER_FIXED);
+    vssnap_wire_write_u64(&writer, 0);
+    decoded = nullptr;
+    reason = nullptr;
+    CHECK(!vssnap_dscr_decode_wire_ex(writer.bytes, writer.len, &decoded, &reason) && decoded == nullptr,
+        "negative-size buffer wire did not hard-fail");
+    CHECK(reason != nullptr && strstr(reason, "negative") != nullptr,
+        "negative-size buffer decode reason mismatch: %s", reason != nullptr ? reason : "(null)");
+    vssnap_wire_writer_free(&writer);
+
+    // Capture-side malformed live shapes are fail-closed before serialization.
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+    DsGrid negativeGrid = {0};
+    negativeGrid.width = -1;
+    negativeGrid.height = 1;
+    arrput(runner.dsGridPool, negativeGrid);
+    GraphEncoder* encoder = GraphEncoder_create(&vm, &dw);
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(!capture_pools(&runner, encoder, &bytes, &len, &error) && bytes == nullptr,
+        "negative-dimension live dsGrid capture did not hard-fail");
+    GraphEncoder_free(encoder);
+    arrfree(runner.dsGridPool);
+
+    DsGrid missingCells = {0};
+    missingCells.width = 1;
+    missingCells.height = 1;
+    arrput(runner.dsGridPool, missingCells);
+    encoder = GraphEncoder_create(&vm, &dw);
+    memset(&error, 0, sizeof(error));
+    CHECK(!capture_pools(&runner, encoder, &bytes, &len, &error) && bytes == nullptr,
+        "null-payload nonzero live dsGrid capture did not hard-fail");
+    GraphEncoder_free(encoder);
+    arrfree(runner.dsGridPool);
+
+    GmlBuffer negativeBuffer = {0};
+    negativeBuffer.isValid = true;
+    negativeBuffer.size = -1;
+    negativeBuffer.alignment = 1;
+    arrput(runner.gmlBufferPool, negativeBuffer);
+    encoder = GraphEncoder_create(&vm, &dw);
+    memset(&error, 0, sizeof(error));
+    CHECK(!capture_pools(&runner, encoder, &bytes, &len, &error) && bytes == nullptr,
+        "negative-size live buffer capture did not hard-fail");
+    GraphEncoder_free(encoder);
+    arrfree(runner.gmlBufferPool);
     return true;
 }
 
@@ -467,6 +689,28 @@ static bool test_capture_file_time_input(void) {
         "captured FILE paths/dirty/exact INI array order mismatch");
     vssnap_file_free(decodedFile);
     free(bytes);
+
+    // ini_close leaves currentIniDirty untouched. A closed-but-dirty residual
+    // bit is therefore legal serialized state and must round-trip exactly even
+    // though no current INI payload/path exists.
+    IniFile* openedCurrentIni = runner.currentIni;
+    char* openedCurrentIniPath = runner.currentIniPath;
+    runner.currentIni = nullptr;
+    runner.currentIniPath = nullptr;
+    runner.currentIniDirty = true;
+    memset(&error, 0, sizeof(error));
+    bytes = nullptr;
+    len = 0;
+    CHECK(capture_file(&runner, &bytes, &len, &error), "closed-dirty capture_file failed: %s", error.message);
+    decodedFile = nullptr;
+    CHECK(vssnap_file_decode_wire(bytes, len, &decodedFile), "closed-dirty captured FILE decode failed");
+    CHECK(decodedFile->current.present == 0 && decodedFile->current.dirty == 1 &&
+        decodedFile->current.pathPresent == 0 && decodedFile->current.ini.sectionCount == 0,
+        "closed-dirty residual FILE dirty bit did not serialize exactly");
+    vssnap_file_free(decodedFile);
+    free(bytes);
+    runner.currentIni = openedCurrentIni;
+    runner.currentIniPath = openedCurrentIniPath;
 
     runner.deltaTime = 16666.75;
     runner.virtualTimeEnabled = true;
@@ -556,14 +800,12 @@ static void room_fixture_free(RoomFixture* f) {
     if (f->runner.savedRoomStates[1].tileLayerMap != nullptr) hmfree(f->runner.savedRoomStates[1].tileLayerMap);
     size_t runtimeLayerCount = (size_t)arrlen(f->runner.runtimeLayers);
     for (size_t li = 0; li < runtimeLayerCount; li++) {
-        arrfree(f->runner.runtimeLayers[li].elements);
-        free(f->runner.runtimeLayers[li].dynamicName);
+        Runner_freeRuntimeLayer(&f->runner.runtimeLayers[li]);
     }
     arrfree(f->runner.runtimeLayers);
     size_t savedRuntimeLayerCount = (size_t)arrlen(f->runner.savedRoomStates[1].runtimeLayers);
     for (size_t li = 0; li < savedRuntimeLayerCount; li++) {
-        arrfree(f->runner.savedRoomStates[1].runtimeLayers[li].elements);
-        free(f->runner.savedRoomStates[1].runtimeLayers[li].dynamicName);
+        Runner_freeRuntimeLayer(&f->runner.savedRoomStates[1].runtimeLayers[li]);
     }
     arrfree(f->runner.savedRoomStates[1].runtimeLayers);
     arrfree(f->runner.savedRoomStates[1].instances);
@@ -662,15 +904,36 @@ static bool test_capture_layers_room(void) {
     rl0.id = 77; rl0.depth = -100; rl0.drawOrder = 1; rl0.visible = true; rl0.beginScript = -1; rl0.endScript = -1; rl0.shaderIndex = -1;
     RuntimeLayerElement spriteEl = {0};
     spriteEl.id = 101; spriteEl.type = RuntimeLayerElementType_Sprite; spriteEl.visible = true; spriteEl.alpha = 0.75f; spriteEl.blend = 0xff00ff;
-    RuntimeSpriteElement spritePayload = {0};
-    spritePayload.name = f.sprite.name;
-    spritePayload.spriteIndex = 9; spritePayload.x = 12; spritePayload.y = 13; spritePayload.scaleX = 2.0f; spritePayload.frameIndex = 1.0f;
-    spriteEl.spriteElement = &spritePayload;
+    RuntimeSpriteElement* spritePayload = (RuntimeSpriteElement*) calloc(1, sizeof(RuntimeSpriteElement));
+    spritePayload->name = f.sprite.name;
+    spritePayload->spriteIndex = 9; spritePayload->x = 12; spritePayload->y = 13; spritePayload->scaleX = 2.0f; spritePayload->frameIndex = 1.0f;
+    spriteEl.spriteElement = spritePayload;
     arrput(rl0.elements, spriteEl);
     RuntimeLayerElement tileEl = {0};
     tileEl.id = 102; tileEl.type = RuntimeLayerElementType_Tile; tileEl.visible = true; tileEl.alpha = 1.0f; tileEl.blend = 0xffffff;
     tileEl.tileElement = &f.legacyTile;
     arrput(rl0.elements, tileEl);
+    RuntimeLayerElement backgroundEl = {0};
+    backgroundEl.id = 106;
+    backgroundEl.type = RuntimeLayerElementType_Background;
+    backgroundEl.visible = true;
+    backgroundEl.alpha = 0.5f;
+    backgroundEl.blend = 0x102030;
+    RuntimeBackgroundElement* backgroundPayload = (RuntimeBackgroundElement*) calloc(1, sizeof(RuntimeBackgroundElement));
+    backgroundPayload->spriteIndex = 4;
+    backgroundPayload->visible = true;
+    backgroundPayload->xOffset = 17.0f;
+    backgroundPayload->yOffset = 18.0f;
+    backgroundPayload->hTiled = true;
+    backgroundPayload->vTiled = false;
+    backgroundPayload->xScale = 2.0f;
+    backgroundPayload->yScale = 0.5f;
+    backgroundPayload->alpha = 0.5f;
+    backgroundPayload->blend = 0x102030;
+    backgroundPayload->stretch = true;
+    backgroundPayload->imageIndex = 2;
+    backgroundEl.backgroundElement = backgroundPayload;
+    arrput(rl0.elements, backgroundEl);
     RuntimeLayerElement deadInstanceEl = {0};
     deadInstanceEl.id = 103; deadInstanceEl.type = RuntimeLayerElementType_Instance; deadInstanceEl.visible = true;
     deadInstanceEl.instanceId = 123456;
@@ -720,10 +983,11 @@ static bool test_capture_layers_room(void) {
         "ROOM tileLayerMap is not canonical ascending depth");
     CHECK(decoded->runtimeLayerCount == 2 && decoded->runtimeLayers[0].id == 77 && decoded->runtimeLayers[1].id == 88,
         "ROOM runtime layer order not exact");
-    CHECK(decoded->runtimeLayers[0].elementCount == 3 &&
+    CHECK(decoded->runtimeLayers[0].elementCount == 4 &&
         decoded->runtimeLayers[0].elements[0].type == RuntimeLayerElementType_Sprite &&
         decoded->runtimeLayers[0].elements[1].type == RuntimeLayerElementType_Tile &&
-        decoded->runtimeLayers[0].elements[2].type == RuntimeLayerElementType_Instance,
+        decoded->runtimeLayers[0].elements[2].type == RuntimeLayerElementType_Background &&
+        decoded->runtimeLayers[0].elements[3].type == RuntimeLayerElementType_Instance,
         "ROOM element order/types not exact");
     VssnapRoomElement* wireSprite = &decoded->runtimeLayers[0].elements[0];
     CHECK(wireSprite->spritePresent == 1 && wireSprite->sprite.nameKind == VSSNAP_ROOM_SPRITE_NAME_BORROWED &&
@@ -735,12 +999,21 @@ static bool test_capture_layers_room(void) {
         wireTile->tileRebind.roomIndex == 0 && wireTile->tileRebind.layerId == 77 && wireTile->tileRebind.elementIndex == 0 &&
         wireTile->tile.instanceID == 777,
         "borrowed tileElement rebind key/full tile payload mismatch");
-    VssnapRoomElement* wireDead = &decoded->runtimeLayers[0].elements[2];
+    VssnapRoomElement* wireBackground = &decoded->runtimeLayers[0].elements[2];
+    CHECK(wireBackground->backgroundPresent == 1 && wireBackground->background.spriteIndex == 4 &&
+        wireBackground->background.visible == 1 && wireBackground->background.hTiled == 1 &&
+        wireBackground->background.vTiled == 0 && wireBackground->background.xScale == 2.0f &&
+        wireBackground->background.yScale == 0.5f && wireBackground->background.stretch == 1 &&
+        wireBackground->background.xOffset == 17.0f && wireBackground->background.yOffset == 18.0f &&
+        wireBackground->background.imageIndex == 2,
+        "RuntimeLayerElementType_Background full payload did not round-trip");
+    VssnapRoomElement* wireDead = &decoded->runtimeLayers[0].elements[3];
     CHECK(wireDead->instanceId == 123456 && wireDead->instanceLive == 0,
         "dead RuntimeLayerElement.instanceId was not serialized as dead instead of hard-failing");
     VssnapRoomElement* wireMap = &decoded->runtimeLayers[1].elements[0];
     CHECK(wireMap->tilemapPresent == 1 && wireMap->tilemap.cellCount == 4 &&
-        wireMap->tilemap.tileData[0] == 10 && wireMap->tilemap.tileData[3] == 13 &&
+        wireMap->tilemap.tileData[0] == 10 && wireMap->tilemap.tileData[1] == 11 &&
+        wireMap->tilemap.tileData[2] == 12 && wireMap->tilemap.tileData[3] == 13 &&
         wireMap->tilemap.rebind.roomIndex == 0 && wireMap->tilemap.rebind.layerId == 88,
         "tilemapData full flat integer array/rebind mismatch");
     CHECK(decoded->savedRoomCount == 1 && decoded->savedRooms[0].roomIndex == 1 &&
@@ -762,6 +1035,240 @@ static bool test_capture_layers_room(void) {
     free(bytes);
     GraphEncoder_free(encoder);
     room_fixture_free(&f);
+    return true;
+}
+
+static bool test_capture_layers_lazy_unload_mutation_survival(void) {
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    Room rooms[2];
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    memset(rooms, 0, sizeof(rooms));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+    dw.room.count = 2;
+    dw.room.rooms = rooms;
+    dw.lazyLoadRooms = true;
+
+    rooms[0].present = true;
+    rooms[0].name = "rm_current";
+    rooms[0].persistent = false;
+    rooms[1].present = true;
+    rooms[1].name = "rm_persistent";
+    rooms[1].persistent = true;
+    rooms[1].payloadLoaded = true;
+    rooms[1].layerCount = 2;
+    rooms[1].layers = (RoomLayer*) calloc(2, sizeof(RoomLayer));
+
+    RoomLayerAssetsData* assets = (RoomLayerAssetsData*) calloc(1, sizeof(RoomLayerAssetsData));
+    assets->legacyTileCount = 1;
+    assets->legacyTiles = (RoomTile*) calloc(1, sizeof(RoomTile));
+    assets->legacyTiles[0].x = 3;
+    assets->legacyTiles[0].y = 4;
+    assets->legacyTiles[0].width = 16;
+    assets->legacyTiles[0].height = 16;
+    assets->legacyTiles[0].instanceID = 777;
+    rooms[1].layers[0].name = "assets";
+    rooms[1].layers[0].id = 77;
+    rooms[1].layers[0].type = RoomLayerType_Assets;
+    rooms[1].layers[0].assetsData = assets;
+
+    RoomLayerTilesData* tilesData = (RoomLayerTilesData*) calloc(1, sizeof(RoomLayerTilesData));
+    tilesData->backgroundIndex = 5;
+    tilesData->tilesX = 2;
+    tilesData->tilesY = 2;
+    tilesData->tileData = (uint32_t*) calloc(4, sizeof(uint32_t));
+    tilesData->tileData[0] = 10;
+    tilesData->tileData[1] = 11;
+    tilesData->tileData[2] = 12;
+    tilesData->tileData[3] = 13;
+    rooms[1].layers[1].name = "tiles";
+    rooms[1].layers[1].id = 88;
+    rooms[1].layers[1].type = RoomLayerType_Tiles;
+    rooms[1].layers[1].tilesData = tilesData;
+
+    RuntimeLayer tileLayer = {0};
+    tileLayer.id = 77;
+    tileLayer.depth = -100;
+    tileLayer.drawOrder = 1;
+    tileLayer.visible = true;
+    tileLayer.beginScript = -1;
+    tileLayer.endScript = -1;
+    tileLayer.shaderIndex = -1;
+    RuntimeLayerElement tileElement = {0};
+    tileElement.id = 101;
+    tileElement.type = RuntimeLayerElementType_Tile;
+    tileElement.visible = true;
+    tileElement.tileElement = &assets->legacyTiles[0];
+    arrput(tileLayer.elements, tileElement);
+    arrput(runner.runtimeLayers, tileLayer);
+
+    RuntimeLayer tilemapLayer = {0};
+    tilemapLayer.id = 88;
+    tilemapLayer.depth = -200;
+    tilemapLayer.drawOrder = 2;
+    tilemapLayer.visible = true;
+    tilemapLayer.beginScript = -1;
+    tilemapLayer.endScript = -1;
+    tilemapLayer.shaderIndex = -1;
+    RuntimeLayerElement tilemapElement = {0};
+    tilemapElement.id = 102;
+    tilemapElement.type = RuntimeLayerElementType_Tilemap;
+    tilemapElement.visible = true;
+    tilemapElement.tilemapData = tilesData;
+    arrput(tilemapLayer.elements, tilemapElement);
+    arrput(runner.runtimeLayers, tilemapLayer);
+
+    // Mutate through the same borrowed storage that layer_tile_x/layer_tile_y
+    // and tilemap_set/tilemap_set_at_pixel mutate in the live room.
+    assets->legacyTiles[0].x = 91;
+    assets->legacyTiles[0].y = 92;
+    tilesData->tileData[1] = 77;
+
+    Runner_makeRuntimeLayersTileDataSelfContained(runner.runtimeLayers);
+    RuntimeLayerElement* copiedTileElement = &runner.runtimeLayers[0].elements[0];
+    RuntimeLayerElement* copiedTilemapElement = &runner.runtimeLayers[1].elements[0];
+    CHECK(copiedTileElement->tileElementOwned && copiedTileElement->tileElement != &assets->legacyTiles[0],
+        "persist-time tile deep copy did not replace borrowed tileElement");
+    CHECK(copiedTilemapElement->tilemapDataOwned && copiedTilemapElement->tilemapData != tilesData &&
+        copiedTilemapElement->tilemapData->tileData != tilesData->tileData,
+        "persist-time tilemap deep copy did not replace borrowed tilesData/tileData");
+    RoomTile* ownedTileCopy = copiedTileElement->tileElement;
+    RoomLayerTilesData* ownedTilemapCopy = copiedTilemapElement->tilemapData;
+    Runner_makeRuntimeLayersTileDataSelfContained(runner.runtimeLayers);
+    CHECK(copiedTileElement->tileElement == ownedTileCopy && copiedTilemapElement->tilemapData == ownedTilemapCopy,
+        "persist-time ownership deep copy is not idempotent");
+
+    // Mirror persistRoomState's ownership transfer, then perform the real lazy
+    // payload unload. The parsed backing allocations are now gone.
+    runner.savedRoomStates = (SavedRoomState*) calloc(2, sizeof(SavedRoomState));
+    SavedRoomState* saved = &runner.savedRoomStates[1];
+    saved->initialized = true;
+    saved->runtimeLayers = runner.runtimeLayers;
+    runner.runtimeLayers = nullptr;
+    runner.currentRoom = &rooms[0];
+    runner.currentRoomIndex = 0;
+    DataWin_freeRoomPayload(&rooms[1]);
+    CHECK(!rooms[1].payloadLoaded && rooms[1].layers == nullptr,
+        "test fixture failed to unload persistent room payload");
+
+    // The inactive saved copies are self-contained mutable state as well:
+    // mutate them after unload and require capture to preserve those bytes too.
+    saved->runtimeLayers[0].elements[0].tileElement->x = 103;
+    saved->runtimeLayers[1].elements[0].tilemapData->tileData[2] = 88;
+
+    GraphEncoder* encoder = GraphEncoder_create(&vm, &dw);
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_layers(&runner, encoder, &bytes, &len, &error),
+        "lazy-unloaded owned tile/tilemap capture failed: %s", error.message);
+    VssnapRoom* decoded = nullptr;
+    CHECK(vssnap_room_decode_wire(bytes, len, &decoded), "lazy-unloaded ROOM decode failed");
+    CHECK(decoded->savedRoomCount == 1 && decoded->savedRooms[0].roomIndex == 1 &&
+        decoded->savedRooms[0].runtimeLayerCount == 2,
+        "lazy-unloaded saved room shape mismatch");
+    VssnapRoomElement* wireTile = &decoded->savedRooms[0].runtimeLayers[0].elements[0];
+    CHECK(wireTile->tilePresent == 1 && wireTile->tileOwned == 1 && wireTile->tileRebind.present == 0 &&
+        wireTile->tile.x == 103 && wireTile->tile.y == 92 && wireTile->tile.instanceID == 777,
+        "mutated borrowed tile payload did not survive lazy room-payload unload");
+    VssnapRoomElement* wireTilemap = &decoded->savedRooms[0].runtimeLayers[1].elements[0];
+    CHECK(wireTilemap->tilemapPresent == 1 && wireTilemap->tilemap.cellCount == 4 &&
+        wireTilemap->tilemap.tileData[0] == 10 && wireTilemap->tilemap.tileData[1] == 77 &&
+        wireTilemap->tilemap.tileData[2] == 88 && wireTilemap->tilemap.tileData[3] == 13,
+        "mutated borrowed tilemap cell payload did not survive lazy room-payload unload");
+    CHECK(wireTilemap->tilemap.rebind.present == 1 && wireTilemap->tilemap.rebind.roomIndex == 1 &&
+        wireTilemap->tilemap.rebind.layerId == 88,
+        "owned tilemap semantic rebind identity mismatch");
+
+    vssnap_room_free(decoded);
+    free(bytes);
+
+    // Churn repeated restore/persist ownership transfers plus mutation/capture
+    // cycles. The copies must remain idempotently owned with noUAF, leak, or
+    // double-free across the lifecycle.
+    for (int cycle = 0; cycle < 8; cycle++) {
+        runner.runtimeLayers = saved->runtimeLayers;
+        saved->runtimeLayers = nullptr;
+        Runner_makeRuntimeLayersTileDataSelfContained(runner.runtimeLayers);
+        saved->runtimeLayers = runner.runtimeLayers;
+        runner.runtimeLayers = nullptr;
+        saved->runtimeLayers[0].elements[0].tileElement->x += 1;
+        saved->runtimeLayers[1].elements[0].tilemapData->tileData[2] += 1;
+
+        bytes = nullptr;
+        len = 0;
+        memset(&error, 0, sizeof(error));
+        CHECK(capture_layers(&runner, encoder, &bytes, &len, &error),
+            "lazy-unload churn capture %d failed: %s", cycle, error.message);
+        decoded = nullptr;
+        CHECK(vssnap_room_decode_wire(bytes, len, &decoded), "lazy-unload churn ROOM decode %d failed", cycle);
+        CHECK(decoded->savedRooms[0].runtimeLayers[0].elements[0].tile.x == 104 + cycle &&
+            decoded->savedRooms[0].runtimeLayers[1].elements[0].tilemap.tileData[2] == 89u + (uint32_t)cycle,
+            "lazy-unload churn cycle %d lost owned mutations", cycle);
+        vssnap_room_free(decoded);
+        free(bytes);
+    }
+    GraphEncoder_free(encoder);
+    for (size_t i = 0; i < (size_t)arrlen(saved->runtimeLayers); i++) {
+        Runner_freeRuntimeLayer(&saved->runtimeLayers[i]);
+    }
+    arrfree(saved->runtimeLayers);
+    free(runner.savedRoomStates);
+    return true;
+}
+
+static bool test_capture_layers_saved_room_ordering(void) {
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    Room rooms[3];
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    memset(rooms, 0, sizeof(rooms));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+    dw.room.count = 3;
+    dw.room.rooms = rooms;
+    for (int i = 0; i < 3; i++) {
+        rooms[i].present = true;
+        rooms[i].persistent = true;
+    }
+    runner.currentRoom = &rooms[1];
+    runner.currentRoomIndex = 1;
+    runner.savedRoomStates = (SavedRoomState*) calloc(3, sizeof(SavedRoomState));
+
+    // Initialize high-to-low deliberately: output identity order must be the
+    // canonical room-index order, not registration/mutation order.
+    runner.savedRoomStates[2].initialized = true;
+    runner.savedRoomStates[2].backgroundColor = 0x222222;
+    runner.savedRoomStates[0].initialized = true;
+    runner.savedRoomStates[0].backgroundColor = 0x000000;
+
+    GraphEncoder* encoder = GraphEncoder_create(&vm, &dw);
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_layers(&runner, encoder, &bytes, &len, &error), "multi-room capture_layers failed: %s", error.message);
+    VssnapRoom* decoded = nullptr;
+    CHECK(vssnap_room_decode_wire(bytes, len, &decoded), "multi-room ROOM decode failed");
+    CHECK(decoded->savedRoomCount == 2 && decoded->savedRooms[0].roomIndex == 0 && decoded->savedRooms[1].roomIndex == 2,
+        "initialized saved persistent rooms are not canonically ascending by roomIndex");
+    CHECK(decoded->savedRooms[0].backgroundColor == 0x000000 && decoded->savedRooms[1].backgroundColor == 0x222222,
+        "multi-room saved visual payloads attached to wrong canonical room order");
+
+    vssnap_room_free(decoded);
+    free(bytes);
+    GraphEncoder_free(encoder);
+    free(runner.savedRoomStates);
     return true;
 }
 
@@ -886,12 +1393,84 @@ static bool test_unsupported_matrix(void) {
     CHECK(reason != nullptr && strstr(reason, "physics") != nullptr, "physics hard-fail reason missing");
     runner.physics = nullptr;
 
+    runner.physicsResources = (struct PhysicsResources*) (uintptr_t) 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "physicsResources") != nullptr, "physicsResources hard-fail reason missing");
+    runner.physicsResources = nullptr;
+
+    DataWin physicsDw;
+    Room physicsRoomsPresent[2];
+    memset(&physicsDw, 0, sizeof(physicsDw));
+    memset(physicsRoomsPresent, 0, sizeof(physicsRoomsPresent));
+    physicsDw.room.count = 2;
+    physicsDw.room.rooms = physicsRoomsPresent;
+    runner.dataWin = &physicsDw;
+    runner.physicsRooms = (struct PhysicsEngine**) calloc(2, sizeof(struct PhysicsEngine*));
+    runner.physicsRooms[1] = (struct PhysicsEngine*) (uintptr_t) 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "physicsRooms") != nullptr, "physicsRooms hard-fail reason missing");
+    free(runner.physicsRooms);
+    runner.physicsRooms = nullptr;
+
+    Instance* physicsInstance = Instance_create(100001, 0, 0.0, 0.0);
+    physicsInstance->physicsBody = (struct PhysicsBody*) (uintptr_t) 1;
+    arrput(runner.instances, physicsInstance);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "physicsBody") != nullptr, "live physicsBody hard-fail reason missing");
+    arrfree(runner.instances);
+    runner.instances = nullptr;
+    physicsInstance->physicsBody = nullptr;
+    Instance_free(physicsInstance);
+
+    runner.savedRoomStates = (SavedRoomState*) calloc(2, sizeof(SavedRoomState));
+    runner.savedRoomStates[1].initialized = true;
+    Instance* savedPhysicsInstance = Instance_create(100002, 0, 0.0, 0.0);
+    savedPhysicsInstance->physicsBody = (struct PhysicsBody*) (uintptr_t) 1;
+    arrput(runner.savedRoomStates[1].instances, savedPhysicsInstance);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "physicsBody") != nullptr, "saved physicsBody hard-fail reason missing");
+    arrfree(runner.savedRoomStates[1].instances);
+    savedPhysicsInstance->physicsBody = nullptr;
+    Instance_free(savedPhysicsInstance);
+    free(runner.savedRoomStates);
+    runner.savedRoomStates = nullptr;
+    runner.dataWin = nullptr;
+
     ParticleSystem particleSystem = {0};
     arrput(runner.particleSystemPool, particleSystem);
     reason = capture_unsupported_find_active(&runner);
     CHECK(reason != nullptr && strstr(reason, "particles") != nullptr, "particles hard-fail reason missing");
     arrfree(runner.particleSystemPool);
     runner.particleSystemPool = nullptr;
+
+    ParticleType particleType = {0};
+    arrput(runner.particleTypePool, particleType);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "particleTypePool") != nullptr, "particleTypePool hard-fail reason missing");
+    arrfree(runner.particleTypePool);
+    runner.particleTypePool = nullptr;
+
+    arrput(runner.vertexFormats, (VmVertexFormat*) (uintptr_t) 1);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "vertexFormats") != nullptr, "vertexFormats hard-fail reason missing");
+    arrfree(runner.vertexFormats);
+    runner.vertexFormats = nullptr;
+
+    runner.newVertexFormat = (VmVertexFormat*) (uintptr_t) 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "newVertexFormat") != nullptr, "newVertexFormat hard-fail reason missing");
+    runner.newVertexFormat = nullptr;
+
+    arrput(runner.vertexBuffers, (Buffer_Vertex*) (uintptr_t) 1);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "vertexBuffers") != nullptr, "vertexBuffers hard-fail reason missing");
+    arrfree(runner.vertexBuffers);
+    runner.vertexBuffers = nullptr;
+
+    runner.vertexBufferCount = 1;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "vertexBufferCount") != nullptr, "vertexBufferCount hard-fail reason missing");
+    runner.vertexBufferCount = 0;
 
     runner.vertexFormatBit = 1;
     reason = capture_unsupported_find_active(&runner);
@@ -913,12 +1492,43 @@ static bool test_unsupported_matrix(void) {
     CHECK(reason != nullptr && strstr(reason, "async") != nullptr, "async hard-fail reason missing");
     runner.asyncBufferGroupActive = false;
 
+    AsyncSaveLoadCompletion completion = {0};
+    arrput(runner.asyncSaveLoadQueue, completion);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "asyncSaveLoadQueue") != nullptr, "asyncSaveLoadQueue hard-fail reason missing");
+    arrfree(runner.asyncSaveLoadQueue);
+    runner.asyncSaveLoadQueue = nullptr;
+
+    runner.asyncBufferGroupName = (char*) "group";
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "asyncBufferGroupName") != nullptr, "asyncBufferGroupName hard-fail reason missing");
+    runner.asyncBufferGroupName = nullptr;
+
+    AsyncBufferOp asyncOp = {0};
+    arrput(runner.asyncBufferGroupOps, asyncOp);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "asyncBufferGroupOps") != nullptr, "asyncBufferGroupOps hard-fail reason missing");
+    arrfree(runner.asyncBufferGroupOps);
+    runner.asyncBufferGroupOps = nullptr;
+
+    runner.xboxAccountPickerPadIndex = 2;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "xboxAccountPickerPadIndex") != nullptr, "xboxAccountPickerPadIndex hard-fail reason missing");
+    runner.xboxAccountPickerPadIndex = 0;
+
     CallLaterEntry callLater = {0};
     arrput(runner.callLaterEntries, callLater);
     reason = capture_unsupported_find_active(&runner);
     CHECK(reason != nullptr && strstr(reason, "call_later") != nullptr, "call_later hard-fail reason missing");
     arrfree(runner.callLaterEntries);
     runner.callLaterEntries = nullptr;
+
+    AudioEmitter audioEmitter = {0};
+    arrput(runner.audioEmitters, audioEmitter);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "audioEmitters") != nullptr, "audioEmitters hard-fail reason missing");
+    arrfree(runner.audioEmitters);
+    runner.audioEmitters = nullptr;
 
     AudioSystem audio;
     AudioSystemVtable audioVtable;
@@ -969,6 +1579,33 @@ static bool test_unsupported_matrix(void) {
     renderer.d3d->write = false;
     reason = capture_unsupported_find_active(&runner);
     CHECK(reason != nullptr && strstr(reason, "d3d") != nullptr, "d3d write=false hard-fail reason missing");
+    renderer.d3d->write = true;
+
+    // Model-pool shape itself is observable because slots are append/reuse:
+    // even an empty live model slot and even a freed tombstone must hard-fail.
+    D3DModel emptyLiveModel = {0};
+    arrput(renderer.d3d->models, emptyLiveModel);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "d3d model pool shape") != nullptr,
+        "empty live d3d model slot hard-fail reason missing");
+    renderer.d3d->models[0].freed = true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "d3d model pool shape") != nullptr,
+        "tombstoned d3d model slot hard-fail reason missing");
+    renderer.d3d->models[0].freed = false;
+    renderer.d3d->models[0].recording = true;
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "recording") != nullptr,
+        "recording d3d model hard-fail reason missing");
+    renderer.d3d->models[0].recording = false;
+    D3DPrimitive primitive = {0};
+    arrput(renderer.d3d->models[0].primitives, primitive);
+    reason = capture_unsupported_find_active(&runner);
+    CHECK(reason != nullptr && strstr(reason, "primitive payload") != nullptr,
+        "primitive-bearing d3d model hard-fail reason missing");
+    arrfree(renderer.d3d->models[0].primitives);
+    arrfree(renderer.d3d->models);
+    renderer.d3d->models = nullptr;
     free(renderer.d3d);
     renderer.d3d = nullptr;
     renderer.drawDepth = 0.01f;
@@ -991,8 +1628,11 @@ int main(void) {
     if (!run_test("dscr wire roundtrip", test_dscr_wire_roundtrip)) failures++;
     if (!run_test("file/time/input wire roundtrip", test_file_time_input_wire_roundtrip)) failures++;
     if (!run_test("capture pools ds_map scramble", test_capture_pools_dsmap_scramble)) failures++;
+    if (!run_test("dscr zero-shape negative validation", test_dscr_zero_shape_negative_validation)) failures++;
     if (!run_test("capture file/time/input", test_capture_file_time_input)) failures++;
     if (!run_test("capture layers room", test_capture_layers_room)) failures++;
+    if (!run_test("capture layers saved room ordering", test_capture_layers_saved_room_ordering)) failures++;
+    if (!run_test("capture layers lazy-unload mutation survival", test_capture_layers_lazy_unload_mutation_survival)) failures++;
     if (!run_test("capture vspc golden", test_capture_vspc_golden)) failures++;
     if (!run_test("unsupported matrix", test_unsupported_matrix)) failures++;
     if (failures != 0) {

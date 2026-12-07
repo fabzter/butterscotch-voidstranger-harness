@@ -69,7 +69,14 @@ typedef struct {
     VssnapWireReader reader;
     uint64_t memoryBytes;
     uint64_t memoryLimit;
+    const char* failureReason;
 } ChunkDecodeCtx;
+
+static bool chunk_fail(ChunkDecodeCtx* ctx, const char* reason) {
+    if (ctx->failureReason == NULL) ctx->failureReason = reason;
+    ctx->reader.error = true;
+    return false;
+}
 
 static void chunk_decode_init(ChunkDecodeCtx* ctx, const uint8_t* bytes, size_t len, uint64_t memoryLimit) {
     memset(ctx, 0, sizeof(*ctx));
@@ -79,8 +86,7 @@ static void chunk_decode_init(ChunkDecodeCtx* ctx, const uint8_t* bytes, size_t 
 
 static bool chunk_account(ChunkDecodeCtx* ctx, uint64_t bytes) {
     if (bytes > ctx->memoryLimit || ctx->memoryBytes > ctx->memoryLimit - bytes) {
-        ctx->reader.error = true;
-        return false;
+        return chunk_fail(ctx, "decode memory/resource limit exceeded");
     }
     ctx->memoryBytes += bytes;
     return true;
@@ -88,17 +94,23 @@ static bool chunk_account(ChunkDecodeCtx* ctx, uint64_t bytes) {
 
 static bool chunk_account_units(ChunkDecodeCtx* ctx, uint64_t count, uint64_t unitCost) {
     if (unitCost != 0 && count > UINT64_MAX / unitCost) {
-        ctx->reader.error = true;
-        return false;
+        return chunk_fail(ctx, "decode size arithmetic overflow");
     }
     return chunk_account(ctx, count * unitCost);
 }
 
 static void* chunk_calloc(ChunkDecodeCtx* ctx, size_t count, size_t size) {
     if (count == 0 || size == 0) return NULL;
-    if (count > SIZE_MAX / size || !chunk_account(ctx, (uint64_t)count * (uint64_t)size)) return NULL;
+    if (count > SIZE_MAX / size) {
+        chunk_fail(ctx, "decode size arithmetic overflow");
+        return NULL;
+    }
+    if (!chunk_account(ctx, (uint64_t)count * (uint64_t)size)) return NULL;
     void* out = calloc(count, size);
-    if (out == NULL) ctx->reader.error = true;
+    if (out == NULL) {
+        chunk_fail(ctx, "decode allocation failed");
+        return NULL;
+    }
     return out;
 }
 
@@ -108,8 +120,7 @@ static bool chunk_read_counted_string(ChunkDecodeCtx* ctx, char** outBytes, uint
     if (!chunk_account(ctx, (uint64_t)length + 1u)) return false;
     char* bytes = (char*)calloc((size_t)length + 1u, 1);
     if (bytes == NULL) {
-        ctx->reader.error = true;
-        return false;
+        return chunk_fail(ctx, "decode allocation failed");
     }
     if (!vssnap_wire_read_bytes(&ctx->reader, bytes, length)) {
         free(bytes);
@@ -117,8 +128,7 @@ static bool chunk_read_counted_string(ChunkDecodeCtx* ctx, char** outBytes, uint
     }
     if (memchr(bytes, 0, length) != NULL || !chunk_valid_utf8((const uint8_t*)bytes, length)) {
         free(bytes);
-        ctx->reader.error = true;
-        return false;
+        return chunk_fail(ctx, "invalid counted UTF-8/NUL string");
     }
     *outBytes = bytes;
     *outLen = length;
@@ -221,9 +231,11 @@ const char* vssnap_dscr_validate_wire_shape(const VssnapDscr* dscr) {
             if (slot->width != 0 || slot->height != 0 || slot->cellCount != 0 || slot->cells != NULL)
                 return "freed dsGrids slot carries dimensions or cells";
         } else {
-            if (slot->width <= 0 || slot->height <= 0) return "live dsGrids dimensions are not positive";
+            if (slot->width < 0 || slot->height < 0) return "live dsGrids dimensions are negative";
             uint64_t expected = (uint64_t)(uint32_t)slot->width * (uint64_t)(uint32_t)slot->height;
-            if (slot->cellCount != expected || slot->cells == NULL) return "dsGrids cellCount does not equal width*height";
+            if (slot->cellCount != expected) return "dsGrids cellCount does not equal width*height";
+            if (slot->cellCount != 0 && slot->cells == NULL) return "dsGrids nonzero cells pointer is null";
+            if (slot->cellCount == 0 && slot->cells != NULL) return "dsGrids zero cells pointer is nonnull";
         }
     }
     for (uint32_t i = 0; i < dscr->dsMapCount; i++) {
@@ -244,13 +256,15 @@ const char* vssnap_dscr_validate_wire_shape(const VssnapDscr* dscr) {
         const VssnapDscrBufferSlot* slot = &dscr->buffers[i];
         if (!chunk_bool(slot->isValid)) return "buffers.isValid is not a bool";
         if (slot->type < 0 || slot->type > 3) return "buffer type outside 0..3";
-        if (slot->size <= 0) return "buffer size is not positive";
+        if (slot->size < 0) return "buffer size is negative";
         if (slot->position < 0 || slot->position > slot->size) return "buffer position outside 0..size";
         if (slot->usedSize < 0 || slot->usedSize > slot->size) return "buffer usedSize outside 0..size";
         if (slot->alignment <= 0) return "buffer alignment is not positive";
         if (slot->isValid) {
-            if (slot->byteLength != (uint64_t)(uint32_t)slot->size || slot->bytes == NULL)
+            if (slot->byteLength != (uint64_t)(uint32_t)slot->size)
                 return "valid buffer does not carry exactly size bytes";
+            if (slot->byteLength != 0 && slot->bytes == NULL)
+                return "valid buffer nonzero byte payload is null";
         } else if (slot->byteLength != 0 || slot->bytes != NULL) {
             return "tombstone buffer carries byte payload";
         }
@@ -429,13 +443,20 @@ static bool dscr_duplicate_key_seen(const VssnapDscrDsMapSlot* slot, uint32_t in
     return false;
 }
 
-bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outDscr) {
-    if (outDscr == NULL) return false;
+bool vssnap_dscr_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapDscr** outDscr, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outDscr == NULL) {
+        if (outReason != NULL) *outReason = "decode output argument is null";
+        return false;
+    }
     *outDscr = NULL;
     ChunkDecodeCtx ctx;
     chunk_decode_init(&ctx, bytes, len, VSSNAP_DSCR_MAX_DECODE_MEMORY_BYTES);
     VssnapDscr* dscr = (VssnapDscr*)chunk_calloc(&ctx, 1, sizeof(VssnapDscr));
-    if (dscr == NULL) return false;
+    if (dscr == NULL) {
+        if (outReason != NULL) *outReason = ctx.failureReason != NULL ? ctx.failureReason : "decode allocation failed";
+        return false;
+    }
     bool ok = vssnap_wire_read_u32(&ctx.reader, &dscr->dsListCount) &&
         vssnap_wire_read_u32(&ctx.reader, &dscr->dsQueueCount) &&
         vssnap_wire_read_u32(&ctx.reader, &dscr->dsStackCount) &&
@@ -445,14 +466,16 @@ bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outD
         vssnap_wire_read_u32(&ctx.reader, &dscr->bufferCount) &&
         vssnap_wire_read_u32(&ctx.reader, &dscr->mpGridCount);
     uint32_t reserved0 = UINT32_MAX;
-    ok = ok && vssnap_wire_read_u32(&ctx.reader, &reserved0) && reserved0 == 0;
+    ok = ok && vssnap_wire_read_u32(&ctx.reader, &reserved0);
     if (ok) {
         const uint32_t counts[8] = {
             dscr->dsListCount, dscr->dsQueueCount, dscr->dsStackCount, dscr->dsPriorityCount,
             dscr->dsGridCount, dscr->dsMapCount, dscr->bufferCount, dscr->mpGridCount
         };
         for (size_t i = 0; i < 8 && ok; i++) {
-            if (counts[i] > VSSNAP_DSCR_MAX_POOL_SLOTS) ok = false;
+            if (counts[i] > VSSNAP_DSCR_MAX_POOL_SLOTS) {
+                ok = chunk_fail(&ctx, "pool slot count exceeds decode fence");
+            }
         }
     }
     if (ok) {
@@ -526,7 +549,7 @@ bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outD
             ok = ok && chunk_account_units(&ctx, slot->cellCount, VSSNAP_DSCR_DECODE_RVALUE_COST_BYTES);
             if (!ok) break;
             if (slot->cellCount != 0) {
-                if (slot->cellCount > SIZE_MAX / sizeof(VssnapWireRValue)) { ok = false; break; }
+                if (slot->cellCount > SIZE_MAX / sizeof(VssnapWireRValue)) { ok = chunk_fail(&ctx, "decode size arithmetic overflow"); break; }
                 slot->cells = (VssnapWireRValue*)chunk_calloc(&ctx, (size_t)slot->cellCount, sizeof(VssnapWireRValue));
                 ok = slot->cells != NULL;
             }
@@ -549,8 +572,7 @@ bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outD
                 ok = chunk_read_counted_string(&ctx, &slot->entries[j].key, &slot->entries[j].keyLength) &&
                     vssnap_wire_read_rvalue(&ctx.reader, &slot->entries[j].value);
                 if (ok && dscr_duplicate_key_seen(slot, j)) {
-                    ctx.reader.error = true;
-                    ok = false;
+                    ok = chunk_fail(&ctx, "duplicate ds_map key");
                 }
             }
         }
@@ -574,7 +596,7 @@ bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outD
             slot->type = (int32_t)type;
             if (!ok) break;
             if (slot->byteLength != 0) {
-                if (slot->byteLength > SIZE_MAX) { ok = false; break; }
+                if (slot->byteLength > SIZE_MAX) { ok = chunk_fail(&ctx, "decode size arithmetic overflow"); break; }
                 slot->bytes = (uint8_t*)chunk_calloc(&ctx, (size_t)slot->byteLength, 1);
                 ok = slot->bytes != NULL && vssnap_wire_read_bytes(&ctx.reader, slot->bytes, (size_t)slot->byteLength);
             }
@@ -597,20 +619,35 @@ bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outD
             slot->vcells = (int32_t)vcells;
             if (!ok) break;
             if (slot->cellCount != 0) {
-                if (slot->cellCount > SIZE_MAX) { ok = false; break; }
+                if (slot->cellCount > SIZE_MAX) { ok = chunk_fail(&ctx, "decode size arithmetic overflow"); break; }
                 slot->cells = (uint8_t*)chunk_calloc(&ctx, (size_t)slot->cellCount, 1);
                 ok = slot->cells != NULL && vssnap_wire_read_bytes(&ctx.reader, slot->cells, (size_t)slot->cellCount);
             }
         }
     }
-    ok = ok && vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
-        vssnap_dscr_validate_wire_shape(dscr) == NULL;
+    if (ok && reserved0 != 0) {
+        ok = chunk_fail(&ctx, "DSCR reserved0 is nonzero");
+    }
+    if (ok && vssnap_wire_remaining(&ctx.reader) != 0) {
+        ok = chunk_fail(&ctx, "trailing bytes after DSCR payload");
+    }
+    const char* validationReason = ok ? vssnap_dscr_validate_wire_shape(dscr) : NULL;
+    if (validationReason != NULL) {
+        ok = chunk_fail(&ctx, validationReason);
+    }
     if (!ok) {
+        if (outReason != NULL) {
+            *outReason = ctx.failureReason != NULL ? ctx.failureReason : "truncated or malformed DSCR wire bytes";
+        }
         vssnap_dscr_free(dscr);
         return false;
     }
     *outDscr = dscr;
     return true;
+}
+
+bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outDscr) {
+    return vssnap_dscr_decode_wire_ex(bytes, len, outDscr, NULL);
 }
 
 /* ===[ FILE codec ]=== */
@@ -635,7 +672,11 @@ static const char* file_validate_state(const VssnapFileIniState* state, bool cac
     if (!chunk_bool(state->present) || !chunk_bool(state->dirty) || !chunk_bool(state->pathPresent))
         return "FILE present/dirty/pathPresent is not a bool";
     if (!state->present) {
-        if (state->dirty || state->ini.sectionCount != 0) return "absent FILE state carries INI payload or dirty flag";
+        // ini_close leaves currentIniDirty untouched. That residual dirty bit is
+        // ordinary engine state and must serialize exactly, so only INI payload
+        // and path identity are impossible for an absent current INI.
+        if (state->ini.sectionCount != 0) return "absent FILE state carries INI payload";
+        if (state->pathPresent) return "absent FILE state carries a path";
     }
     if (cached && state->dirty) return "cachedIni dirty flag is nonzero";
     if (!state->pathPresent) {

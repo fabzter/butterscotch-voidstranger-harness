@@ -1197,6 +1197,10 @@ if(PLATFORM STREQUAL "cli")
         src/gettime.c
         src/runner_time.c
         src/d3d_state.c
+        src/runtime_layer_ownership.c
+        src/data_win.c
+        src/binary_reader.c
+        src/snapshot/sha256.c
     )
     target_include_directories(p1b_test_engine_model PUBLIC
         ${CMAKE_SOURCE_DIR}/src

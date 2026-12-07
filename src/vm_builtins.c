@@ -17457,6 +17457,7 @@ static RValue builtin_layer_tile_create(VMContext* ctx, RValue* args, MAYBE_UNUS
     el.blend = 0xFFFFFFu;
     el.tileElement = tile;
     el.tileElementOwned = true;
+    el.tileElementDynamic = true;
     arrput(runtimeLayer->elements, el);
     return RValue_makeReal((GMLReal) el.id);
 }

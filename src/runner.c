@@ -37,30 +37,8 @@
 #include <mach-o/dyld.h>
 #endif
 
-// ===[ Runtime Layer Teardown Helpers ]===
-void Runner_freeRuntimeLayer(RuntimeLayer* runtimeLayer) {
-    free(runtimeLayer->dynamicName);
-    runtimeLayer->dynamicName = nullptr;
-    size_t elementCount = arrlenu(runtimeLayer->elements);
-    repeat(elementCount, i) {
-        RuntimeLayerElement* el = &runtimeLayer->elements[i];
-        if (el->backgroundElement != nullptr) {
-            free(el->backgroundElement);
-            el->backgroundElement = nullptr;
-        }
-        if (el->spriteElement != nullptr) {
-            free(el->spriteElement);
-            el->spriteElement = nullptr;
-        }
-        if (el->tileElement != nullptr && el->tileElementOwned) {
-            free(el->tileElement);
-            el->tileElement = nullptr;
-            el->tileElementOwned = false;
-        }
-    }
-    arrfree(runtimeLayer->elements);
-    runtimeLayer->elements = nullptr;
-}
+// Runtime layer element ownership/teardown helpers live in runtime_layer_ownership.c
+// so persistent-room capture tests can link that small ownership closure directly.
 
 static void freeRuntimeLayersArray(RuntimeLayer** runtimeLayerArray) {
     size_t count = arrlenu(*runtimeLayerArray);
@@ -1097,7 +1075,7 @@ void Runner_draw(Runner* runner) {
                     RuntimeLayerElement* layerElement = &runtimeLayer->elements[j];
                     if (layerElement->type == RuntimeLayerElementType_Background && layerElement->backgroundElement != nullptr) {
                         renderBackgroundElement(runner, layerElement->backgroundElement, roomW, roomH, layerOffsetX, layerOffsetY);
-                    } else if (layerElement->type == RuntimeLayerElementType_Tile && layerElement->tileElement != nullptr && layerElement->tileElementOwned) {
+                    } else if (layerElement->type == RuntimeLayerElementType_Tile && layerElement->tileElement != nullptr && layerElement->tileElementDynamic) {
                         if (!layerElement->visible) continue;
                         RoomTile rt = *layerElement->tileElement;
                         rt.alpha = layerElement->alpha;
@@ -1114,18 +1092,24 @@ void Runner_draw(Runner* runner) {
                 repeat(data->legacyTileCount, j) {
                     if (runner->renderer != nullptr) {
                         RoomTile* tile = &data->legacyTiles[j];
-                        // Find the matching RuntimeLayerElement so we can honor per-element visibility
+                        // Find the matching RuntimeLayerElement so we can honor per-element visibility.
+                        // Live rooms normally borrow parsed storage and match by pointer. A persistent
+                        // room restored after lazy payload unload owns a deep copy instead; its stable
+                        // editor tile instanceID is the identity across that payload reload.
                         RuntimeLayerElement* tileEl = nullptr;
                         repeat(tileElementCount, k) {
                             RuntimeLayerElement* candidate = &runtimeLayer->elements[k];
-                            if (candidate->type == RuntimeLayerElementType_Tile && candidate->tileElement == tile) {
+                            if (candidate->type == RuntimeLayerElementType_Tile && candidate->tileElement != nullptr &&
+                                (candidate->tileElement == tile ||
+                                    (tile->instanceID != 0 && candidate->tileElement->instanceID == tile->instanceID))) {
                                 tileEl = candidate;
                                 break;
                             }
                         }
                         if (tileEl != nullptr && !tileEl->visible) continue;
+                        const RoomTile* tileState = (tileEl != nullptr && tileEl->tileElement != nullptr) ? tileEl->tileElement : tile;
                         // Check if this tile's layer is hidden via tile_layer_hide()
-                        ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tile->tileDepth);
+                        ptrdiff_t layerIdx = hmgeti(runner->tileLayerMap, tileState->tileDepth);
                         if (layerIdx >= 0 && !runner->tileLayerMap[layerIdx].value.visible) continue;
                         float offsetX = 0.0f, offsetY = 0.0f;
                         if (layerIdx >= 0) {
@@ -1159,15 +1143,28 @@ void Runner_draw(Runner* runner) {
                         }
 #endif
 
-                        RoomTile runtimeTile = *tile;
+                        RoomTile runtimeTile = *tileState;
                         if (tileEl != nullptr) runtimeTile.alpha = tileEl->alpha;
                         Renderer_drawTile(runner->renderer, &runtimeTile, offsetX, offsetY);
                     }
                 }
 
             } else if (parsedLayer != nullptr && parsedLayer->type == RoomLayerType_Tiles) {
-                if (runner->renderer != nullptr)
-                    Runner_drawTileLayer(runner, parsedLayer->tilesData, layerOffsetX, layerOffsetY);
+                if (runner->renderer != nullptr) {
+                    // Live rooms borrow parsed tilemap storage, so either pointer yields the same
+                    // cells. Persistent rooms restored after lazy payload unload can instead own a
+                    // mutated deep copy on the runtime element; render that authoritative runtime
+                    // payload rather than the freshly reloaded unmutated parsed backing store.
+                    RoomLayerTilesData* tilemapDrawData = parsedLayer->tilesData;
+                    repeat(arrlenu(runtimeLayer->elements), elementIndex) {
+                        RuntimeLayerElement* element = &runtimeLayer->elements[elementIndex];
+                        if (element->type == RuntimeLayerElementType_Tilemap && element->tilemapData != nullptr) {
+                            tilemapDrawData = element->tilemapData;
+                            break;
+                        }
+                    }
+                    Runner_drawTileLayer(runner, tilemapDrawData, layerOffsetX, layerOffsetY);
+                }
             } else if (parsedLayer != nullptr && parsedLayer->type == RoomLayerType_Background) {
                 // Nothing to render here: handled above
             } else if (parsedLayer != nullptr && (parsedLayer->type == RoomLayerType_Path || parsedLayer->type == RoomLayerType_Path2)) {
@@ -4026,6 +4023,13 @@ static void persistRoomState(Runner* runner, int32_t roomIndex) {
     // Transfer tile layer map ownership to saved state
     state->tileLayerMap = runner->tileLayerMap;
     runner->tileLayerMap = nullptr;
+
+    // Persistent inactive rooms must not borrow mutable tile payloads from the
+    // parsed room payload: that payload may be lazily unloaded immediately after
+    // this transition. Deep-copy borrowed tile/tilemap storage before transfer.
+    // The operation is idempotent when these layers were themselves restored
+    // from an earlier saved state.
+    Runner_makeRuntimeLayersTileDataSelfContained(runner->runtimeLayers);
 
     // Transfer runtime layer ownership to saved state
     state->runtimeLayers = runner->runtimeLayers;

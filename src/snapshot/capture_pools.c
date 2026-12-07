@@ -132,9 +132,9 @@ static bool capture_pools_fill_ds_arrays(Runner* runner, GraphEncoder* encoder, 
         out->width = slot->width;
         out->height = slot->height;
         if (!slot->freed) {
-            if (slot->width <= 0 || slot->height <= 0) {
+            if (slot->width < 0 || slot->height < 0) {
                 return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-                    "live dsGrid slot %u has nonpositive dimensions", i);
+                    "live dsGrid slot %u has negative dimensions", i);
             }
             uint64_t cells = (uint64_t)(uint32_t)slot->width * (uint64_t)(uint32_t)slot->height;
             out->cellCount = cells;
@@ -142,17 +142,19 @@ static bool capture_pools_fill_ds_arrays(Runner* runner, GraphEncoder* encoder, 
                 return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                     "dsGrid cell count exceeds host allocation range");
             }
-            out->cells = (VssnapWireRValue*)calloc((size_t)cells, sizeof(*out->cells));
-            if (out->cells == nullptr) {
-                return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
-                    "dsGrid cell allocation failed");
-            }
-            if (slot->items == nullptr) {
-                return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-                    "live dsGrid slot %u has null cells", i);
-            }
-            for (uint64_t j = 0; j < cells; j++) {
-                if (!capture_pools_encode_rvalue(encoder, &slot->items[j], &out->cells[j], error, "dsGrid")) return false;
+            if (cells != 0) {
+                out->cells = (VssnapWireRValue*)calloc((size_t)cells, sizeof(*out->cells));
+                if (out->cells == nullptr) {
+                    return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                        "dsGrid cell allocation failed");
+                }
+                if (slot->items == nullptr) {
+                    return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                        "live dsGrid slot %u has null cells", i);
+                }
+                for (uint64_t j = 0; j < cells; j++) {
+                    if (!capture_pools_encode_rvalue(encoder, &slot->items[j], &out->cells[j], error, "dsGrid")) return false;
+                }
             }
         }
     }
@@ -206,17 +208,19 @@ static bool capture_pools_fill_buffers(Runner* runner, VssnapDscr* dscr, Capture
         out->alignment = src->alignment;
         out->type = src->type;
         if (src->isValid) {
-            if (src->size <= 0 || src->data == nullptr) {
+            if (src->size < 0 || (src->size != 0 && src->data == nullptr)) {
                 return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                     "valid buffer slot %u has invalid size/data", i);
             }
             out->byteLength = (uint64_t)(uint32_t)src->size;
-            out->bytes = (uint8_t*)malloc((size_t)out->byteLength);
-            if (out->bytes == nullptr) {
-                return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
-                    "buffer byte allocation failed");
+            if (out->byteLength != 0) {
+                out->bytes = (uint8_t*)malloc((size_t)out->byteLength);
+                if (out->bytes == nullptr) {
+                    return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                        "buffer byte allocation failed");
+                }
+                memcpy(out->bytes, src->data, (size_t)out->byteLength);
             }
-            memcpy(out->bytes, src->data, (size_t)out->byteLength);
         }
     }
     return true;

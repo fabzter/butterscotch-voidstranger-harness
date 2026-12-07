@@ -461,6 +461,7 @@ typedef struct {
 const char* vssnap_dscr_validate_wire_shape(const VssnapDscr* dscr);
 bool vssnap_dscr_encode_wire(const VssnapDscr* dscr, VssnapWireWriter* writer);
 bool vssnap_dscr_decode_wire(const uint8_t* bytes, size_t len, VssnapDscr** outDscr);
+bool vssnap_dscr_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapDscr** outDscr, const char** outReason);
 void vssnap_dscr_free(VssnapDscr* dscr);
 
 const char* vssnap_file_validate_wire_shape(const VssnapFile* file);
