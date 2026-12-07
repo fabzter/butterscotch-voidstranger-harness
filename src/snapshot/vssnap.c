@@ -3034,6 +3034,49 @@ VssnapReader* vssnap_reader_open(const char* path) {
         set_error(VSSNAP_ERROR_REAL_WIDTH_UNSUPPORTED, "unsupported real_width %u", binaryMeta.realWidth);
         return NULL;
     }
+    if (jsonHeader.meta.schemaMajor != binaryMeta.schemaMajor ||
+        jsonHeader.meta.schemaMinor != binaryMeta.schemaMinor) {
+        free(chunks);
+        fclose(file);
+        set_error(VSSNAP_ERROR_META_MISMATCH,
+            "JSON header schema %u.%u does not match binary META schema %u.%u",
+            jsonHeader.meta.schemaMajor, jsonHeader.meta.schemaMinor,
+            binaryMeta.schemaMajor, binaryMeta.schemaMinor);
+        return NULL;
+    }
+    if (jsonHeader.meta.realWidth != binaryMeta.realWidth) {
+        free(chunks);
+        fclose(file);
+        set_error(VSSNAP_ERROR_META_MISMATCH,
+            "JSON header real_width %u does not match binary META real_width %u",
+            jsonHeader.meta.realWidth, binaryMeta.realWidth);
+        return NULL;
+    }
+    if (jsonHeader.meta.captureFrame != binaryMeta.captureFrame) {
+        free(chunks);
+        fclose(file);
+        set_error(VSSNAP_ERROR_META_MISMATCH,
+            "JSON header capture_frame %llu does not match binary META capture_frame %llu",
+            (unsigned long long)jsonHeader.meta.captureFrame,
+            (unsigned long long)binaryMeta.captureFrame);
+        return NULL;
+    }
+    if (jsonHeader.meta.semanticFeatureFlags != binaryMeta.semanticFeatureFlags) {
+        free(chunks);
+        fclose(file);
+        set_error(VSSNAP_ERROR_META_MISMATCH,
+            "JSON header semantic_feature_flags %llu does not match binary META value %llu",
+            (unsigned long long)jsonHeader.meta.semanticFeatureFlags,
+            (unsigned long long)binaryMeta.semanticFeatureFlags);
+        return NULL;
+    }
+    if (memcmp(jsonHeader.meta.donorSha256, binaryMeta.donorSha256, 32) != 0) {
+        free(chunks);
+        fclose(file);
+        set_error(VSSNAP_ERROR_META_MISMATCH,
+            "JSON header donor_sha256 does not match binary META donor hash");
+        return NULL;
+    }
     VssnapReader* reader = (VssnapReader*)calloc(1, sizeof(VssnapReader));
     if (!reader) {
         free(chunks);

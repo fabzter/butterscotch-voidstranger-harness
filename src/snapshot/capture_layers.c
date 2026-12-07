@@ -441,10 +441,12 @@ static bool capture_layers_fill_saved_states(Runner* runner, GraphEncoder* encod
     uint32_t initialized = 0;
     for (uint32_t roomIndex = 0; roomIndex < runner->dataWin->room.count; roomIndex++) {
         if (!runner->savedRoomStates[roomIndex].initialized) continue;
-        if (!runner->dataWin->room.rooms[roomIndex].persistent) {
-            return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-                "savedRoomStates[%u] initialized for non-persistent room", roomIndex);
-        }
+        /* Room persistence is mutable sim state (room_persistent). A saved
+         * state therefore remains observable even when the room's current
+         * persistence flag is false: the flag can be changed again before a
+         * later entry decides whether the saved state is consumed. Capture the
+         * initialized slot instead of treating the donor-valid shape as an
+         * invariant violation. */
         initialized++;
     }
     room->savedRoomCount = initialized;

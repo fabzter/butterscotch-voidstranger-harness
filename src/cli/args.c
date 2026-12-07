@@ -85,6 +85,8 @@ static void printUsage(const char *argv0) {
         "    --record-inputs <file>                 - Record keyboard, mouse, and gamepad inputs to a file\n"
         "    --playback-inputs <file>               - Playback input from file\n"
         "    --time-log <file>                      - Record or virtualize the per-frame time environment (mode follows input recording/playback)\n"
+        "    --capture-semantic <file>            - Write one detached semantic VSSNAP1 artifact (requires --capture-semantic-frame)\n"
+        "    --capture-semantic-frame <frame>     - Post-full-frame frame to capture (requires --capture-semantic)\n"
 #if ENABLE_P1B_SPIKES
         "    --spike-graph-dump <file>              - P1b spike: write the donor-slice graph dump to a file (requires --spike-graph-dump-frame)\n"
         "    --spike-graph-dump-frame <frame>       - P1b spike: frame whose post-full-frame boundary is dumped (requires --spike-graph-dump)\n"
@@ -228,6 +230,8 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"test-deterministic-continuation-time", no_argument, nullptr, 1018},
         {"test-oracle-freeze-at-frame", required_argument, nullptr, 1019},
         {"test-legacy-debug-keys", no_argument, nullptr, 1020},
+        {"capture-semantic", required_argument, nullptr, 1026},
+        {"capture-semantic-frame", required_argument, nullptr, 1027},
 #if ENABLE_P1B_SPIKES
         {"spike-graph-dump", required_argument, nullptr, 1022},
         {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -263,6 +267,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     args->screenshotFrames = nullptr;
 #endif
     args->exitAtFrame = -1;
+    args->captureSemanticFrame = -1;
 #if ENABLE_P1B_SPIKES
     args->spikeGraphDumpFrame = -1;
 #endif
@@ -647,6 +652,19 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
                         case 1020:
                 args->testLegacyDebugKeys = true;
                 break;
+            case 1026:
+                args->captureSemanticPath = optarg;
+                break;
+            case 1027: {
+                char* endPtr;
+                long frame = strtol(optarg, &endPtr, 10);
+                if (*endPtr != '\0' || frame <= 0 || frame > INT32_MAX) {
+                    logError("Invalid frame '%s' for --capture-semantic-frame (expected 1..%d)\n", optarg, INT32_MAX);
+                    exit(1);
+                }
+                args->captureSemanticFrame = (int32_t) frame;
+                break;
+            }
 #if ENABLE_P1B_SPIKES
             case 1022:
                 args->spikeGraphDumpPath = optarg;
@@ -899,6 +917,15 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         }
     }
 
+
+    if ((args->captureSemanticPath != nullptr) != (args->captureSemanticFrame >= 0)) {
+        logError("--capture-semantic and --capture-semantic-frame must be used together\n");
+        exit(1);
+    }
+    if (args->captureSemanticPath != nullptr && args->captureSemanticPath[0] == '\0') {
+        logError("--capture-semantic requires a nonempty path\n");
+        exit(1);
+    }
 #ifdef ENABLE_SCREENSHOTS
     if (hmlen(args->screenshotFrames) > 0 && args->screenshotPattern == nullptr) {
         logError("--screenshot-at-frame requires --screenshot to be set\n");

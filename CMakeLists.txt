@@ -429,6 +429,7 @@ endif()
 # through the flat engine glob.
 add_library(butterscotch_vssnap STATIC
     src/snapshot/sha256.c
+    src/snapshot/digs.c
     src/snapshot/vssnap.c
     src/snapshot/vssnap_chunks.c
 )
@@ -448,6 +449,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_input.c
     src/snapshot/capture_layers.c
     src/snapshot/capture_vspc.c
+    src/snapshot/capture_semantic.c
 )
 target_include_directories(butterscotch_snapshot_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
@@ -1257,6 +1259,29 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_capture_pools PRIVATE m)
     endif()
     add_test(NAME capture_pools COMMAND test_capture_pools)
+
+    add_executable(test_capture_semantic
+        tests/test_capture_semantic.c
+    )
+    target_include_directories(test_capture_semantic PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_compile_definitions(test_capture_semantic PRIVATE
+        CAPTURE_SEMANTIC_ENGINE_BIN="${CMAKE_SOURCE_DIR}/build/butterscotch"
+        CAPTURE_SEMANTIC_DONOR_DIR="${CMAKE_SOURCE_DIR}/../original"
+        CAPTURE_SEMANTIC_INPUTS="${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-inputs.v2.json"
+        CAPTURE_SEMANTIC_TIMELOG="${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-time.v2.json"
+        CAPTURE_SEMANTIC_OUT_DIR="${CMAKE_BINARY_DIR}/capture-semantic-e2e"
+    )
+    target_link_libraries(test_capture_semantic PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_capture_semantic PRIVATE m)
+    endif()
+    add_test(NAME capture_semantic COMMAND test_capture_semantic)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph

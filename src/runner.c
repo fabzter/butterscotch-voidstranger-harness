@@ -482,6 +482,7 @@ void Runner_executeEventForAll(Runner* runner, int32_t eventType, int32_t eventS
             Runner_executeEvent(runner, inst, eventType, eventSubtype);
         }
         }
+        arrsetlen(scratch, 0);
         return;
     }
 
@@ -500,6 +501,7 @@ void Runner_executeEventForAll(Runner* runner, int32_t eventType, int32_t eventS
         if (0 > codeId) continue;
         Runner_executeResolvedEvent(runner, inst, nullptr, eventType, eventSubtype, codeId, ownerObjectIndex);
     }
+    arrsetlen(scratch, 0);
 }
 
 void Runner_setLives(Runner* runner, GMLReal value) {

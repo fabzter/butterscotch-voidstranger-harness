@@ -144,6 +144,10 @@ typedef struct {
     const char* restoreHandshakePath;
     // Internal orchestrator budget for the engine-side ack wait, milliseconds.
     int32_t restoreAckTimeoutMs;
+    // Opt-in detached semantic capture. When both are set, the post-full-frame
+    // boundary at captureSemanticFrame writes one VSSNAP1 artifact and continues.
+    const char* captureSemanticPath;
+    int32_t captureSemanticFrame;
     // Test-only post-handback probes. They are valid only together with
     // --restore-slot and exist so integration tests can prove that the live
     // interactive engine (not the Python orchestrator) observes restored file

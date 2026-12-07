@@ -452,6 +452,52 @@ typedef struct {
     uint8_t sha256[32];
 } VssnapVspc;
 
+/* ===[ DIGS logical wire schema (schema version 1) ]===
+ * DIGS is a fixed table of independently domain-separated SHA-256 channel
+ * digests computed over canonical projections of the decoded wire structs.
+ * It is oracle/debug metadata, not executable state. The fixed 16-slot table
+ * leaves slots 13-15 for the later SURF/AUDI/RNDR semantic channels.
+ */
+#define VSSNAP_DIGS_WIRE_VERSION 1u
+#define VSSNAP_DIGS_CHANNEL_COUNT 16u
+#define VSSNAP_DIGS_CHANNEL_PHASE1_MASK UINT32_C(0x00001fff)
+#define VSSNAP_DIGS_WIRE_SIZE (16u + (VSSNAP_DIGS_CHANNEL_COUNT * 32u))
+
+typedef enum {
+    VSSNAP_DIGS_CHANNEL_GRAPH_OBJECTS = 0,
+    VSSNAP_DIGS_CHANNEL_STATICS = 1,
+    VSSNAP_DIGS_CHANNEL_DS_POOLS = 2,
+    VSSNAP_DIGS_CHANNEL_BUFFERS = 3,
+    VSSNAP_DIGS_CHANNEL_MP_GRIDS = 4,
+    VSSNAP_DIGS_CHANNEL_RNG = 5,
+    VSSNAP_DIGS_CHANNEL_INI = 6,
+    VSSNAP_DIGS_CHANNEL_INPUT = 7,
+    VSSNAP_DIGS_CHANNEL_ROOM_LAYERS = 8,
+    VSSNAP_DIGS_CHANNEL_PERSISTENT_ROOMS = 9,
+    VSSNAP_DIGS_CHANNEL_INST_CORE = 10,
+    VSSNAP_DIGS_CHANNEL_TIME_BASE = 11,
+    VSSNAP_DIGS_CHANNEL_VSPC = 12,
+    VSSNAP_DIGS_CHANNEL_SURFACE_FUTURE = 13,
+    VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE = 14,
+    VSSNAP_DIGS_CHANNEL_RENDERER_FUTURE = 15
+} VssnapDigsChannel;
+
+typedef struct {
+    uint32_t presentMask;
+    uint8_t digests[VSSNAP_DIGS_CHANNEL_COUNT][32];
+} VssnapDigs;
+
+typedef struct {
+    const VssnapGrph* grph;
+    const VssnapInst* inst;
+    const VssnapDscr* dscr;
+    const VssnapFile* file;
+    const VssnapTime* time;
+    const VssnapInpt* inpt;
+    const VssnapRoom* room;
+    const VssnapVspc* vspc;
+} VssnapDigsSource;
+
 /* Whole-chunk codecs. Decode allocates logical POD objects owned by the
  * caller; release with the matching free function. Decoders are strict:
  * trailing bytes, malformed enum/bool shapes, invalid UTF-8 or embedded NULs,
@@ -488,6 +534,12 @@ const char* vssnap_vspc_validate_wire_shape(const VssnapVspc* vspc);
 bool vssnap_vspc_encode_wire(const VssnapVspc* vspc, VssnapWireWriter* writer);
 bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc);
 void vssnap_vspc_free(VssnapVspc* vspc);
+
+const char* vssnap_digs_validate_wire_shape(const VssnapDigs* digs);
+bool vssnap_digs_encode_wire(const VssnapDigs* digs, VssnapWireWriter* writer);
+bool vssnap_digs_decode_wire(const uint8_t* bytes, size_t len, VssnapDigs** outDigs);
+void vssnap_digs_free(VssnapDigs* digs);
+bool vssnap_digs_compute(const VssnapDigsSource* source, VssnapDigs* outDigs);
 
 #ifdef __cplusplus
 }

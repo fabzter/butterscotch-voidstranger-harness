@@ -32,12 +32,9 @@ static bool capture_inst_graph_error(CaptureInstancesError* error, GraphEncoder*
         "%s failed in graph encoder: %s", operation, GraphEncoder_error(encoder));
 }
 
-static bool capture_inst_check_quiescence(Runner* runner, VMContext* vm, CaptureInstancesError* error) {
+static const char* capture_inst_find_quiescence_violation(Runner* runner, VMContext* vm) {
 #define CAPTURE_INST_QUIESCENCE(cond, predicate) do { \
-    if (!(cond)) { \
-        return capture_inst_error(error, CAPTURE_INSTANCES_ERROR_QUIESCENCE, \
-            "quiescence predicate failed: %s", predicate); \
-    } \
+    if (!(cond)) return predicate; \
 } while (0)
 
     CAPTURE_INST_QUIESCENCE(vm->stack.top == 0, "stack.top == 0");
@@ -62,6 +59,15 @@ static bool capture_inst_check_quiescence(Runner* runner, VMContext* vm, Capture
     CAPTURE_INST_QUIESCENCE(vm->currentCallFrame == nullptr, "currentCallFrame == nullptr");
 
 #undef CAPTURE_INST_QUIESCENCE
+    return nullptr;
+}
+
+static bool capture_inst_check_quiescence(Runner* runner, VMContext* vm, CaptureInstancesError* error) {
+    const char* violation = capture_inst_find_quiescence_violation(runner, vm);
+    if (violation != nullptr) {
+        return capture_inst_error(error, CAPTURE_INSTANCES_ERROR_QUIESCENCE,
+            "quiescence predicate failed: %s", violation);
+    }
 
     if (runner->audioOutputSuppressed) {
         return capture_inst_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
@@ -72,6 +78,17 @@ static bool capture_inst_check_quiescence(Runner* runner, VMContext* vm, Capture
             "fixed capture invariant failed: observedRandomizeSeeds empty");
     }
     return true;
+}
+
+const char* capture_instances_check_quiescence(Runner* runner) {
+    if (runner == nullptr) return "runner == nullptr";
+    VMContext* vm = runner->vmContext;
+    if (vm == nullptr) return "vmContext == nullptr";
+    const char* violation = capture_inst_find_quiescence_violation(runner, vm);
+    if (violation != nullptr) return violation;
+    if (runner->audioOutputSuppressed) return "audioOutputSuppressed == false";
+    if (arrlen(runner->observedRandomizeSeeds) != 0) return "observedRandomizeSeeds empty";
+    return nullptr;
 }
 
 static int capture_inst_compare_bytes(const char* a, size_t aLen, const char* b, size_t bLen) {

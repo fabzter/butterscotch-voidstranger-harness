@@ -37,6 +37,7 @@
 #include "runner.h"
 #include "input_recording.h"
 #include "json_reader.h"
+#include "snapshot/capture_semantic.h"
 #if ENABLE_P1B_SPIKES
 #include "snapshot/spike_cli.h"
 #endif
@@ -2603,6 +2604,30 @@ int loop(CommandLineArgs args, const char *argv0) {
 #if ENABLE_P1B_SPIKES
             spikeCliWriteDonorSliceAtPostFrameBoundary(runner, vm, &args, &spikeGraphDumpCompleted);
 #endif
+            if (args.captureSemanticPath != nullptr && runner->frameCount == args.captureSemanticFrame) {
+                CaptureInstancesError captureError = {0};
+                CaptureRequest captureRequest;
+                memset(&captureRequest, 0, sizeof(captureRequest));
+                captureRequest.captureLane = args.headless ? "headless-replay" : "interactive";
+                captureRequest.artifactProvenance = "engine --capture-semantic post-full-frame boundary";
+                captureRequest.engineCommit = "unknown";
+                captureRequest.semanticFeatureFlags = 0;
+                captureRequest.error = &captureError;
+                SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
+                if (semanticSnapshot == nullptr) {
+                    logError("Semantic capture failed at frame %d before artifact commit: %s\n",
+                        runner->frameCount, captureError.message);
+                    exit(1);
+                }
+                if (!vssnap_write_semantic(args.captureSemanticPath, semanticSnapshot)) {
+                    logError("Semantic capture artifact commit failed at frame %d: %s\n",
+                        runner->frameCount, capture_semantic_last_error());
+                    SemanticSnapshot_free(semanticSnapshot);
+                    exit(1);
+                }
+                logInfo("Semantic capture wrote %s at frame %d\n", args.captureSemanticPath, runner->frameCount);
+                SemanticSnapshot_free(semanticSnapshot);
+            }
             if (shouldStep && !restoreFastForwardActive && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
                 repeat(testControlRequestCount, requestIndex) {
                     if (testControlBoundaries[requestIndex] == inputFrameCount) {

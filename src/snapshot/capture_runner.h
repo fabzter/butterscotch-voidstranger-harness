@@ -38,4 +38,9 @@ bool capture_instances(struct Runner* runner, GraphEncoder* encoder,
                        uint8_t** outInstBytes, size_t* outInstLen,
                        CaptureInstancesError* error);
 
+/* Returns a static field-named quiescence reason, or nullptr when the runner
+ * is in the post-full-frame capture envelope. This is a read-only preflight;
+ * capture_instances keeps its own fail-closed check as well. */
+const char* capture_instances_check_quiescence(struct Runner* runner);
+
 #endif /* _BS_SNAPSHOT_CAPTURE_RUNNER_H_ */
