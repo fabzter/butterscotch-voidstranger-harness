@@ -463,6 +463,9 @@ void vssnap_grph_free(VssnapGrph* grph);
  * embedded NUL/invalid UTF-8 strings, bool payloads outside {0,1}, non-finite
  * mathEpsilon, nonzero fixed invariants, and malformed owner tokens fail.
  */
+/* Returns nullptr when the logical INST shape is valid; otherwise a static,
+ * field-named validation reason suitable for capture diagnostics. */
+const char* vssnap_inst_validate_wire_shape(const VssnapInst* inst);
 bool vssnap_inst_encode_wire(const VssnapInst* inst, VssnapWireWriter* writer);
 bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst);
 void vssnap_inst_free(VssnapInst* inst);

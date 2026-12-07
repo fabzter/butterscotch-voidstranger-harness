@@ -222,14 +222,14 @@ static void fixture_init(CaptureFixture* fixture) {
 
     fixture->ordinaryStruct = Instance_create(200010, STRUCT_OBJECT_INDEX, 0, 0);
     fixture->ordinaryStruct->refCount = 2; // registry + liveC[DYN_M]
-    fixture->ordinaryStruct->structRegistryIndex = 0;
+    fixture->ordinaryStruct->structRegistryIndex = 1;
     put_selfvar(fixture->ordinaryStruct, 21, owned_string_value("ordinary-value"));
 
     fixture->staticParent = Instance_create(200011, STRUCT_OBJECT_INDEX, 0, 0);
     fixture->staticParent->pinned = true;
     fixture->staticParent->constructorCodeIndex = 1;
     fixture->staticParent->refCount = 1; // registry only; pinned strong edges do not increment
-    fixture->staticParent->structRegistryIndex = 1;
+    fixture->staticParent->structRegistryIndex = 2;
     put_selfvar(fixture->staticParent, 31, RValue_makeReal(10.25));
 
     fixture->staticChild = Instance_create(200012, STRUCT_OBJECT_INDEX, 0, 0);
@@ -237,7 +237,7 @@ static void fixture_init(CaptureFixture* fixture) {
     fixture->staticChild->constructorCodeIndex = 2;
     fixture->staticChild->staticParent = fixture->staticParent;
     fixture->staticChild->refCount = 1;
-    fixture->staticChild->structRegistryIndex = 2;
+    fixture->staticChild->structRegistryIndex = 0;
     put_selfvar(fixture->staticChild, 32, strong_struct_value(fixture->staticParent));
     put_selfvar(fixture->staticChild, 33, owned_string_value("static-child-value"));
 
@@ -277,12 +277,12 @@ static void fixture_init(CaptureFixture* fixture) {
     put_selfvar(fixture->liveC, DYN_M, strong_struct_value(fixture->ordinaryStruct));
     put_selfvar(fixture->liveC, DYN_Z, weak_struct_value(fixture->staticChild));
 
-    arrput(fixture->runner.instances, fixture->liveA);
     arrput(fixture->runner.instances, fixture->liveB);
+    arrput(fixture->runner.instances, fixture->liveA);
     arrput(fixture->runner.instances, fixture->liveC);
+    arrput(fixture->runner.structInstances, fixture->staticChild);
     arrput(fixture->runner.structInstances, fixture->ordinaryStruct);
     arrput(fixture->runner.structInstances, fixture->staticParent);
-    arrput(fixture->runner.structInstances, fixture->staticChild);
 
     fixture->staticInitializedStorage[0] = false;
     fixture->staticInitializedStorage[1] = true;
@@ -515,7 +515,7 @@ static bool test_master_roundtrip(void) {
     CHECK(GraphDecoder_loadGRPH(decoder, grphBytes, grphLen), "GRPH decode failed: %s", GraphDecoder_error(decoder));
     CHECK(decode_notes_finish(decoder, wire), "decode role notes/finish failed: %s", GraphDecoder_error(decoder));
 
-    const uint32_t expectedLiveIds[3] = {100101, 100102, 100103};
+    const uint32_t expectedLiveIds[3] = {100102, 100101, 100103};
     Instance* decodedLive[3] = {nullptr, nullptr, nullptr};
     for (uint32_t i = 0; i < 3; i++) {
         CHECK(wire->instances[i].kind == VSSNAP_GRAPH_REF_INSTANCE, "live ref %u kind mismatch", i);
@@ -524,19 +524,19 @@ static bool test_master_roundtrip(void) {
         CHECK(decodedLive[i]->instanceId == expectedLiveIds[i], "instance ORDER not preserved at index %u", i);
     }
 
-    RValue aShared = Instance_getSelfVar(decodedLive[0], DYN_A);
-    RValue bWeak = Instance_getSelfVar(decodedLive[1], DYN_A);
+    RValue aShared = Instance_getSelfVar(decodedLive[1], DYN_A);
+    RValue bWeak = Instance_getSelfVar(decodedLive[0], DYN_A);
     CHECK(aShared.type == RVALUE_ARRAY && bWeak.type == RVALUE_ARRAY && aShared.array == bWeak.array,
         "shared array identity across live instances was not preserved");
-    RValue aString = Instance_getSelfVar(decodedLive[0], DYN_Z);
+    RValue aString = Instance_getSelfVar(decodedLive[1], DYN_Z);
     CHECK(aString.type == RVALUE_STRING && strcmp(aString.string, "live-a-z") == 0,
         "dynamic-id string selfVar mismatch");
-    RValue aInt = Instance_getSelfVar(decodedLive[0], 1);
+    RValue aInt = Instance_getSelfVar(decodedLive[1], 1);
     CHECK(aInt.type == RVALUE_INT32 && aInt.int32 == 1234, "donor-id int selfVar mismatch");
     RValue cStruct = Instance_getSelfVar(decodedLive[2], DYN_M);
     CHECK(cStruct.type == RVALUE_STRUCT && cStruct.structInst != nullptr, "ordinary struct selfVar missing");
 
-    const uint32_t expectedRegistryIds[3] = {200010, 200011, 200012};
+    const uint32_t expectedRegistryIds[3] = {200012, 200010, 200011};
     for (uint32_t i = 0; i < 3; i++) {
         CHECK(wire->structInstances[i].kind == VSSNAP_GRAPH_REF_STRUCT, "struct registry ref %u kind mismatch", i);
         Instance* registryEntry = GraphDecoder_getStruct(decoder, wire->structInstances[i].id);
@@ -665,6 +665,27 @@ static bool test_encode_negatives(void) {
     CHECK(strstr(error.message, "mathEpsilon finite") != nullptr, "mathEpsilon diagnostic missing: %s", error.message);
     fixture.runner.mathEpsilon = canonicalEpsilon;
 
+    EXPECT_CAPTURE_NEGATIVE(fixture.runner.surfaceStack[3] = 4, fixture.runner.surfaceStack[3] = -1,
+        "surfaceStack has a hole after -1");
+
+    fixture_free(&fixture);
+    return true;
+}
+
+static bool test_capture_consistency_negatives(void) {
+    CaptureFixture fixture;
+    fixture_init(&fixture);
+
+    EXPECT_CAPTURE_NEGATIVE(shput(fixture.vm.varNameMap, (char*) "dyn_dup", DYN_A),
+        ((void) shdel(fixture.vm.varNameMap, (char*) "dyn_dup")), "duplicate dynamic varId");
+    EXPECT_CAPTURE_NEGATIVE(fixture.ordinaryStruct->destroyed = true, fixture.ordinaryStruct->destroyed = false,
+        "struct registry");
+    EXPECT_CAPTURE_NEGATIVE(fixture.globalScope->destroyed = true, fixture.globalScope->destroyed = false,
+        "globalScopeInstance");
+    EXPECT_CAPTURE_NEGATIVE((fixture.staticParent->destroyed = true, arrsetlen(fixture.runner.structInstances, 2)),
+        (fixture.staticParent->destroyed = false, arrput(fixture.runner.structInstances, fixture.staticParent)),
+        "static struct");
+
     fixture_free(&fixture);
     return true;
 }
@@ -689,9 +710,78 @@ static void append_u32le(uint8_t out[4], uint32_t value) {
     out[3] = (uint8_t) (value >> 24);
 }
 
+
+typedef struct {
+    size_t staticEntries;
+    size_t ownerKind;
+    size_t paused;
+    size_t surfaceStack;
+} InstWireOffsets;
+
+static bool read_u32le_at(const uint8_t* bytes, size_t len, size_t offset, uint32_t* out) {
+    if (offset > len || len - offset < 4) return false;
+    *out = (uint32_t) bytes[offset] |
+        ((uint32_t) bytes[offset + 1] << 8) |
+        ((uint32_t) bytes[offset + 2] << 16) |
+        ((uint32_t) bytes[offset + 3] << 24);
+    return true;
+}
+
+static bool inst_wire_advance(uint64_t* pos, uint64_t amount, size_t len) {
+    if (*pos > (uint64_t) len || amount > (uint64_t) len - *pos) return false;
+    *pos += amount;
+    return true;
+}
+
+// Computes offsets by walking the canonical INST wire shape. This keeps the
+// mutation tests coupled to the schema rather than to magic byte patterns.
+static bool inst_compute_wire_offsets(const uint8_t* bytes, size_t len, InstWireOffsets* out) {
+    memset(out, 0, sizeof(*out));
+    if (len < 24) return false;
+    uint32_t counts[5] = {0};
+    for (size_t i = 0; i < 5; i++) {
+        if (!read_u32le_at(bytes, len, i * 4, &counts[i])) return false;
+    }
+    uint64_t pos = 24;
+    const uint64_t graphRefWidth = 5;
+    const uint64_t staticEntryWidth = 10;
+    if (!inst_wire_advance(&pos, (uint64_t) counts[0] * graphRefWidth, len) ||
+        !inst_wire_advance(&pos, (uint64_t) counts[1] * graphRefWidth, len) ||
+        !inst_wire_advance(&pos, graphRefWidth, len)) return false;
+    out->staticEntries = (size_t) pos;
+    if (!inst_wire_advance(&pos, (uint64_t) counts[2] * staticEntryWidth, len) ||
+        !inst_wire_advance(&pos, 8, len)) return false;
+
+    for (uint32_t i = 0; i < counts[3]; i++) {
+        uint32_t nameLength = 0;
+        if (!read_u32le_at(bytes, len, (size_t) pos + 4, &nameLength)) return false;
+        if (!inst_wire_advance(&pos, (uint64_t) 8 + nameLength, len)) return false;
+    }
+    for (uint32_t i = 0; i < counts[4]; i++) {
+        uint32_t keyLength = 0;
+        if (!read_u32le_at(bytes, len, (size_t) pos, &keyLength)) return false;
+        if (!inst_wire_advance(&pos, (uint64_t) 8 + keyLength, len)) return false;
+    }
+
+    out->ownerKind = (size_t) pos;
+    if (!inst_wire_advance(&pos, 1 + 8, len)) return false; // owner kind + token
+    if (!inst_wire_advance(&pos, 1, len)) return false;     // actionRelativeFlag
+    out->paused = (size_t) pos;
+    if (!inst_wire_advance(&pos, 4, len)) return false;     // paused/appSurfaceEnabled/appSurfaceAutoDraw/usingAppSurface
+    if (!inst_wire_advance(&pos, 16 + 24 + 24 + 2 + 8 + 1 + 20, len)) return false;
+    if (!inst_wire_advance(&pos, 1, len)) return false;     // windowTitlePresent
+    uint32_t windowTitleLength = 0;
+    if (!read_u32le_at(bytes, len, (size_t) pos, &windowTitleLength)) return false;
+    if (!inst_wire_advance(&pos, (uint64_t) 4 + windowTitleLength, len)) return false;
+    if (!inst_wire_advance(&pos, 1 + 1 + 4 + 1, len)) return false;
+    out->surfaceStack = (size_t) pos;
+    return inst_wire_advance(&pos, (uint64_t) VSSNAP_INST_SURFACE_STACK_LEN * 4, len);
+}
+
 static bool expect_inst_decode_mutation_fail(uint8_t* bytes, size_t len, size_t offset,
                                              const uint8_t* replacement, size_t replacementLen,
                                              const char* label) {
+    CHECK(offset <= len && replacementLen <= len - offset, "%s mutation range is outside the wire", label);
     uint8_t* copy = (uint8_t*) malloc(len);
     CHECK(copy != nullptr, "allocation failed");
     memcpy(copy, bytes, len);
@@ -701,6 +791,9 @@ static bool expect_inst_decode_mutation_fail(uint8_t* bytes, size_t len, size_t 
     if (ok) vssnap_inst_free(decoded);
     free(copy);
     CHECK(!ok, "%s did not hard-fail INST decode", label);
+    CHECK(decoded == nullptr, "%s unexpectedly produced a decoded INST", label);
+    CHECK(vssnap_last_error() == VSSNAP_ERROR_INST_MALFORMED,
+        "%s error mismatch: got %s (%s)", label, vssnap_error_name(vssnap_last_error()), vssnap_last_diagnostic());
     return true;
 }
 
@@ -757,6 +850,41 @@ static bool test_inst_decode_negatives(void) {
     if (!expect_inst_decode_mutation_fail(instBytes, instLen, disabledOffset + 4, (const uint8_t*) "zzzz", 4,
         "disabledObjects canonical-order")) return false;
 
+    // Strict-validation branches: mutate exactly one wire field per row. The
+    // offsets are schema-walked from the captured canonical bytes above.
+    InstWireOffsets offsets;
+    CHECK(inst_compute_wire_offsets(instBytes, instLen, &offsets), "could not walk canonical INST wire offsets");
+    uint8_t invalidOwnerKind[] = {0xff};
+    uint8_t nullOwnerKind[] = {VSSNAP_WIRE_ARRAY_OWNER_NULL};
+    uint8_t surfaceHole[4];
+    append_u32le(surfaceHole, 5);
+    uint8_t badStaticCodeIndex[4];
+    append_u32le(badStaticCodeIndex, 0);
+    uint8_t nullStaticRefId[4];
+    append_u32le(nullStaticRefId, 1);
+    uint8_t boolPayloadTwo[] = {2};
+    uint8_t reservedOne[4];
+    append_u32le(reservedOne, 1);
+    typedef struct {
+        const char* label;
+        size_t offset;
+        const uint8_t* replacement;
+        size_t replacementLen;
+    } InstWireMutation;
+    const InstWireMutation mutations[] = {
+        {"invalid currentArrayOwnerKind", offsets.ownerKind, invalidOwnerKind, sizeof(invalidOwnerKind)},
+        {"null owner with nonzero token", offsets.ownerKind, nullOwnerKind, sizeof(nullOwnerKind)},
+        {"surfaceStack hole after -1", offsets.surfaceStack + 3 * 4, surfaceHole, sizeof(surfaceHole)},
+        {"non-contiguous static codeIndex", offsets.staticEntries + 10, badStaticCodeIndex, sizeof(badStaticCodeIndex)},
+        {"null static ref with nonzero id", offsets.staticEntries + 6, nullStaticRefId, sizeof(nullStaticRefId)},
+        {"bool payload greater than one", offsets.paused, boolPayloadTwo, sizeof(boolPayloadTwo)},
+        {"reserved count word nonzero", 20, reservedOne, sizeof(reservedOne)},
+    };
+    for (size_t i = 0; i < sizeof(mutations) / sizeof(mutations[0]); i++) {
+        if (!expect_inst_decode_mutation_fail(instBytes, instLen, mutations[i].offset,
+                mutations[i].replacement, mutations[i].replacementLen, mutations[i].label)) return false;
+    }
+
     // activeAlarmMask mismatch vs alarm[12] is a hard GRPH decode error. The
     // mask is followed by maskIndex in the fixed instance wire layout; the
     // distinctive fixture maskIndex lets us find exactly that mask byte.
@@ -784,6 +912,31 @@ static bool test_inst_decode_negatives(void) {
     free(instBytes);
     free(grphBytes);
     fixture_free(&fixture);
+    return true;
+}
+
+static bool test_inst_resource_limit_headers(void) {
+    typedef struct {
+        const char* label;
+        uint32_t dynamicVarCount;
+        uint32_t disabledObjectCount;
+    } HostileCountCase;
+    const HostileCountCase cases[] = {
+        {"hostile dynamicVarCount resource fence", 200000, 0},
+        {"hostile disabledObjectCount resource fence", 0, 200000},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t header[24] = {0};
+        append_u32le(header + 12, cases[i].dynamicVarCount);
+        append_u32le(header + 16, cases[i].disabledObjectCount);
+        VssnapInst* decoded = nullptr;
+        bool ok = vssnap_inst_decode_wire(header, sizeof(header), &decoded);
+        CHECK(!ok, "%s unexpectedly decoded", cases[i].label);
+        CHECK(decoded == nullptr, "%s unexpectedly produced a decoded INST", cases[i].label);
+        CHECK(vssnap_last_error() == VSSNAP_ERROR_INST_RESOURCE_LIMIT,
+            "%s error mismatch: got %s (%s)", cases[i].label,
+            vssnap_error_name(vssnap_last_error()), vssnap_last_diagnostic());
+    }
     return true;
 }
 
@@ -818,6 +971,8 @@ int main(void) {
         {"quiescence_negatives", test_quiescence_negatives},
         {"encode_negatives", test_encode_negatives},
         {"inst_decode_negatives", test_inst_decode_negatives},
+        {"inst_resource_limit_headers", test_inst_resource_limit_headers},
+        {"capture_consistency_negatives", test_capture_consistency_negatives},
         {"current_array_owner_null_variant", test_current_array_owner_null_variant},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

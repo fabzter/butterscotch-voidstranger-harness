@@ -1065,71 +1065,108 @@ static bool inst_bool_is_valid(uint8_t value) {
     return value <= 1;
 }
 
-static bool inst_validate_shape(const VssnapInst* inst) {
-    if (!inst) return false;
-    if (inst->instanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
-        inst->structInstanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
-        inst->staticEntryCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
-        inst->dynamicVarCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
-        inst->disabledObjectCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return false;
-    if ((inst->instanceCount != 0 && !inst->instances) ||
-        (inst->structInstanceCount != 0 && !inst->structInstances) ||
-        (inst->staticEntryCount != 0 && !inst->staticEntries) ||
-        (inst->dynamicVarCount != 0 && !inst->dynamicVars) ||
-        (inst->disabledObjectCount != 0 && !inst->disabledObjects)) return false;
+const char* vssnap_inst_validate_wire_shape(const VssnapInst* inst) {
+    if (!inst) return "INST inventory is null";
+    if (inst->instanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return "instanceCount exceeds table object limit";
+    if (inst->structInstanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return "structInstanceCount exceeds table object limit";
+    if (inst->staticEntryCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return "staticEntryCount exceeds table object limit";
+    if (inst->dynamicVarCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return "dynamicVarCount exceeds table object limit";
+    if (inst->disabledObjectCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return "disabledObjectCount exceeds table object limit";
+    if (inst->instanceCount != 0 && !inst->instances) return "instances table missing for nonzero instanceCount";
+    if (inst->structInstanceCount != 0 && !inst->structInstances) return "structInstances table missing for nonzero structInstanceCount";
+    if (inst->staticEntryCount != 0 && !inst->staticEntries) return "staticEntries table missing for nonzero staticEntryCount";
+    if (inst->dynamicVarCount != 0 && !inst->dynamicVars) return "dynamicVars table missing for nonzero dynamicVarCount";
+    if (inst->disabledObjectCount != 0 && !inst->disabledObjects) return "disabledObjects table missing for nonzero disabledObjectCount";
 
     for (uint32_t i = 0; i < inst->instanceCount; i++) {
-        if (!inst_validate_ref_kind(inst->instances[i], VSSNAP_GRAPH_REF_INSTANCE)) return false;
+        if (!inst_validate_ref_kind(inst->instances[i], VSSNAP_GRAPH_REF_INSTANCE)) {
+            return "instances entry kind is not INSTANCE";
+        }
     }
     for (uint32_t i = 0; i < inst->structInstanceCount; i++) {
-        if (!inst_validate_ref_kind(inst->structInstances[i], VSSNAP_GRAPH_REF_STRUCT)) return false;
+        if (!inst_validate_ref_kind(inst->structInstances[i], VSSNAP_GRAPH_REF_STRUCT)) {
+            return "structInstances entry kind is not STRUCT";
+        }
     }
-    if (!inst_validate_ref_kind(inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT)) return false;
+    if (!inst_validate_ref_kind(inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT)) {
+        return "globalScopeInstance kind is not STRUCT";
+    }
 
     for (uint32_t i = 0; i < inst->staticEntryCount; i++) {
         const VssnapInstStaticEntry* entry = &inst->staticEntries[i];
-        if (entry->codeIndex != (int32_t)i || !inst_bool_is_valid(entry->staticInitialized)) return false;
-        if (entry->staticStruct.kind != VSSNAP_GRAPH_REF_NULL && entry->staticStruct.kind != VSSNAP_GRAPH_REF_STRUCT) return false;
-        if (entry->staticStruct.kind == VSSNAP_GRAPH_REF_NULL && entry->staticStruct.id != 0) return false;
-    }
-
-    if (inst->baseDynamicVarID <= 0 || inst->nextDynamicVarID < inst->baseDynamicVarID) return false;
-    int32_t previousVarId = -1;
-    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
-        const VssnapInstDynamicVar* var = &inst->dynamicVars[i];
-        if (var->varId < inst->baseDynamicVarID || var->varId >= inst->nextDynamicVarID) return false;
-        if (i != 0 && var->varId <= previousVarId) return false;
-        previousVarId = var->varId;
-        if (!inst_validate_string_shape(var->name, var->nameLength, true)) return false;
-    }
-    if (!inst_dynamic_names_unique(inst)) return false;
-
-    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) {
-        const VssnapInstDisabledObject* entry = &inst->disabledObjects[i];
-        if (!inst_validate_string_shape(entry->key, entry->keyLength, true)) return false;
-        if (i != 0) {
-            const VssnapInstDisabledObject* previous = &inst->disabledObjects[i - 1];
-            if (inst_compare_bytes(previous->key, previous->keyLength, entry->key, entry->keyLength) >= 0) return false;
+        if (entry->codeIndex != (int32_t)i) return "staticEntries codeIndex is not contiguous";
+        if (!inst_bool_is_valid(entry->staticInitialized)) return "staticInitialized bool payload outside {0,1}";
+        if (entry->staticStruct.kind != VSSNAP_GRAPH_REF_NULL && entry->staticStruct.kind != VSSNAP_GRAPH_REF_STRUCT) {
+            return "staticStruct ref kind is not NULL or STRUCT";
+        }
+        if (entry->staticStruct.kind == VSSNAP_GRAPH_REF_NULL && entry->staticStruct.id != 0) {
+            return "null staticStruct ref carries nonzero id";
         }
     }
 
-    if ((inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL &&
-         inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_U64) ||
-        (inst->currentArrayOwnerKind == VSSNAP_WIRE_ARRAY_OWNER_NULL && inst->currentArrayOwnerToken != 0)) return false;
+    if (inst->baseDynamicVarID <= 0) return "baseDynamicVarID is not positive";
+    if (inst->nextDynamicVarID < inst->baseDynamicVarID) return "nextDynamicVarID is below baseDynamicVarID";
+    int32_t previousVarId = -1;
+    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
+        const VssnapInstDynamicVar* var = &inst->dynamicVars[i];
+        if (var->varId < inst->baseDynamicVarID || var->varId >= inst->nextDynamicVarID) {
+            return "dynamicVars varId outside [baseDynamicVarID,nextDynamicVarID)";
+        }
+        if (i != 0 && var->varId <= previousVarId) return "dynamicVars are not strictly ascending by varId";
+        previousVarId = var->varId;
+        if (!inst_validate_string_shape(var->name, var->nameLength, true)) {
+            return "dynamicVars name is missing, empty, embedded-NUL, or invalid UTF-8";
+        }
+    }
+    if (!inst_dynamic_names_unique(inst)) return "dynamicVars contains duplicate names";
 
-    const uint8_t bools[] = {
-        inst->actionRelativeFlag, inst->paused, inst->appSurfaceEnabled, inst->appSurfaceAutoDraw,
-        inst->usingAppSurface, inst->mpPotOnSpot, inst->dateTimeLocal, inst->collisionCompatibilityMode,
-        inst->windowTitlePresent, inst->drawEnabled, inst->forceDrawDepth, inst->applyOffsetForPrimitives,
-        inst->debugMode, inst->audioOutputSuppressed, inst->gameStartFired
-    };
-    for (size_t i = 0; i < sizeof(bools); i++) if (!inst_bool_is_valid(bools[i])) return false;
+    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) {
+        const VssnapInstDisabledObject* entry = &inst->disabledObjects[i];
+        if (!inst_validate_string_shape(entry->key, entry->keyLength, true)) {
+            return "disabledObjects key is missing, empty, embedded-NUL, or invalid UTF-8";
+        }
+        if (i != 0) {
+            const VssnapInstDisabledObject* previous = &inst->disabledObjects[i - 1];
+            if (inst_compare_bytes(previous->key, previous->keyLength, entry->key, entry->keyLength) >= 0) {
+                return "disabledObjects keys are not in strict lexicographic order";
+            }
+        }
+    }
 
-    if (!isfinite(inst->mathEpsilon)) return false;
+    if (inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL &&
+        inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_U64) {
+        return "currentArrayOwnerKind is invalid";
+    }
+    if (inst->currentArrayOwnerKind == VSSNAP_WIRE_ARRAY_OWNER_NULL && inst->currentArrayOwnerToken != 0) {
+        return "null currentArrayOwner carries nonzero token";
+    }
+
+#define INST_CHECK_BOOL_FIELD(field) \
+    if (!inst_bool_is_valid(inst->field)) return #field " bool payload outside {0,1}"
+    INST_CHECK_BOOL_FIELD(actionRelativeFlag);
+    INST_CHECK_BOOL_FIELD(paused);
+    INST_CHECK_BOOL_FIELD(appSurfaceEnabled);
+    INST_CHECK_BOOL_FIELD(appSurfaceAutoDraw);
+    INST_CHECK_BOOL_FIELD(usingAppSurface);
+    INST_CHECK_BOOL_FIELD(mpPotOnSpot);
+    INST_CHECK_BOOL_FIELD(dateTimeLocal);
+    INST_CHECK_BOOL_FIELD(collisionCompatibilityMode);
+    INST_CHECK_BOOL_FIELD(windowTitlePresent);
+    INST_CHECK_BOOL_FIELD(drawEnabled);
+    INST_CHECK_BOOL_FIELD(forceDrawDepth);
+    INST_CHECK_BOOL_FIELD(applyOffsetForPrimitives);
+    INST_CHECK_BOOL_FIELD(debugMode);
+    INST_CHECK_BOOL_FIELD(audioOutputSuppressed);
+    INST_CHECK_BOOL_FIELD(gameStartFired);
+#undef INST_CHECK_BOOL_FIELD
+
+    if (!isfinite(inst->mathEpsilon)) return "mathEpsilon is not finite";
     if (inst->windowTitlePresent) {
-        if (!inst_validate_string_shape(inst->windowTitle, inst->windowTitleLength, false)) return false;
+        if (!inst_validate_string_shape(inst->windowTitle, inst->windowTitleLength, false)) {
+            return "windowTitle is embedded-NUL or invalid UTF-8";
+        }
     } else if (inst->windowTitleLength != 0 || inst->windowTitle != NULL) {
-        return false;
+        return "absent windowTitle carries nonzero length or non-null bytes";
     }
 
     bool surfaceStackClosed = false;
@@ -1137,12 +1174,18 @@ static bool inst_validate_shape(const VssnapInst* inst) {
         if (inst->surfaceStack[i] == -1) {
             surfaceStackClosed = true;
         } else if (surfaceStackClosed) {
-            return false;
+            return "surfaceStack has a hole after -1";
         }
     }
 
-    if (inst->audioOutputSuppressed != 0 || inst->observedRandomizeSeedCount != 0 || inst->pendingRoom != -1) return false;
-    return true;
+    if (inst->audioOutputSuppressed != 0) return "audioOutputSuppressed invariant is nonzero";
+    if (inst->observedRandomizeSeedCount != 0) return "observedRandomizeSeedCount invariant is nonzero";
+    if (inst->pendingRoom != -1) return "pendingRoom invariant is not -1";
+    return NULL;
+}
+
+static bool inst_validate_shape(const VssnapInst* inst) {
+    return vssnap_inst_validate_wire_shape(inst) == NULL;
 }
 
 static bool inst_write_i32(VssnapWireWriter* writer, int32_t value) {
@@ -1255,10 +1298,14 @@ void vssnap_inst_free(VssnapInst* inst) {
     free(inst->instances);
     free(inst->structInstances);
     free(inst->staticEntries);
-    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) free(inst->dynamicVars[i].name);
-    free(inst->dynamicVars);
-    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) free(inst->disabledObjects[i].key);
-    free(inst->disabledObjects);
+    if (inst->dynamicVars) {
+        for (uint32_t i = 0; i < inst->dynamicVarCount; i++) free(inst->dynamicVars[i].name);
+        free(inst->dynamicVars);
+    }
+    if (inst->disabledObjects) {
+        for (uint32_t i = 0; i < inst->disabledObjectCount; i++) free(inst->disabledObjects[i].key);
+        free(inst->disabledObjects);
+    }
     free(inst->windowTitle);
     free(inst);
 }

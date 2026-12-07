@@ -152,6 +152,7 @@ static bool capture_inst_fill_dynamic_vars(VMContext* vm, int32_t baseDynamicVar
     if (filtered != 0) {
         inst->dynamicVars = (VssnapInstDynamicVar*) calloc(filtered, sizeof(*inst->dynamicVars));
         if (inst->dynamicVars == nullptr) {
+            inst->dynamicVarCount = 0;
             return capture_inst_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
                 "dynamic variable inventory allocation failed");
         }
@@ -194,6 +195,7 @@ static bool capture_inst_fill_disabled_objects(Runner* runner, VssnapInst* inst,
     if (count == 0) return true;
     inst->disabledObjects = (VssnapInstDisabledObject*) calloc(count, sizeof(*inst->disabledObjects));
     if (inst->disabledObjects == nullptr) {
+        inst->disabledObjectCount = 0;
         return capture_inst_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
             "disabledObjects inventory allocation failed");
     }
@@ -427,12 +429,19 @@ bool capture_instances(Runner* runner, GraphEncoder* encoder,
     inst->pendingRoom = runner->pendingRoom;
 
     {
+        const char* validationFailure = vssnap_inst_validate_wire_shape(inst);
+        if (validationFailure != nullptr) {
+            capture_inst_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                "INST wire validation failed: %s", validationFailure);
+            goto done;
+        }
+
         VssnapWireWriter writer;
         vssnap_wire_writer_init(&writer);
         if (!vssnap_inst_encode_wire(inst, &writer) || writer.error) {
             vssnap_wire_writer_free(&writer);
             capture_inst_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
-                "INST wire validation/encode failed");
+                "INST wire encode failed after successful validation");
             goto done;
         }
         *outInstBytes = writer.bytes;
