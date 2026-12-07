@@ -297,6 +297,108 @@ typedef struct {
     VssnapWireInstance* instances;
 } VssnapGrph;
 
+
+/* ===[ INST logical wire schema (schema version 1) ]===
+ * INST is the runner inventory: pure graph references for live instances,
+ * struct registry entries, static structs, and the global scope, plus the
+ * VM/runner-global scalar inventory. It deliberately contains no FILE/ROOM/
+ * TIME-owned state. Decode fences mirror GRPH's fail-closed posture; strings
+ * are valid UTF-8 and never carry embedded NULs on the wire.
+ */
+#define VSSNAP_INST_WIRE_VERSION 1u
+#define VSSNAP_INST_MAX_TABLE_OBJECTS (UINT32_C(1024) * UINT32_C(1024))
+#define VSSNAP_INST_MAX_DECODE_MEMORY_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
+#define VSSNAP_INST_DECODE_OBJECT_COST_BYTES UINT64_C(96)
+#define VSSNAP_INST_SURFACE_STACK_LEN 16u
+
+typedef struct {
+    int32_t codeIndex;
+    uint8_t staticInitialized;
+    VssnapGraphRef staticStruct; /* NULL or STRUCT. */
+} VssnapInstStaticEntry;
+
+typedef struct {
+    int32_t varId;
+    uint32_t nameLength;
+    char* name; /* NUL-terminated in memory; wire bytes never contain NUL. */
+} VssnapInstDynamicVar;
+
+typedef struct {
+    uint32_t keyLength;
+    char* key; /* NUL-terminated in memory; wire bytes never contain NUL. */
+    uint32_t value;
+} VssnapInstDisabledObject;
+
+typedef struct {
+    uint32_t instanceCount;
+    uint32_t structInstanceCount;
+    uint32_t staticEntryCount;
+    uint32_t dynamicVarCount;
+    uint32_t disabledObjectCount;
+
+    VssnapGraphRef* instances;       /* exact runner->instances order; all INSTANCE refs. */
+    VssnapGraphRef* structInstances; /* exact runner->structInstances order; all STRUCT refs. */
+    VssnapGraphRef globalScopeInstance; /* STRUCT ref, never NULL. */
+    VssnapInstStaticEntry* staticEntries; /* canonical codeIndex == array index. */
+    int32_t baseDynamicVarID;
+    int32_t nextDynamicVarID;
+    VssnapInstDynamicVar* dynamicVars; /* filtered varId >= base, ascending varId. */
+    VssnapInstDisabledObject* disabledObjects; /* lexicographic key order. */
+
+    uint8_t currentArrayOwnerKind; /* VssnapWireArrayOwnerKind; 9-byte kind+u64 wire token. */
+    uint64_t currentArrayOwnerToken;
+    uint8_t actionRelativeFlag;
+
+    uint8_t paused;
+    uint8_t appSurfaceEnabled;
+    uint8_t appSurfaceAutoDraw;
+    uint8_t usingAppSurface;
+    int32_t applicationWidth;
+    int32_t applicationHeight;
+    int32_t oldApplicationWidth;
+    int32_t oldApplicationHeight;
+    double score;
+    double lives;
+    double health;
+    double mpPotMaxrot;
+    double mpPotStep;
+    double mpPotAhead;
+    uint8_t mpPotOnSpot;
+    uint8_t dateTimeLocal;
+    double mathEpsilon;
+    uint8_t collisionCompatibilityMode;
+    int32_t guiWidth;
+    int32_t guiHeight;
+    int32_t currentCursor;
+    int32_t cursorSprite;
+    int32_t cursorSpriteSubimage;
+    uint8_t windowTitlePresent;
+    uint32_t windowTitleLength;
+    char* windowTitle; /* NUL-terminated in memory when present. */
+    uint8_t drawEnabled;
+    uint8_t forceDrawDepth;
+    int32_t forcedDepth;
+    uint8_t applyOffsetForPrimitives;
+    int32_t surfaceStack[VSSNAP_INST_SURFACE_STACK_LEN];
+    int32_t asyncLoadMapId;
+    int32_t eventDataMapId;
+    int32_t asyncBufferNextRequestId;
+    int32_t xboxAsyncIdCounter;
+    int32_t nextCallLaterId;
+    int32_t osType;
+    uint8_t debugMode;
+    float freeCamPanX;
+    float freeCamPanY;
+    float freeCamZoom;
+    int32_t applicationSurfaceId;
+    uint8_t audioOutputSuppressed;       /* invariant 0 in this phase. */
+    uint32_t observedRandomizeSeedCount; /* invariant 0 in this phase. */
+    uint8_t gameStartFired;
+    int32_t frameCount;
+    uint32_t nextInstanceId;
+    int32_t pendingRoom; /* invariant -1 at the quiescent capture boundary. */
+} VssnapInst;
+
 /* Bounds-checked wire cursor used by the container and by later chunk codecs. */
 typedef struct {
     const uint8_t* bytes;
@@ -352,6 +454,18 @@ bool vssnap_wire_read_rvalue(VssnapWireReader* reader, VssnapWireRValue* out);
 bool vssnap_grph_encode_wire(const VssnapGrph* grph, VssnapWireWriter* writer);
 bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outGrph);
 void vssnap_grph_free(VssnapGrph* grph);
+
+
+/* INST whole-chunk codec. Decode allocates a logical POD inventory owned by
+ * the caller; release it with vssnap_inst_free. The codec is strict: trailing
+ * bytes, non-canonical ordering, duplicate/out-of-range dynamic variable ids,
+ * duplicate/out-of-order disabled-object keys, invalid graph-ref kinds,
+ * embedded NUL/invalid UTF-8 strings, bool payloads outside {0,1}, non-finite
+ * mathEpsilon, nonzero fixed invariants, and malformed owner tokens fail.
+ */
+bool vssnap_inst_encode_wire(const VssnapInst* inst, VssnapWireWriter* writer);
+bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst);
+void vssnap_inst_free(VssnapInst* inst);
 
 /* Registered initial fourcc namespace from spec section 3.2. */
 bool vssnap_fourcc_is_registered(const char fourcc[4]);

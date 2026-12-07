@@ -440,6 +440,7 @@ target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
 add_library(butterscotch_snapshot_core STATIC
     src/snapshot/graph_encode.c
     src/snapshot/graph_decode.c
+    src/snapshot/capture_runner.c
 )
 target_include_directories(butterscotch_snapshot_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
@@ -1211,6 +1212,22 @@ if(PLATFORM STREQUAL "cli")
         target_link_libraries(test_graph_roundtrip PRIVATE m)
     endif()
     add_test(NAME graph_roundtrip COMMAND test_graph_roundtrip)
+
+    add_executable(test_capture_instances
+        tests/test_capture_instances.c
+    )
+    target_include_directories(test_capture_instances PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_link_libraries(test_capture_instances PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_capture_instances PRIVATE m)
+    endif()
+    add_test(NAME capture_instances COMMAND test_capture_instances)
 
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph

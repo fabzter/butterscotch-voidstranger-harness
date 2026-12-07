@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +100,8 @@ const char* vssnap_error_name(VssnapError error) {
         case VSSNAP_ERROR_INVALID_META_VISIBILITY: return "VSSNAP_ERROR_INVALID_META_VISIBILITY";
         case VSSNAP_ERROR_GRAPH_MALFORMED: return "VSSNAP_ERROR_GRAPH_MALFORMED";
         case VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT: return "VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT";
+        case VSSNAP_ERROR_INST_MALFORMED: return "VSSNAP_ERROR_INST_MALFORMED";
+        case VSSNAP_ERROR_INST_RESOURCE_LIMIT: return "VSSNAP_ERROR_INST_RESOURCE_LIMIT";
     }
     return "VSSNAP_ERROR_UNKNOWN";
 }
@@ -995,6 +998,497 @@ bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outG
         return false;
     }
     *outGrph = grph;
+    return true;
+}
+
+/* ===[ INST whole-chunk codec ]=== */
+
+static bool inst_validate_ref_kind(VssnapGraphRef ref, uint8_t kind) {
+    return ref.kind == kind;
+}
+
+static int inst_compare_bytes(const char* a, uint32_t aLen, const char* b, uint32_t bLen) {
+    uint32_t common = aLen < bLen ? aLen : bLen;
+    int cmp = common == 0 ? 0 : memcmp(a, b, common);
+    if (cmp != 0) return cmp;
+    if (aLen < bLen) return -1;
+    if (aLen > bLen) return 1;
+    return 0;
+}
+
+static bool inst_validate_string_shape(const char* bytes, uint32_t length, bool requireNonempty) {
+    if (length == 0) return !requireNonempty;
+    if (bytes == NULL) return false;
+    if (memchr(bytes, 0, length) != NULL) return false;
+    return valid_utf8((const uint8_t*)bytes, length);
+}
+
+typedef struct {
+    const char* bytes;
+    uint32_t length;
+    uint32_t index;
+} InstNameSortEntry;
+
+static int inst_name_sort_compare(const void* lhs, const void* rhs) {
+    const InstNameSortEntry* a = (const InstNameSortEntry*)lhs;
+    const InstNameSortEntry* b = (const InstNameSortEntry*)rhs;
+    int cmp = inst_compare_bytes(a->bytes, a->length, b->bytes, b->length);
+    if (cmp != 0) return cmp;
+    if (a->index < b->index) return -1;
+    if (a->index > b->index) return 1;
+    return 0;
+}
+
+static bool inst_dynamic_names_unique(const VssnapInst* inst) {
+    if (inst->dynamicVarCount < 2) return true;
+    InstNameSortEntry* entries = (InstNameSortEntry*)malloc((size_t)inst->dynamicVarCount * sizeof(*entries));
+    if (!entries) return false;
+    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
+        entries[i].bytes = inst->dynamicVars[i].name;
+        entries[i].length = inst->dynamicVars[i].nameLength;
+        entries[i].index = i;
+    }
+    qsort(entries, inst->dynamicVarCount, sizeof(*entries), inst_name_sort_compare);
+    bool unique = true;
+    for (uint32_t i = 1; i < inst->dynamicVarCount; i++) {
+        if (inst_compare_bytes(entries[i - 1].bytes, entries[i - 1].length,
+                               entries[i].bytes, entries[i].length) == 0) {
+            unique = false;
+            break;
+        }
+    }
+    free(entries);
+    return unique;
+}
+
+static bool inst_bool_is_valid(uint8_t value) {
+    return value <= 1;
+}
+
+static bool inst_validate_shape(const VssnapInst* inst) {
+    if (!inst) return false;
+    if (inst->instanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->structInstanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->staticEntryCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->dynamicVarCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->disabledObjectCount > VSSNAP_INST_MAX_TABLE_OBJECTS) return false;
+    if ((inst->instanceCount != 0 && !inst->instances) ||
+        (inst->structInstanceCount != 0 && !inst->structInstances) ||
+        (inst->staticEntryCount != 0 && !inst->staticEntries) ||
+        (inst->dynamicVarCount != 0 && !inst->dynamicVars) ||
+        (inst->disabledObjectCount != 0 && !inst->disabledObjects)) return false;
+
+    for (uint32_t i = 0; i < inst->instanceCount; i++) {
+        if (!inst_validate_ref_kind(inst->instances[i], VSSNAP_GRAPH_REF_INSTANCE)) return false;
+    }
+    for (uint32_t i = 0; i < inst->structInstanceCount; i++) {
+        if (!inst_validate_ref_kind(inst->structInstances[i], VSSNAP_GRAPH_REF_STRUCT)) return false;
+    }
+    if (!inst_validate_ref_kind(inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT)) return false;
+
+    for (uint32_t i = 0; i < inst->staticEntryCount; i++) {
+        const VssnapInstStaticEntry* entry = &inst->staticEntries[i];
+        if (entry->codeIndex != (int32_t)i || !inst_bool_is_valid(entry->staticInitialized)) return false;
+        if (entry->staticStruct.kind != VSSNAP_GRAPH_REF_NULL && entry->staticStruct.kind != VSSNAP_GRAPH_REF_STRUCT) return false;
+        if (entry->staticStruct.kind == VSSNAP_GRAPH_REF_NULL && entry->staticStruct.id != 0) return false;
+    }
+
+    if (inst->baseDynamicVarID <= 0 || inst->nextDynamicVarID < inst->baseDynamicVarID) return false;
+    int32_t previousVarId = -1;
+    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
+        const VssnapInstDynamicVar* var = &inst->dynamicVars[i];
+        if (var->varId < inst->baseDynamicVarID || var->varId >= inst->nextDynamicVarID) return false;
+        if (i != 0 && var->varId <= previousVarId) return false;
+        previousVarId = var->varId;
+        if (!inst_validate_string_shape(var->name, var->nameLength, true)) return false;
+    }
+    if (!inst_dynamic_names_unique(inst)) return false;
+
+    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) {
+        const VssnapInstDisabledObject* entry = &inst->disabledObjects[i];
+        if (!inst_validate_string_shape(entry->key, entry->keyLength, true)) return false;
+        if (i != 0) {
+            const VssnapInstDisabledObject* previous = &inst->disabledObjects[i - 1];
+            if (inst_compare_bytes(previous->key, previous->keyLength, entry->key, entry->keyLength) >= 0) return false;
+        }
+    }
+
+    if ((inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_NULL &&
+         inst->currentArrayOwnerKind != VSSNAP_WIRE_ARRAY_OWNER_U64) ||
+        (inst->currentArrayOwnerKind == VSSNAP_WIRE_ARRAY_OWNER_NULL && inst->currentArrayOwnerToken != 0)) return false;
+
+    const uint8_t bools[] = {
+        inst->actionRelativeFlag, inst->paused, inst->appSurfaceEnabled, inst->appSurfaceAutoDraw,
+        inst->usingAppSurface, inst->mpPotOnSpot, inst->dateTimeLocal, inst->collisionCompatibilityMode,
+        inst->windowTitlePresent, inst->drawEnabled, inst->forceDrawDepth, inst->applyOffsetForPrimitives,
+        inst->debugMode, inst->audioOutputSuppressed, inst->gameStartFired
+    };
+    for (size_t i = 0; i < sizeof(bools); i++) if (!inst_bool_is_valid(bools[i])) return false;
+
+    if (!isfinite(inst->mathEpsilon)) return false;
+    if (inst->windowTitlePresent) {
+        if (!inst_validate_string_shape(inst->windowTitle, inst->windowTitleLength, false)) return false;
+    } else if (inst->windowTitleLength != 0 || inst->windowTitle != NULL) {
+        return false;
+    }
+
+    bool surfaceStackClosed = false;
+    for (size_t i = 0; i < VSSNAP_INST_SURFACE_STACK_LEN; i++) {
+        if (inst->surfaceStack[i] == -1) {
+            surfaceStackClosed = true;
+        } else if (surfaceStackClosed) {
+            return false;
+        }
+    }
+
+    if (inst->audioOutputSuppressed != 0 || inst->observedRandomizeSeedCount != 0 || inst->pendingRoom != -1) return false;
+    return true;
+}
+
+static bool inst_write_i32(VssnapWireWriter* writer, int32_t value) {
+    return vssnap_wire_write_u32(writer, (uint32_t)value);
+}
+
+static bool inst_write_counted_string(VssnapWireWriter* writer, const char* bytes, uint32_t length) {
+    return vssnap_wire_write_u32(writer, length) && vssnap_wire_write_bytes(writer, bytes, length);
+}
+
+bool vssnap_inst_encode_wire(const VssnapInst* inst, VssnapWireWriter* writer) {
+    if (!inst || !writer || writer->error || !inst_validate_shape(inst)) {
+        if (writer) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_u32(writer, inst->instanceCount) ||
+        !vssnap_wire_write_u32(writer, inst->structInstanceCount) ||
+        !vssnap_wire_write_u32(writer, inst->staticEntryCount) ||
+        !vssnap_wire_write_u32(writer, inst->dynamicVarCount) ||
+        !vssnap_wire_write_u32(writer, inst->disabledObjectCount) ||
+        !vssnap_wire_write_u32(writer, 0)) return false;
+
+    for (uint32_t i = 0; i < inst->instanceCount; i++) {
+        if (!vssnap_wire_write_graph_ref(writer, inst->instances[i])) return false;
+    }
+    for (uint32_t i = 0; i < inst->structInstanceCount; i++) {
+        if (!vssnap_wire_write_graph_ref(writer, inst->structInstances[i])) return false;
+    }
+    if (!vssnap_wire_write_graph_ref(writer, inst->globalScopeInstance)) return false;
+
+    for (uint32_t i = 0; i < inst->staticEntryCount; i++) {
+        const VssnapInstStaticEntry* entry = &inst->staticEntries[i];
+        if (!inst_write_i32(writer, entry->codeIndex) ||
+            !vssnap_wire_write_u8(writer, entry->staticInitialized) ||
+            !vssnap_wire_write_graph_ref(writer, entry->staticStruct)) return false;
+    }
+
+    if (!inst_write_i32(writer, inst->baseDynamicVarID) ||
+        !inst_write_i32(writer, inst->nextDynamicVarID)) return false;
+    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
+        const VssnapInstDynamicVar* var = &inst->dynamicVars[i];
+        if (!inst_write_i32(writer, var->varId) || !inst_write_counted_string(writer, var->name, var->nameLength)) return false;
+    }
+    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) {
+        const VssnapInstDisabledObject* entry = &inst->disabledObjects[i];
+        if (!inst_write_counted_string(writer, entry->key, entry->keyLength) ||
+            !vssnap_wire_write_u32(writer, entry->value)) return false;
+    }
+
+    if (!vssnap_wire_write_u8(writer, inst->currentArrayOwnerKind) ||
+        !vssnap_wire_write_u64(writer, inst->currentArrayOwnerToken) ||
+        !vssnap_wire_write_u8(writer, inst->actionRelativeFlag) ||
+        !vssnap_wire_write_u8(writer, inst->paused) ||
+        !vssnap_wire_write_u8(writer, inst->appSurfaceEnabled) ||
+        !vssnap_wire_write_u8(writer, inst->appSurfaceAutoDraw) ||
+        !vssnap_wire_write_u8(writer, inst->usingAppSurface) ||
+        !inst_write_i32(writer, inst->applicationWidth) ||
+        !inst_write_i32(writer, inst->applicationHeight) ||
+        !inst_write_i32(writer, inst->oldApplicationWidth) ||
+        !inst_write_i32(writer, inst->oldApplicationHeight) ||
+        !vssnap_wire_write_f64(writer, inst->score) ||
+        !vssnap_wire_write_f64(writer, inst->lives) ||
+        !vssnap_wire_write_f64(writer, inst->health) ||
+        !vssnap_wire_write_f64(writer, inst->mpPotMaxrot) ||
+        !vssnap_wire_write_f64(writer, inst->mpPotStep) ||
+        !vssnap_wire_write_f64(writer, inst->mpPotAhead) ||
+        !vssnap_wire_write_u8(writer, inst->mpPotOnSpot) ||
+        !vssnap_wire_write_u8(writer, inst->dateTimeLocal) ||
+        !vssnap_wire_write_f64(writer, inst->mathEpsilon) ||
+        !vssnap_wire_write_u8(writer, inst->collisionCompatibilityMode) ||
+        !inst_write_i32(writer, inst->guiWidth) ||
+        !inst_write_i32(writer, inst->guiHeight) ||
+        !inst_write_i32(writer, inst->currentCursor) ||
+        !inst_write_i32(writer, inst->cursorSprite) ||
+        !inst_write_i32(writer, inst->cursorSpriteSubimage) ||
+        !vssnap_wire_write_u8(writer, inst->windowTitlePresent) ||
+        !vssnap_wire_write_u32(writer, inst->windowTitleLength) ||
+        !vssnap_wire_write_bytes(writer, inst->windowTitle, inst->windowTitlePresent ? inst->windowTitleLength : 0) ||
+        !vssnap_wire_write_u8(writer, inst->drawEnabled) ||
+        !vssnap_wire_write_u8(writer, inst->forceDrawDepth) ||
+        !inst_write_i32(writer, inst->forcedDepth) ||
+        !vssnap_wire_write_u8(writer, inst->applyOffsetForPrimitives)) return false;
+
+    for (size_t i = 0; i < VSSNAP_INST_SURFACE_STACK_LEN; i++) {
+        if (!inst_write_i32(writer, inst->surfaceStack[i])) return false;
+    }
+
+    if (!inst_write_i32(writer, inst->asyncLoadMapId) ||
+        !inst_write_i32(writer, inst->eventDataMapId) ||
+        !inst_write_i32(writer, inst->asyncBufferNextRequestId) ||
+        !inst_write_i32(writer, inst->xboxAsyncIdCounter) ||
+        !inst_write_i32(writer, inst->nextCallLaterId) ||
+        !inst_write_i32(writer, inst->osType) ||
+        !vssnap_wire_write_u8(writer, inst->debugMode) ||
+        !vssnap_wire_write_f32(writer, inst->freeCamPanX) ||
+        !vssnap_wire_write_f32(writer, inst->freeCamPanY) ||
+        !vssnap_wire_write_f32(writer, inst->freeCamZoom) ||
+        !inst_write_i32(writer, inst->applicationSurfaceId) ||
+        !vssnap_wire_write_u8(writer, inst->audioOutputSuppressed) ||
+        !vssnap_wire_write_u32(writer, inst->observedRandomizeSeedCount) ||
+        !vssnap_wire_write_u8(writer, inst->gameStartFired) ||
+        !inst_write_i32(writer, inst->frameCount) ||
+        !vssnap_wire_write_u32(writer, inst->nextInstanceId) ||
+        !inst_write_i32(writer, inst->pendingRoom)) return false;
+    return !writer->error;
+}
+
+void vssnap_inst_free(VssnapInst* inst) {
+    if (!inst) return;
+    free(inst->instances);
+    free(inst->structInstances);
+    free(inst->staticEntries);
+    for (uint32_t i = 0; i < inst->dynamicVarCount; i++) free(inst->dynamicVars[i].name);
+    free(inst->dynamicVars);
+    for (uint32_t i = 0; i < inst->disabledObjectCount; i++) free(inst->disabledObjects[i].key);
+    free(inst->disabledObjects);
+    free(inst->windowTitle);
+    free(inst);
+}
+
+typedef struct {
+    VssnapWireReader reader;
+    uint64_t memoryEstimate;
+    bool resourceLimit;
+} InstDecodeContext;
+
+static bool inst_decode_account(InstDecodeContext* ctx, uint64_t bytes) {
+    if (bytes > VSSNAP_INST_MAX_DECODE_MEMORY_BYTES - ctx->memoryEstimate) {
+        ctx->resourceLimit = true;
+        ctx->reader.error = true;
+        return false;
+    }
+    ctx->memoryEstimate += bytes;
+    return true;
+}
+
+static void* inst_calloc(InstDecodeContext* ctx, size_t count, size_t size) {
+    if (count == 0 || size == 0) return NULL;
+    if (size > SIZE_MAX / count || !inst_decode_account(ctx, (uint64_t)count * (uint64_t)size)) return NULL;
+    void* out = calloc(count, size);
+    if (!out) ctx->reader.error = true;
+    return out;
+}
+
+static bool inst_read_bool8(VssnapWireReader* reader, uint8_t* out) {
+    if (!vssnap_wire_read_u8(reader, out)) return false;
+    if (*out > 1) {
+        reader->error = true;
+        return false;
+    }
+    return true;
+}
+
+static bool inst_read_counted_string(InstDecodeContext* ctx, uint32_t length, bool requireNonempty, char** out) {
+    if ((requireNonempty && length == 0) || length > vssnap_wire_remaining(&ctx->reader) ||
+        !inst_decode_account(ctx, (uint64_t)length + 1u)) {
+        ctx->reader.error = true;
+        return false;
+    }
+    char* bytes = (char*)inst_calloc(ctx, (size_t)length + 1u, 1);
+    if (!bytes) return false;
+    if (!vssnap_wire_read_bytes(&ctx->reader, bytes, length)) {
+        free(bytes);
+        return false;
+    }
+    if (memchr(bytes, 0, length) != NULL || !valid_utf8((const uint8_t*)bytes, length)) {
+        free(bytes);
+        ctx->reader.error = true;
+        return false;
+    }
+    *out = bytes;
+    return true;
+}
+
+bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst) {
+    if (!bytes || !outInst) {
+        set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "INST decode invalid argument");
+        return false;
+    }
+    *outInst = NULL;
+    VssnapInst* inst = (VssnapInst*)calloc(1, sizeof(VssnapInst));
+    if (!inst) {
+        set_error(VSSNAP_ERROR_OUT_OF_MEMORY, "INST allocation failed");
+        return false;
+    }
+    InstDecodeContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    vssnap_wire_reader_init(&ctx.reader, bytes, len);
+    inst_decode_account(&ctx, sizeof(VssnapInst));
+
+    uint32_t reserved = 0;
+    bool ok = vssnap_wire_read_u32(&ctx.reader, &inst->instanceCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &inst->structInstanceCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &inst->staticEntryCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &inst->dynamicVarCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &inst->disabledObjectCount) &&
+        vssnap_wire_read_u32(&ctx.reader, &reserved);
+    if (ok && (reserved != 0 || inst->instanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->structInstanceCount > VSSNAP_INST_MAX_TABLE_OBJECTS || inst->staticEntryCount > VSSNAP_INST_MAX_TABLE_OBJECTS ||
+        inst->dynamicVarCount > VSSNAP_INST_MAX_TABLE_OBJECTS || inst->disabledObjectCount > VSSNAP_INST_MAX_TABLE_OBJECTS)) {
+        ctx.reader.error = true;
+        ok = false;
+    }
+    uint64_t objectCost = ((uint64_t)inst->instanceCount + inst->structInstanceCount + inst->staticEntryCount +
+        inst->dynamicVarCount + inst->disabledObjectCount) * VSSNAP_INST_DECODE_OBJECT_COST_BYTES;
+    if (ok && !inst_decode_account(&ctx, objectCost)) ok = false;
+
+    if (ok) {
+        inst->instances = (VssnapGraphRef*)inst_calloc(&ctx, inst->instanceCount, sizeof(VssnapGraphRef));
+        inst->structInstances = (VssnapGraphRef*)inst_calloc(&ctx, inst->structInstanceCount, sizeof(VssnapGraphRef));
+        inst->staticEntries = (VssnapInstStaticEntry*)inst_calloc(&ctx, inst->staticEntryCount, sizeof(VssnapInstStaticEntry));
+        inst->dynamicVars = (VssnapInstDynamicVar*)inst_calloc(&ctx, inst->dynamicVarCount, sizeof(VssnapInstDynamicVar));
+        inst->disabledObjects = (VssnapInstDisabledObject*)inst_calloc(&ctx, inst->disabledObjectCount, sizeof(VssnapInstDisabledObject));
+        if ((inst->instanceCount && !inst->instances) || (inst->structInstanceCount && !inst->structInstances) ||
+            (inst->staticEntryCount && !inst->staticEntries) || (inst->dynamicVarCount && !inst->dynamicVars) ||
+            (inst->disabledObjectCount && !inst->disabledObjects)) ok = false;
+    }
+
+    for (uint32_t i = 0; ok && i < inst->instanceCount; i++) {
+        if (!vssnap_wire_read_graph_ref(&ctx.reader, &inst->instances[i])) ok = false;
+    }
+    for (uint32_t i = 0; ok && i < inst->structInstanceCount; i++) {
+        if (!vssnap_wire_read_graph_ref(&ctx.reader, &inst->structInstances[i])) ok = false;
+    }
+    if (ok && !vssnap_wire_read_graph_ref(&ctx.reader, &inst->globalScopeInstance)) ok = false;
+
+    for (uint32_t i = 0; ok && i < inst->staticEntryCount; i++) {
+        VssnapInstStaticEntry* entry = &inst->staticEntries[i];
+        if (!grph_read_i32(&ctx.reader, &entry->codeIndex) ||
+            !inst_read_bool8(&ctx.reader, &entry->staticInitialized) ||
+            !vssnap_wire_read_graph_ref(&ctx.reader, &entry->staticStruct)) ok = false;
+    }
+
+    if (ok && (!grph_read_i32(&ctx.reader, &inst->baseDynamicVarID) ||
+        !grph_read_i32(&ctx.reader, &inst->nextDynamicVarID))) ok = false;
+    for (uint32_t i = 0; ok && i < inst->dynamicVarCount; i++) {
+        VssnapInstDynamicVar* var = &inst->dynamicVars[i];
+        uint32_t nameLength = 0;
+        if (!grph_read_i32(&ctx.reader, &var->varId) || !vssnap_wire_read_u32(&ctx.reader, &nameLength)) {
+            ok = false;
+            break;
+        }
+        var->nameLength = nameLength;
+        if (!inst_read_counted_string(&ctx, nameLength, true, &var->name)) {
+            var->nameLength = 0;
+            ok = false;
+            break;
+        }
+    }
+    for (uint32_t i = 0; ok && i < inst->disabledObjectCount; i++) {
+        VssnapInstDisabledObject* entry = &inst->disabledObjects[i];
+        uint32_t keyLength = 0;
+        if (!vssnap_wire_read_u32(&ctx.reader, &keyLength)) {
+            ok = false;
+            break;
+        }
+        entry->keyLength = keyLength;
+        if (!inst_read_counted_string(&ctx, keyLength, true, &entry->key) ||
+            !vssnap_wire_read_u32(&ctx.reader, &entry->value)) {
+            if (!entry->key) entry->keyLength = 0;
+            ok = false;
+            break;
+        }
+    }
+
+    if (ok && (!vssnap_wire_read_u8(&ctx.reader, &inst->currentArrayOwnerKind) ||
+        !vssnap_wire_read_u64(&ctx.reader, &inst->currentArrayOwnerToken) ||
+        !inst_read_bool8(&ctx.reader, &inst->actionRelativeFlag) ||
+        !inst_read_bool8(&ctx.reader, &inst->paused) ||
+        !inst_read_bool8(&ctx.reader, &inst->appSurfaceEnabled) ||
+        !inst_read_bool8(&ctx.reader, &inst->appSurfaceAutoDraw) ||
+        !inst_read_bool8(&ctx.reader, &inst->usingAppSurface) ||
+        !grph_read_i32(&ctx.reader, &inst->applicationWidth) ||
+        !grph_read_i32(&ctx.reader, &inst->applicationHeight) ||
+        !grph_read_i32(&ctx.reader, &inst->oldApplicationWidth) ||
+        !grph_read_i32(&ctx.reader, &inst->oldApplicationHeight) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->score) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->lives) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->health) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->mpPotMaxrot) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->mpPotStep) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->mpPotAhead) ||
+        !inst_read_bool8(&ctx.reader, &inst->mpPotOnSpot) ||
+        !inst_read_bool8(&ctx.reader, &inst->dateTimeLocal) ||
+        !vssnap_wire_read_f64(&ctx.reader, &inst->mathEpsilon) ||
+        !inst_read_bool8(&ctx.reader, &inst->collisionCompatibilityMode) ||
+        !grph_read_i32(&ctx.reader, &inst->guiWidth) ||
+        !grph_read_i32(&ctx.reader, &inst->guiHeight) ||
+        !grph_read_i32(&ctx.reader, &inst->currentCursor) ||
+        !grph_read_i32(&ctx.reader, &inst->cursorSprite) ||
+        !grph_read_i32(&ctx.reader, &inst->cursorSpriteSubimage) ||
+        !inst_read_bool8(&ctx.reader, &inst->windowTitlePresent) ||
+        !vssnap_wire_read_u32(&ctx.reader, &inst->windowTitleLength))) ok = false;
+
+    if (ok) {
+        if (inst->windowTitleLength > vssnap_wire_remaining(&ctx.reader)) {
+            ctx.reader.error = true;
+            ok = false;
+        } else if (inst->windowTitlePresent) {
+            if (!inst_read_counted_string(&ctx, inst->windowTitleLength, false, &inst->windowTitle)) {
+                inst->windowTitleLength = 0;
+                ok = false;
+            }
+        } else if (inst->windowTitleLength != 0) {
+            ctx.reader.error = true;
+            ok = false;
+        }
+    }
+
+    if (ok && (!inst_read_bool8(&ctx.reader, &inst->drawEnabled) ||
+        !inst_read_bool8(&ctx.reader, &inst->forceDrawDepth) ||
+        !grph_read_i32(&ctx.reader, &inst->forcedDepth) ||
+        !inst_read_bool8(&ctx.reader, &inst->applyOffsetForPrimitives))) ok = false;
+    for (size_t i = 0; ok && i < VSSNAP_INST_SURFACE_STACK_LEN; i++) {
+        if (!grph_read_i32(&ctx.reader, &inst->surfaceStack[i])) ok = false;
+    }
+    if (ok && (!grph_read_i32(&ctx.reader, &inst->asyncLoadMapId) ||
+        !grph_read_i32(&ctx.reader, &inst->eventDataMapId) ||
+        !grph_read_i32(&ctx.reader, &inst->asyncBufferNextRequestId) ||
+        !grph_read_i32(&ctx.reader, &inst->xboxAsyncIdCounter) ||
+        !grph_read_i32(&ctx.reader, &inst->nextCallLaterId) ||
+        !grph_read_i32(&ctx.reader, &inst->osType) ||
+        !inst_read_bool8(&ctx.reader, &inst->debugMode) ||
+        !vssnap_wire_read_f32(&ctx.reader, &inst->freeCamPanX) ||
+        !vssnap_wire_read_f32(&ctx.reader, &inst->freeCamPanY) ||
+        !vssnap_wire_read_f32(&ctx.reader, &inst->freeCamZoom) ||
+        !grph_read_i32(&ctx.reader, &inst->applicationSurfaceId) ||
+        !inst_read_bool8(&ctx.reader, &inst->audioOutputSuppressed) ||
+        !vssnap_wire_read_u32(&ctx.reader, &inst->observedRandomizeSeedCount) ||
+        !inst_read_bool8(&ctx.reader, &inst->gameStartFired) ||
+        !grph_read_i32(&ctx.reader, &inst->frameCount) ||
+        !vssnap_wire_read_u32(&ctx.reader, &inst->nextInstanceId) ||
+        !grph_read_i32(&ctx.reader, &inst->pendingRoom))) ok = false;
+
+    if (ok && (ctx.reader.error || ctx.reader.pos != len || !inst_validate_shape(inst))) {
+        ctx.reader.error = true;
+        ok = false;
+    }
+
+    if (!ok) {
+        vssnap_inst_free(inst);
+        set_error(ctx.resourceLimit ? VSSNAP_ERROR_INST_RESOURCE_LIMIT : VSSNAP_ERROR_INST_MALFORMED,
+            "INST decode failed at byte %zu", ctx.reader.pos);
+        return false;
+    }
+    *outInst = inst;
     return true;
 }
 
