@@ -819,99 +819,102 @@ static void room_fixture_free(RoomFixture* f) {
     }
 }
 
-static bool test_capture_layers_room(void) {
-    RoomFixture f;
-    memset(&f, 0, sizeof(f));
-    f.runner.vmContext = &f.vm;
-    f.runner.dataWin = &f.dw;
-    f.vm.runner = &f.runner;
-    f.vm.dataWin = &f.dw;
-    f.dw.room.count = 2;
-    f.dw.room.rooms = f.rooms;
+// Shared standard ROOM fixture construction: one borrowed legacy tile
+// element, one borrowed tilemap element, sprite/background elements, full
+// fixed visual state, plus an initialized saved-room state for room 1.
+// Negative tests plant mutations after this build, before capture.
+static void room_fixture_init(RoomFixture* f) {
+    memset(f, 0, sizeof(*f));
+    f->runner.vmContext = &f->vm;
+    f->runner.dataWin = &f->dw;
+    f->vm.runner = &f->runner;
+    f->vm.dataWin = &f->dw;
+    f->dw.room.count = 2;
+    f->dw.room.rooms = f->rooms;
 
-    f.sprite.name = "spr_asset_instance";
-    f.sprite.spriteIndex = 9;
-    f.legacyTile.x = 3;
-    f.legacyTile.y = 4;
-    f.legacyTile.width = 16;
-    f.legacyTile.height = 16;
-    f.legacyTile.instanceID = 777;
-    f.assets.legacyTileCount = 1;
-    f.assets.legacyTiles = &f.legacyTile;
-    f.assets.spriteCount = 1;
-    f.assets.sprites = &f.sprite;
-    f.tilePixels[0] = 10; f.tilePixels[1] = 11; f.tilePixels[2] = 12; f.tilePixels[3] = 13;
-    f.tilesData.backgroundIndex = 5;
-    f.tilesData.tilesX = 2;
-    f.tilesData.tilesY = 2;
-    f.tilesData.tileData = f.tilePixels;
+    f->sprite.name = "spr_asset_instance";
+    f->sprite.spriteIndex = 9;
+    f->legacyTile.x = 3;
+    f->legacyTile.y = 4;
+    f->legacyTile.width = 16;
+    f->legacyTile.height = 16;
+    f->legacyTile.instanceID = 777;
+    f->assets.legacyTileCount = 1;
+    f->assets.legacyTiles = &f->legacyTile;
+    f->assets.spriteCount = 1;
+    f->assets.sprites = &f->sprite;
+    f->tilePixels[0] = 10; f->tilePixels[1] = 11; f->tilePixels[2] = 12; f->tilePixels[3] = 13;
+    f->tilesData.backgroundIndex = 5;
+    f->tilesData.tilesX = 2;
+    f->tilesData.tilesY = 2;
+    f->tilesData.tileData = f->tilePixels;
 
-    f.layers[0].name = "assets";
-    f.layers[0].id = 77;
-    f.layers[0].type = RoomLayerType_Assets;
-    f.layers[0].depth = -100;
-    f.layers[0].assetsData = &f.assets;
-    f.layers[1].name = "tiles";
-    f.layers[1].id = 88;
-    f.layers[1].type = RoomLayerType_Tiles;
-    f.layers[1].depth = -200;
-    f.layers[1].tilesData = &f.tilesData;
+    f->layers[0].name = "assets";
+    f->layers[0].id = 77;
+    f->layers[0].type = RoomLayerType_Assets;
+    f->layers[0].depth = -100;
+    f->layers[0].assetsData = &f->assets;
+    f->layers[1].name = "tiles";
+    f->layers[1].id = 88;
+    f->layers[1].type = RoomLayerType_Tiles;
+    f->layers[1].depth = -200;
+    f->layers[1].tilesData = &f->tilesData;
 
-    f.rooms[0].present = true;
-    f.rooms[0].name = "rm_current";
-    f.rooms[0].persistent = false;
-    f.rooms[0].payloadLoaded = true;
-    f.rooms[0].layerCount = 2;
-    f.rooms[0].layers = f.layers;
-    f.rooms[1].present = true;
-    f.rooms[1].name = "rm_saved";
-    f.rooms[1].persistent = true;
-    f.rooms[1].payloadLoaded = true;
-    f.savedTile.x = 8;
-    f.savedAssets.legacyTileCount = 1;
-    f.savedAssets.legacyTiles = &f.savedTile;
-    f.savedLayers[0].name = "saved_assets";
-    f.savedLayers[0].id = 99;
-    f.savedLayers[0].type = RoomLayerType_Assets;
-    f.savedLayers[0].assetsData = &f.savedAssets;
-    f.rooms[1].layerCount = 1;
-    f.rooms[1].layers = f.savedLayers;
+    f->rooms[0].present = true;
+    f->rooms[0].name = "rm_current";
+    f->rooms[0].persistent = false;
+    f->rooms[0].payloadLoaded = true;
+    f->rooms[0].layerCount = 2;
+    f->rooms[0].layers = f->layers;
+    f->rooms[1].present = true;
+    f->rooms[1].name = "rm_saved";
+    f->rooms[1].persistent = true;
+    f->rooms[1].payloadLoaded = true;
+    f->savedTile.x = 8;
+    f->savedAssets.legacyTileCount = 1;
+    f->savedAssets.legacyTiles = &f->savedTile;
+    f->savedLayers[0].name = "saved_assets";
+    f->savedLayers[0].id = 99;
+    f->savedLayers[0].type = RoomLayerType_Assets;
+    f->savedLayers[0].assetsData = &f->savedAssets;
+    f->rooms[1].layerCount = 1;
+    f->rooms[1].layers = f->savedLayers;
 
-    f.runner.currentRoom = &f.rooms[0];
-    f.runner.currentRoomIndex = 0;
-    f.runner.currentRoomOrderPosition = 0;
-    f.runner.backgroundColor = 0x112233;
-    f.runner.drawBackgroundColor = true;
-    f.runner.viewsEnabled = true;
-    f.runner.nextLayerId = 500;
-    f.runner.nextLayerDrawOrder = 44;
-    f.runner.views[0].enabled = true;
-    f.runner.views[0].cameraId = 0;
-    f.runner.defaultCameras[0].allocated = true;
-    f.runner.defaultCameras[0].viewWidth = 320;
-    f.runner.userCameras[0].allocated = true;
-    f.runner.userCameras[0].viewWidth = 640;
-    f.runner.surfaceCamera.allocated = true;
-    f.runner.guiCamera.allocated = true;
-    f.runner.backgrounds[0].visible = true;
-    f.runner.backgrounds[0].backgroundIndex = 3;
+    f->runner.currentRoom = &f->rooms[0];
+    f->runner.currentRoomIndex = 0;
+    f->runner.currentRoomOrderPosition = 0;
+    f->runner.backgroundColor = 0x112233;
+    f->runner.drawBackgroundColor = true;
+    f->runner.viewsEnabled = true;
+    f->runner.nextLayerId = 500;
+    f->runner.nextLayerDrawOrder = 44;
+    f->runner.views[0].enabled = true;
+    f->runner.views[0].cameraId = 0;
+    f->runner.defaultCameras[0].allocated = true;
+    f->runner.defaultCameras[0].viewWidth = 320;
+    f->runner.userCameras[0].allocated = true;
+    f->runner.userCameras[0].viewWidth = 640;
+    f->runner.surfaceCamera.allocated = true;
+    f->runner.guiCamera.allocated = true;
+    f->runner.backgrounds[0].visible = true;
+    f->runner.backgrounds[0].backgroundIndex = 3;
     int32_t tileDepthA = 20;
     int32_t tileDepthB = -10;
-    hmput(f.runner.tileLayerMap, tileDepthA, ((TileLayerState){ .visible = true, .offsetX = 2.0f, .offsetY = 3.0f }));
-    hmput(f.runner.tileLayerMap, tileDepthB, ((TileLayerState){ .visible = false, .offsetX = -1.0f, .offsetY = -2.0f }));
+    hmput(f->runner.tileLayerMap, tileDepthA, ((TileLayerState){ .visible = true, .offsetX = 2.0f, .offsetY = 3.0f }));
+    hmput(f->runner.tileLayerMap, tileDepthB, ((TileLayerState){ .visible = false, .offsetX = -1.0f, .offsetY = -2.0f }));
 
     RuntimeLayer rl0 = {0};
     rl0.id = 77; rl0.depth = -100; rl0.drawOrder = 1; rl0.visible = true; rl0.beginScript = -1; rl0.endScript = -1; rl0.shaderIndex = -1;
     RuntimeLayerElement spriteEl = {0};
     spriteEl.id = 101; spriteEl.type = RuntimeLayerElementType_Sprite; spriteEl.visible = true; spriteEl.alpha = 0.75f; spriteEl.blend = 0xff00ff;
     RuntimeSpriteElement* spritePayload = (RuntimeSpriteElement*) calloc(1, sizeof(RuntimeSpriteElement));
-    spritePayload->name = f.sprite.name;
+    spritePayload->name = f->sprite.name;
     spritePayload->spriteIndex = 9; spritePayload->x = 12; spritePayload->y = 13; spritePayload->scaleX = 2.0f; spritePayload->frameIndex = 1.0f;
     spriteEl.spriteElement = spritePayload;
     arrput(rl0.elements, spriteEl);
     RuntimeLayerElement tileEl = {0};
     tileEl.id = 102; tileEl.type = RuntimeLayerElementType_Tile; tileEl.visible = true; tileEl.alpha = 1.0f; tileEl.blend = 0xffffff;
-    tileEl.tileElement = &f.legacyTile;
+    tileEl.tileElement = &f->legacyTile;
     arrput(rl0.elements, tileEl);
     RuntimeLayerElement backgroundEl = {0};
     backgroundEl.id = 106;
@@ -938,18 +941,18 @@ static bool test_capture_layers_room(void) {
     deadInstanceEl.id = 103; deadInstanceEl.type = RuntimeLayerElementType_Instance; deadInstanceEl.visible = true;
     deadInstanceEl.instanceId = 123456;
     arrput(rl0.elements, deadInstanceEl);
-    arrput(f.runner.runtimeLayers, rl0);
+    arrput(f->runner.runtimeLayers, rl0);
 
     RuntimeLayer rl1 = {0};
     rl1.id = 88; rl1.depth = -200; rl1.drawOrder = 2; rl1.visible = true; rl1.beginScript = -1; rl1.endScript = -1; rl1.shaderIndex = -1;
     RuntimeLayerElement mapEl = {0};
     mapEl.id = 104; mapEl.type = RuntimeLayerElementType_Tilemap; mapEl.visible = true; mapEl.alpha = 1.0f; mapEl.blend = 0xffffff;
-    mapEl.tilemapData = &f.tilesData;
+    mapEl.tilemapData = &f->tilesData;
     arrput(rl1.elements, mapEl);
-    arrput(f.runner.runtimeLayers, rl1);
+    arrput(f->runner.runtimeLayers, rl1);
 
-    f.runner.savedRoomStates = (SavedRoomState*) calloc(2, sizeof(SavedRoomState));
-    SavedRoomState* saved = &f.runner.savedRoomStates[1];
+    f->runner.savedRoomStates = (SavedRoomState*) calloc(2, sizeof(SavedRoomState));
+    SavedRoomState* saved = &f->runner.savedRoomStates[1];
     saved->initialized = true;
     saved->backgroundColor = 0x445566;
     saved->drawBackgroundColor = true;
@@ -963,11 +966,16 @@ static bool test_capture_layers_room(void) {
     sl.id = 99; sl.depth = 7; sl.drawOrder = 9; sl.visible = true; sl.dynamic = true; sl.dynamicName = copy_string("saved_dynamic");
     sl.beginScript = -1; sl.endScript = -1; sl.shaderIndex = -1;
     RuntimeLayerElement st = {0};
-    st.id = 105; st.type = RuntimeLayerElementType_Tile; st.visible = true; st.tileElement = &f.savedTile;
+    st.id = 105; st.type = RuntimeLayerElementType_Tile; st.visible = true; st.tileElement = &f->savedTile;
     arrput(sl.elements, st);
     arrput(saved->runtimeLayers, sl);
-    f.savedInstance = Instance_create(100777, 0, 1.0, 2.0);
-    arrput(saved->instances, f.savedInstance);
+    f->savedInstance = Instance_create(100777, 0, 1.0, 2.0);
+    arrput(saved->instances, f->savedInstance);
+}
+
+static bool test_capture_layers_room(void) {
+    RoomFixture f;
+    room_fixture_init(&f);
 
     GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
     CHECK(encoder != nullptr, "GraphEncoder_create failed for ROOM capture");
@@ -995,10 +1003,10 @@ static bool test_capture_layers_room(void) {
         wireSprite->sprite.nameRebind.elementIndex == 0,
         "RuntimeSpriteElement.name borrowed-pointer rebind key mismatch");
     VssnapRoomElement* wireTile = &decoded->runtimeLayers[0].elements[1];
-    CHECK(wireTile->tilePresent == 1 && wireTile->tileOwned == 0 &&
+    CHECK(wireTile->tilePresent == 1 && wireTile->tileProvenance == VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED &&
         wireTile->tileRebind.roomIndex == 0 && wireTile->tileRebind.layerId == 77 && wireTile->tileRebind.elementIndex == 0 &&
         wireTile->tile.instanceID == 777,
-        "borrowed tileElement rebind key/full tile payload mismatch");
+        "borrowed tileElement provenance/rebind key/full tile payload mismatch");
     VssnapRoomElement* wireBackground = &decoded->runtimeLayers[0].elements[2];
     CHECK(wireBackground->backgroundPresent == 1 && wireBackground->background.spriteIndex == 4 &&
         wireBackground->background.visible == 1 && wireBackground->background.hTiled == 1 &&
@@ -1174,9 +1182,10 @@ static bool test_capture_layers_lazy_unload_mutation_survival(void) {
         decoded->savedRooms[0].runtimeLayerCount == 2,
         "lazy-unloaded saved room shape mismatch");
     VssnapRoomElement* wireTile = &decoded->savedRooms[0].runtimeLayers[0].elements[0];
-    CHECK(wireTile->tilePresent == 1 && wireTile->tileOwned == 1 && wireTile->tileRebind.present == 0 &&
+    CHECK(wireTile->tilePresent == 1 && wireTile->tileProvenance == VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED &&
+        wireTile->tileRebind.present == 0 &&
         wireTile->tile.x == 103 && wireTile->tile.y == 92 && wireTile->tile.instanceID == 777,
-        "mutated borrowed tile payload did not survive lazy room-payload unload");
+        "mutated borrowed tile payload/provenance did not survive lazy room-payload unload");
     VssnapRoomElement* wireTilemap = &decoded->savedRooms[0].runtimeLayers[1].elements[0];
     CHECK(wireTilemap->tilemapPresent == 1 && wireTilemap->tilemap.cellCount == 4 &&
         wireTilemap->tilemap.tileData[0] == 10 && wireTilemap->tilemap.tileData[1] == 77 &&
@@ -1220,6 +1229,343 @@ static bool test_capture_layers_lazy_unload_mutation_survival(void) {
     }
     arrfree(saved->runtimeLayers);
     free(runner.savedRoomStates);
+    return true;
+}
+
+/* ===[ ROOM finite-validation and tile-provenance negatives ]===
+ *
+ * The serialized ROOM scalar transforms (camera geometry/matrices, background
+ * positions/scales/speeds/alpha, tile-layer offsets, runtime layer
+ * offsets/speeds, element alpha, sprite transforms, tile transforms,
+ * background-element transforms) must reject NaN/±Inf at BOTH boundaries:
+ * capture (live state → wire validation hard-fail) and decode (non-finite
+ * wire bytes → strict decode rejection). The field table covers every
+ * serialized ROOM float scalar; variants cycle NaN/+Inf/-Inf across rows.
+ */
+
+typedef enum {
+    NF_CAMERA_VIEWX, NF_CAMERA_VIEWY, NF_CAMERA_ANGLE, NF_CAMERA_VIEWMATRIX, NF_CAMERA_PROJMATRIX,
+    NF_USERCAMERA_VIEWX, NF_SURFACECAM_ANGLE, NF_GUICAM_PROJMATRIX,
+    NF_BACKGROUND_X, NF_BACKGROUND_Y, NF_BACKGROUND_SPEEDX, NF_BACKGROUND_SPEEDY,
+    NF_BACKGROUND_XSCALE, NF_BACKGROUND_YSCALE, NF_BACKGROUND_ALPHA,
+    NF_TILELAYER_OFFSETX, NF_TILELAYER_OFFSETY,
+    NF_LAYER_XOFFSET, NF_LAYER_YOFFSET, NF_LAYER_HSPEED, NF_LAYER_VSPEED,
+    NF_ELEMENT_ALPHA,
+    NF_SPRITE_SCALEX, NF_SPRITE_SCALEY, NF_SPRITE_ANIMSPEED, NF_SPRITE_FRAMEINDEX, NF_SPRITE_ROTATION,
+    NF_TILE_SCALEX, NF_TILE_SCALEY, NF_TILE_ALPHA,
+    NF_BGEL_XSCALE, NF_BGEL_YSCALE, NF_BGEL_ALPHA, NF_BGEL_XOFFSET, NF_BGEL_YOFFSET,
+    NF_SAVED_CAMERA_VIEWX, NF_SAVED_CAMERA_VIEWMATRIX, NF_SAVED_BACKGROUND_X, NF_SAVED_BACKGROUND_ALPHA,
+    NF_SAVED_TILELAYER_OFFSETX, NF_SAVED_LAYER_HSPEED, NF_SAVED_TILE_SCALEX, NF_SAVED_TILE_ALPHA,
+    NF_FIELD_COUNT
+} NonfiniteFieldId;
+
+static const char* nf_field_names[NF_FIELD_COUNT] = {
+    "camera.viewX", "camera.viewY", "camera.viewAngle", "camera.viewMatrix", "camera.projectionMatrix",
+    "userCamera.viewX", "surfaceCamera.viewAngle", "guiCamera.projectionMatrix",
+    "background.x", "background.y", "background.speedX", "background.speedY",
+    "background.xScale", "background.yScale", "background.alpha",
+    "tileLayer.offsetX", "tileLayer.offsetY",
+    "layer.xOffset", "layer.yOffset", "layer.hSpeed", "layer.vSpeed",
+    "element.alpha",
+    "sprite.scaleX", "sprite.scaleY", "sprite.animationSpeed", "sprite.frameIndex", "sprite.rotation",
+    "tile.scaleX", "tile.scaleY", "tile.alpha",
+    "backgroundElement.xScale", "backgroundElement.yScale", "backgroundElement.alpha",
+    "backgroundElement.xOffset", "backgroundElement.yOffset",
+    "saved.camera.viewX", "saved.camera.viewMatrix", "saved.background.x", "saved.background.alpha",
+    "saved.tileLayer.offsetX", "saved.layer.hSpeed", "saved.tile.scaleX", "saved.tile.alpha"
+};
+
+static float nf_bad_value(int variant) {
+    if (variant == 0) return nanf("");
+    if (variant == 1) return INFINITY;
+    return -INFINITY;
+}
+
+static void nf_plant(RoomFixture* f, int field, float value) {
+    switch (field) {
+        case NF_CAMERA_VIEWX: f->runner.defaultCameras[0].viewX = value; break;
+        case NF_CAMERA_VIEWY: f->runner.defaultCameras[0].viewY = value; break;
+        case NF_CAMERA_ANGLE: f->runner.defaultCameras[0].viewAngle = value; break;
+        case NF_CAMERA_VIEWMATRIX: f->runner.defaultCameras[0].viewMatrix.m[5] = value; break;
+        case NF_CAMERA_PROJMATRIX: f->runner.defaultCameras[0].projectionMatrix.m[3] = value; break;
+        case NF_USERCAMERA_VIEWX: f->runner.userCameras[0].viewX = value; break;
+        case NF_SURFACECAM_ANGLE: f->runner.surfaceCamera.viewAngle = value; break;
+        case NF_GUICAM_PROJMATRIX: f->runner.guiCamera.projectionMatrix.m[9] = value; break;
+        case NF_BACKGROUND_X: f->runner.backgrounds[0].x = value; break;
+        case NF_BACKGROUND_Y: f->runner.backgrounds[0].y = value; break;
+        case NF_BACKGROUND_SPEEDX: f->runner.backgrounds[0].speedX = value; break;
+        case NF_BACKGROUND_SPEEDY: f->runner.backgrounds[0].speedY = value; break;
+        case NF_BACKGROUND_XSCALE: f->runner.backgrounds[0].xScale = value; break;
+        case NF_BACKGROUND_YSCALE: f->runner.backgrounds[0].yScale = value; break;
+        case NF_BACKGROUND_ALPHA: f->runner.backgrounds[0].alpha = value; break;
+        case NF_TILELAYER_OFFSETX: {
+            int32_t key = 20;
+            ptrdiff_t idx = hmgeti(f->runner.tileLayerMap, key);
+            if (idx >= 0) f->runner.tileLayerMap[idx].value.offsetX = value;
+        } break;
+        case NF_TILELAYER_OFFSETY: {
+            int32_t key = -10;
+            ptrdiff_t idx = hmgeti(f->runner.tileLayerMap, key);
+            if (idx >= 0) f->runner.tileLayerMap[idx].value.offsetY = value;
+        } break;
+        case NF_LAYER_XOFFSET: f->runner.runtimeLayers[0].xOffset = value; break;
+        case NF_LAYER_YOFFSET: f->runner.runtimeLayers[0].yOffset = value; break;
+        case NF_LAYER_HSPEED: f->runner.runtimeLayers[0].hSpeed = value; break;
+        case NF_LAYER_VSPEED: f->runner.runtimeLayers[0].vSpeed = value; break;
+        case NF_ELEMENT_ALPHA: f->runner.runtimeLayers[0].elements[0].alpha = value; break;
+        case NF_SPRITE_SCALEX: f->runner.runtimeLayers[0].elements[0].spriteElement->scaleX = value; break;
+        case NF_SPRITE_SCALEY: f->runner.runtimeLayers[0].elements[0].spriteElement->scaleY = value; break;
+        case NF_SPRITE_ANIMSPEED: f->runner.runtimeLayers[0].elements[0].spriteElement->animationSpeed = value; break;
+        case NF_SPRITE_FRAMEINDEX: f->runner.runtimeLayers[0].elements[0].spriteElement->frameIndex = value; break;
+        case NF_SPRITE_ROTATION: f->runner.runtimeLayers[0].elements[0].spriteElement->rotation = value; break;
+        case NF_TILE_SCALEX: f->legacyTile.scaleX = value; break;
+        case NF_TILE_SCALEY: f->legacyTile.scaleY = value; break;
+        case NF_TILE_ALPHA: f->legacyTile.alpha = value; break;
+        case NF_BGEL_XSCALE: f->runner.runtimeLayers[0].elements[2].backgroundElement->xScale = value; break;
+        case NF_BGEL_YSCALE: f->runner.runtimeLayers[0].elements[2].backgroundElement->yScale = value; break;
+        case NF_BGEL_ALPHA: f->runner.runtimeLayers[0].elements[2].backgroundElement->alpha = value; break;
+        case NF_BGEL_XOFFSET: f->runner.runtimeLayers[0].elements[2].backgroundElement->xOffset = value; break;
+        case NF_BGEL_YOFFSET: f->runner.runtimeLayers[0].elements[2].backgroundElement->yOffset = value; break;
+        case NF_SAVED_CAMERA_VIEWX: f->runner.savedRoomStates[1].defaultCameras[0].viewX = value; break;
+        case NF_SAVED_CAMERA_VIEWMATRIX: f->runner.savedRoomStates[1].defaultCameras[0].viewMatrix.m[7] = value; break;
+        case NF_SAVED_BACKGROUND_X: f->runner.savedRoomStates[1].backgrounds[0].x = value; break;
+        case NF_SAVED_BACKGROUND_ALPHA: f->runner.savedRoomStates[1].backgrounds[0].alpha = value; break;
+        case NF_SAVED_TILELAYER_OFFSETX: {
+            int32_t key = 7;
+            ptrdiff_t idx = hmgeti(f->runner.savedRoomStates[1].tileLayerMap, key);
+            if (idx >= 0) f->runner.savedRoomStates[1].tileLayerMap[idx].value.offsetX = value;
+        } break;
+        case NF_SAVED_LAYER_HSPEED: f->runner.savedRoomStates[1].runtimeLayers[0].hSpeed = value; break;
+        case NF_SAVED_TILE_SCALEX: f->savedTile.scaleX = value; break;
+        case NF_SAVED_TILE_ALPHA: f->savedTile.alpha = value; break;
+        default: break;
+    }
+}
+
+static bool test_capture_layers_room_nonfinite_rejection(void) {
+    bool sawNan = false, sawPosInf = false, sawNegInf = false;
+    for (int field = 0; field < NF_FIELD_COUNT; field++) {
+        int variant = field % 3;
+        if (variant == 0) sawNan = true;
+        else if (variant == 1) sawPosInf = true;
+        else sawNegInf = true;
+        RoomFixture f;
+        room_fixture_init(&f);
+        nf_plant(&f, field, nf_bad_value(variant));
+        GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
+        CHECK(encoder != nullptr, "GraphEncoder_create failed for nonfinite capture negative");
+        CaptureInstancesError error = {0};
+        uint8_t* bytes = nullptr;
+        size_t len = 0;
+        bool captured = capture_layers(&f.runner, encoder, &bytes, &len, &error);
+        if (captured) {
+            fprintf(stderr, "FAIL: nonfinite %s capture succeeded (must hard-fail)\n", nf_field_names[field]);
+            free(bytes);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        if (strstr(error.message, "not finite") == nullptr) {
+            fprintf(stderr, "FAIL: nonfinite %s capture rejection is not the named finite diagnostic: %s\n",
+                nf_field_names[field], error.message);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        GraphEncoder_free(encoder);
+        room_fixture_free(&f);
+    }
+    CHECK(sawNan && sawPosInf && sawNegInf, "capture-negative variant coverage incomplete");
+    return true;
+}
+
+/* Patch exactly one occurrence of a 32-bit LE pattern inside the byte stream.
+ * The uniqueness requirement is load-bearing: a colliding needle would patch
+ * the wrong field and silently invalidate the negative. */
+static bool patch_unique_bits32(uint8_t* bytes, size_t len, uint32_t needle, uint32_t replacement) {
+    size_t found = 0;
+    size_t pos = 0;
+    for (size_t i = 0; i + 4 <= len; i++) {
+        uint32_t v = (uint32_t) bytes[i] | ((uint32_t) bytes[i + 1] << 8) |
+            ((uint32_t) bytes[i + 2] << 16) | ((uint32_t) bytes[i + 3] << 24);
+        if (v == needle) {
+            found++;
+            pos = i;
+        }
+    }
+    if (found != 1) return false;
+    bytes[pos] = (uint8_t) (replacement & 0xffu);
+    bytes[pos + 1] = (uint8_t) ((replacement >> 8) & 0xffu);
+    bytes[pos + 2] = (uint8_t) ((replacement >> 16) & 0xffu);
+    bytes[pos + 3] = (uint8_t) ((replacement >> 24) & 0xffu);
+    return true;
+}
+
+static bool test_room_decode_nonfinite_rejection(void) {
+    const float sentinel = 8192.25f;
+    uint32_t sentinelBits = 0;
+    memcpy(&sentinelBits, &sentinel, sizeof(sentinelBits));
+    for (int field = 0; field < NF_FIELD_COUNT; field++) {
+        int variant = (field + 1) % 3;
+        float bad = nf_bad_value(variant);
+        uint32_t badBits = 0;
+        memcpy(&badBits, &bad, sizeof(badBits));
+        RoomFixture f;
+        room_fixture_init(&f);
+        nf_plant(&f, field, sentinel);
+        GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
+        CHECK(encoder != nullptr, "GraphEncoder_create failed for decode negative");
+        CaptureInstancesError error = {0};
+        uint8_t* bytes = nullptr;
+        size_t len = 0;
+        if (!capture_layers(&f.runner, encoder, &bytes, &len, &error)) {
+            fprintf(stderr, "FAIL: sentinel-planted %s capture failed: %s\n", nf_field_names[field], error.message);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        // Sanity: the unpatched sentinel capture decodes.
+        VssnapRoom* decoded = nullptr;
+        if (!vssnap_room_decode_wire(bytes, len, &decoded)) {
+            fprintf(stderr, "FAIL: unpatched sentinel %s bytes did not decode\n", nf_field_names[field]);
+            free(bytes);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        vssnap_room_free(decoded);
+        if (!patch_unique_bits32(bytes, len, sentinelBits, badBits)) {
+            fprintf(stderr, "FAIL: sentinel for %s is not unique in the wire bytes\n", nf_field_names[field]);
+            free(bytes);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        decoded = nullptr;
+        if (vssnap_room_decode_wire(bytes, len, &decoded)) {
+            fprintf(stderr, "FAIL: nonfinite-patched %s wire bytes decoded successfully\n", nf_field_names[field]);
+            vssnap_room_free(decoded);
+            free(bytes);
+            GraphEncoder_free(encoder);
+            room_fixture_free(&f);
+            return false;
+        }
+        free(bytes);
+        GraphEncoder_free(encoder);
+        room_fixture_free(&f);
+    }
+    return true;
+}
+
+static bool test_tile_provenance_wire_negatives(void) {
+    // Capture-side invariant: a dynamic tile element that is not owned is a
+    // shape the runtime never produces; capture must hard-fail with the named
+    // diagnostic instead of silently misclassifying provenance.
+    {
+        RoomFixture f;
+        room_fixture_init(&f);
+        // The borrowed legacy tile is not owned; flipping only its dynamic flag
+        // creates the invalid (owned=0, dynamic=1) shape. Borrowed memory
+        // ownership is unchanged, so teardown remains exact.
+        f.runner.runtimeLayers[0].elements[1].tileElementDynamic = true;
+        GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
+        CHECK(encoder != nullptr, "GraphEncoder_create failed for provenance negative");
+        CaptureInstancesError error = {0};
+        uint8_t* bytes = nullptr;
+        size_t len = 0;
+        bool captured = capture_layers(&f.runner, encoder, &bytes, &len, &error);
+        CHECK(!captured, "dynamic-but-not-owned tile capture succeeded (must hard-fail)");
+        CHECK(strstr(error.message, "dynamic tile element is not owned") != nullptr,
+            "dynamic-not-owned capture rejection is not the named diagnostic: %s", error.message);
+        GraphEncoder_free(encoder);
+        room_fixture_free(&f);
+    }
+    // Decode-side tri-state validation: mutate decoded structs and require the
+    // wire-shape validator to reject each malformed provenance shape.
+    {
+        RoomFixture f;
+        room_fixture_init(&f);
+        GraphEncoder* encoder = GraphEncoder_create(&f.vm, &f.dw);
+        CaptureInstancesError error = {0};
+        uint8_t* bytes = nullptr;
+        size_t len = 0;
+        CHECK(capture_layers(&f.runner, encoder, &bytes, &len, &error),
+            "baseline provenance capture failed: %s", error.message);
+        VssnapRoom* decoded = nullptr;
+        CHECK(vssnap_room_decode_wire(bytes, len, &decoded), "baseline provenance decode failed");
+        // The borrowed tile element must validate as-is (provenance 0 + rebind).
+        CHECK(vssnap_room_validate_wire_shape(decoded) == NULL, "baseline decoded room does not validate");
+        VssnapRoomElement* tileElement = &decoded->runtimeLayers[0].elements[1];
+        CHECK(tileElement->tileProvenance == VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED,
+            "baseline borrowed tile provenance is not 0");
+
+        // Out-of-range provenance value must be rejected.
+        tileElement->tileProvenance = 3;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "provenance 3 was not rejected by wire-shape validation");
+        tileElement->tileProvenance = 255;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "provenance 255 was not rejected by wire-shape validation");
+        tileElement->tileProvenance = VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED;
+
+        // Owned provenance legs on a borrowed (rebind-bearing) element violate
+        // the rebind invariant in both directions.
+        tileElement->tileProvenance = VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "owned-dynamic provenance with a present rebind key was not rejected");
+        tileElement->tileProvenance = VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "owned-persisted-parsed provenance with a present rebind key was not rejected");
+        // Borrowed provenance without a rebind key must be rejected.
+        tileElement->tileProvenance = VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED;
+        tileElement->tileRebind.present = 0;
+        tileElement->tileRebind.roomIndex = 0;
+        tileElement->tileRebind.layerId = 0;
+        tileElement->tileRebind.elementIndex = 0;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "borrowed provenance without a rebind key was not rejected");
+        // Non-tile elements must carry provenance 0.
+        VssnapRoomElement* spriteElement = &decoded->runtimeLayers[0].elements[0];
+        spriteElement->tileProvenance = VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC;
+        CHECK(vssnap_room_validate_wire_shape(decoded) != NULL,
+            "non-tile element with nonzero provenance was not rejected");
+        vssnap_room_free(decoded);
+
+        // Byte-level end-to-end: patching the provenance byte to 3 in the wire
+        // stream must make strict decode fail. The tile element id is rewritten
+        // to a distinctive needle before capture so the byte offset is found
+        // unambiguously; provenance sits 17 bytes after the id (u32 id, u8 type,
+        // u8 visible, f32 alpha, u32 blend, 3x u8 present flags, u8 tilePresent).
+        room_fixture_free(&f);
+        room_fixture_init(&f);
+        f.runner.runtimeLayers[0].elements[1].id = 0x0BADCAFEu;
+        free(bytes);
+        bytes = nullptr;
+        len = 0;
+        memset(&error, 0, sizeof(error));
+        CHECK(capture_layers(&f.runner, encoder, &bytes, &len, &error),
+            "needle provenance capture failed: %s", error.message);
+        size_t needleCount = 0;
+        size_t needlePos = 0;
+        for (size_t i = 0; i + 4 <= len; i++) {
+            if (bytes[i] == 0xFE && bytes[i + 1] == 0xCA && bytes[i + 2] == 0xAD && bytes[i + 3] == 0x0B) {
+                needleCount++;
+                needlePos = i;
+            }
+        }
+        CHECK(needleCount == 1, "tile element needle is not unique in wire bytes (%zu)", needleCount);
+        CHECK(bytes[needlePos + 4] == 7, "needle is not the tile element header (layerelementtype_tile=7)");
+        size_t provenanceOffset = needlePos + 17;
+        CHECK(bytes[provenanceOffset] == VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED,
+            "expected borrowed provenance byte at computed offset");
+        bytes[provenanceOffset] = 3;
+        decoded = nullptr;
+        CHECK(!vssnap_room_decode_wire(bytes, len, &decoded),
+            "wire bytes with provenance byte 3 decoded successfully");
+        free(bytes);
+        GraphEncoder_free(encoder);
+        room_fixture_free(&f);
+    }
     return true;
 }
 
@@ -1633,6 +1979,9 @@ int main(void) {
     if (!run_test("capture layers room", test_capture_layers_room)) failures++;
     if (!run_test("capture layers saved room ordering", test_capture_layers_saved_room_ordering)) failures++;
     if (!run_test("capture layers lazy-unload mutation survival", test_capture_layers_lazy_unload_mutation_survival)) failures++;
+    if (!run_test("capture layers room nonfinite rejection", test_capture_layers_room_nonfinite_rejection)) failures++;
+    if (!run_test("room decode nonfinite rejection", test_room_decode_nonfinite_rejection)) failures++;
+    if (!run_test("tile provenance wire negatives", test_tile_provenance_wire_negatives)) failures++;
     if (!run_test("capture vspc golden", test_capture_vspc_golden)) failures++;
     if (!run_test("unsupported matrix", test_unsupported_matrix)) failures++;
     if (failures != 0) {

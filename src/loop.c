@@ -2610,7 +2610,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 memset(&captureRequest, 0, sizeof(captureRequest));
                 captureRequest.captureLane = args.headless ? "headless-replay" : "interactive";
                 captureRequest.artifactProvenance = "engine --capture-semantic post-full-frame boundary";
-                captureRequest.engineCommit = "unknown";
+                captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
                 captureRequest.semanticFeatureFlags = 0;
                 captureRequest.error = &captureError;
                 SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);

@@ -1109,121 +1109,202 @@ static bool room_read_rebind(VssnapWireReader* reader, VssnapRoomRebind* rebind)
         vssnap_wire_read_u32(reader, &rebind->elementIndex);
 }
 
-static bool room_rebind_shape(const VssnapRoomRebind* rebind) {
-    if (!chunk_bool(rebind->present)) return false;
-    if (!rebind->present)
-        return rebind->roomIndex == 0 && rebind->layerId == 0 && rebind->elementIndex == 0;
-    return rebind->roomIndex >= 0;
+static const char* room_rebind_shape(const VssnapRoomRebind* rebind) {
+    if (!chunk_bool(rebind->present)) return "rebind present is not a bool";
+    if (!rebind->present) {
+        if (rebind->roomIndex != 0 || rebind->layerId != 0 || rebind->elementIndex != 0) {
+            return "absent rebind key payload is nonzero";
+        }
+    } else if (rebind->roomIndex < 0) {
+        return "rebind roomIndex is negative";
+    }
+    return NULL;
 }
 
-static bool room_view_shape(const VssnapRoomView* view) {
-    return chunk_bool(view->enabled);
+static const char* room_view_shape(const VssnapRoomView* view) {
+    if (!chunk_bool(view->enabled)) return "view enabled is not a bool";
+    return NULL;
 }
 
-static bool room_camera_shape(const VssnapRoomCamera* camera) {
-    return chunk_bool(camera->allocated);
+static const char* room_camera_shape(const VssnapRoomCamera* camera) {
+    if (!chunk_bool(camera->allocated)) return "camera allocated is not a bool";
+    if (!chunk_finite_f64(camera->viewX)) return "camera viewX is not finite";
+    if (!chunk_finite_f64(camera->viewY)) return "camera viewY is not finite";
+    if (!chunk_finite_f64(camera->viewAngle)) return "camera viewAngle is not finite";
+    for (int i = 0; i < 16; i++) {
+        if (!chunk_finite_f64(camera->viewMatrix[i])) return "camera viewMatrix entry is not finite";
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!chunk_finite_f64(camera->projectionMatrix[i])) return "camera projectionMatrix entry is not finite";
+    }
+    return NULL;
 }
 
-static bool room_background_shape(const VssnapRoomBackground* background) {
-    return chunk_bool(background->visible) && chunk_bool(background->foreground) &&
-        chunk_bool(background->tileX) && chunk_bool(background->tileY) && chunk_bool(background->stretch);
+static const char* room_background_shape(const VssnapRoomBackground* background) {
+    if (!chunk_bool(background->visible) || !chunk_bool(background->foreground) ||
+        !chunk_bool(background->tileX) || !chunk_bool(background->tileY) ||
+        !chunk_bool(background->stretch)) return "background bool shape malformed";
+    if (!chunk_finite_f64(background->x)) return "background x is not finite";
+    if (!chunk_finite_f64(background->y)) return "background y is not finite";
+    if (!chunk_finite_f64(background->speedX)) return "background speedX is not finite";
+    if (!chunk_finite_f64(background->speedY)) return "background speedY is not finite";
+    if (!chunk_finite_f64(background->xScale)) return "background xScale is not finite";
+    if (!chunk_finite_f64(background->yScale)) return "background yScale is not finite";
+    if (!chunk_finite_f64(background->alpha)) return "background alpha is not finite";
+    return NULL;
 }
 
-static bool room_background_element_shape(const VssnapRoomBackgroundElement* element) {
-    return chunk_bool(element->visible) && chunk_bool(element->hTiled) &&
-        chunk_bool(element->vTiled) && chunk_bool(element->stretch);
+static const char* room_background_element_shape(const VssnapRoomBackgroundElement* element) {
+    if (!chunk_bool(element->visible) || !chunk_bool(element->hTiled) ||
+        !chunk_bool(element->vTiled) || !chunk_bool(element->stretch)) {
+        return "background element bool shape malformed";
+    }
+    if (!chunk_finite_f64(element->xScale)) return "background element xScale is not finite";
+    if (!chunk_finite_f64(element->yScale)) return "background element yScale is not finite";
+    if (!chunk_finite_f64(element->alpha)) return "background element alpha is not finite";
+    if (!chunk_finite_f64(element->xOffset)) return "background element xOffset is not finite";
+    if (!chunk_finite_f64(element->yOffset)) return "background element yOffset is not finite";
+    return NULL;
 }
 
-static bool room_tile_layers_sorted(const VssnapRoomTileLayer* layers, uint32_t count) {
+static const char* room_tile_layers_shape(const VssnapRoomTileLayer* layers, uint32_t count) {
     for (uint32_t i = 1; i < count; i++) {
-        if (layers[i - 1].depth >= layers[i].depth) return false;
+        if (layers[i - 1].depth >= layers[i].depth) return "tileLayerMap not ascending-depth canonical order";
     }
     for (uint32_t i = 0; i < count; i++) {
-        if (!chunk_bool(layers[i].visible)) return false;
+        if (!chunk_bool(layers[i].visible)) return "tileLayer visible is not a bool";
+        if (!chunk_finite_f64(layers[i].offsetX)) return "tileLayer offsetX is not finite";
+        if (!chunk_finite_f64(layers[i].offsetY)) return "tileLayer offsetY is not finite";
     }
-    return true;
+    return NULL;
 }
 
-static bool room_tile_shape(const VssnapRoomTile* tile) {
-    return chunk_bool(tile->useSpriteDefinition);
+static const char* room_tile_shape(const VssnapRoomTile* tile) {
+    if (!chunk_bool(tile->useSpriteDefinition)) return "tile useSpriteDefinition is not a bool";
+    if (!chunk_finite_f64(tile->scaleX)) return "tile scaleX is not finite";
+    if (!chunk_finite_f64(tile->scaleY)) return "tile scaleY is not finite";
+    if (!chunk_finite_f64(tile->alpha)) return "tile alpha is not finite";
+    return NULL;
 }
 
-static bool room_element_shape(const VssnapRoomElement* element) {
-    if (!chunk_bool(element->visible) || !chunk_bool(element->backgroundPresent) ||
-        !chunk_bool(element->spritePresent) || !chunk_bool(element->tilePresent) ||
-        !chunk_bool(element->tileOwned) || !chunk_bool(element->tilemapPresent) ||
-        !chunk_bool(element->instanceLive)) return false;
+static const char* room_sprite_element_shape(const VssnapRoomSpriteElement* sprite) {
+    if (!chunk_finite_f64(sprite->scaleX)) return "sprite element scaleX is not finite";
+    if (!chunk_finite_f64(sprite->scaleY)) return "sprite element scaleY is not finite";
+    if (!chunk_finite_f64(sprite->animationSpeed)) return "sprite element animationSpeed is not finite";
+    if (!chunk_finite_f64(sprite->frameIndex)) return "sprite element frameIndex is not finite";
+    if (!chunk_finite_f64(sprite->rotation)) return "sprite element rotation is not finite";
+    return NULL;
+}
+
+static const char* room_element_shape(const VssnapRoomElement* element) {
+    if (!chunk_bool(element->visible)) return "element visible is not a bool";
+    if (!chunk_bool(element->backgroundPresent)) return "element backgroundPresent is not a bool";
+    if (!chunk_bool(element->spritePresent)) return "element spritePresent is not a bool";
+    if (!chunk_bool(element->tilePresent)) return "element tilePresent is not a bool";
+    if (!chunk_bool(element->tilemapPresent)) return "element tilemapPresent is not a bool";
+    if (!chunk_bool(element->instanceLive)) return "element instanceLive is not a bool";
+    if (!chunk_finite_f64(element->alpha)) return "element alpha is not finite";
     bool isBackground = element->type == ROOM_ELEMENT_BACKGROUND;
     bool isInstance = element->type == ROOM_ELEMENT_INSTANCE;
     bool isSprite = element->type == ROOM_ELEMENT_SPRITE;
     bool isTilemap = element->type == ROOM_ELEMENT_TILEMAP;
     bool isTile = element->type == ROOM_ELEMENT_TILE;
-    if (!isBackground && !isInstance && !isSprite && !isTilemap && !isTile) return false;
+    if (!isBackground && !isInstance && !isSprite && !isTilemap && !isTile) return "element type is not a valid layerelementtype";
     if (element->backgroundPresent != (uint8_t)isBackground ||
         element->spritePresent != (uint8_t)isSprite ||
         element->tilePresent != (uint8_t)isTile ||
-        element->tilemapPresent != (uint8_t)isTilemap) return false;
-    if (!isInstance && (element->instanceId != 0 || element->instanceLive != 0)) return false;
-    if (isBackground && !room_background_element_shape(&element->background)) return false;
+        element->tilemapPresent != (uint8_t)isTilemap) return "element present flags do not match its type";
+    if (!isInstance && (element->instanceId != 0 || element->instanceLive != 0)) return "non-instance element carries instance payload";
+    if (element->tileProvenance > VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED) {
+        return "tile provenance is not a valid tri-state";
+    }
+    if (!isTile && element->tileProvenance != VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED) {
+        return "non-tile element carries nonzero tile provenance";
+    }
+    if (isBackground) {
+        const char* invalid = room_background_element_shape(&element->background);
+        if (invalid != NULL) return invalid;
+    }
     if (isSprite) {
         if (element->sprite.nameKind != VSSNAP_ROOM_SPRITE_NAME_NULL &&
-            element->sprite.nameKind != VSSNAP_ROOM_SPRITE_NAME_BORROWED) return false;
+            element->sprite.nameKind != VSSNAP_ROOM_SPRITE_NAME_BORROWED) return "sprite name kind is not valid";
         if (element->sprite.nameKind == VSSNAP_ROOM_SPRITE_NAME_NULL) {
-            if (element->sprite.nameRebind.present != 0) return false;
+            if (element->sprite.nameRebind.present != 0) return "null-named sprite carries a rebind key";
         } else if (element->sprite.nameRebind.present != 1) {
-            return false;
+            return "borrowed-named sprite is missing its rebind key";
         }
-        if (!room_rebind_shape(&element->sprite.nameRebind)) return false;
+        const char* invalid = room_rebind_shape(&element->sprite.nameRebind);
+        if (invalid != NULL) return invalid;
+        invalid = room_sprite_element_shape(&element->sprite);
+        if (invalid != NULL) return invalid;
     }
     if (isTile) {
-        if (!room_tile_shape(&element->tile) || !room_rebind_shape(&element->tileRebind)) return false;
-        if (element->tileOwned) {
-            if (element->tileRebind.present != 0) return false;
-        } else if (element->tileRebind.present != 1) {
-            return false;
+        const char* invalid = room_tile_shape(&element->tile);
+        if (invalid != NULL) return invalid;
+        invalid = room_rebind_shape(&element->tileRebind);
+        if (invalid != NULL) return invalid;
+        if (element->tileProvenance == VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED) {
+            if (element->tileRebind.present != 1) return "borrowed tile element is missing its rebind key";
+        } else if (element->tileRebind.present != 0) {
+            return "owned tile element carries a rebind key";
         }
     }
     if (isTilemap) {
-        if (!room_rebind_shape(&element->tilemap.rebind) || element->tilemap.rebind.present != 1) return false;
-        if (element->tilemap.tilesX == 0 || element->tilemap.tilesY == 0) return false;
+        const char* invalid = room_rebind_shape(&element->tilemap.rebind);
+        if (invalid != NULL) return invalid;
+        if (element->tilemap.rebind.present != 1) return "tilemap element is missing its rebind key";
+        if (element->tilemap.tilesX == 0 || element->tilemap.tilesY == 0) return "tilemap dimensions are zero";
         uint64_t expected = (uint64_t)element->tilemap.tilesX * (uint64_t)element->tilemap.tilesY;
-        if (element->tilemap.cellCount != expected || element->tilemap.tileData == NULL) return false;
+        if (element->tilemap.cellCount != expected) return "tilemap cellCount does not match dimensions";
+        if (element->tilemap.tileData == NULL) return "tilemap tileData is null";
     }
-    return true;
+    return NULL;
 }
 
-static bool room_runtime_layer_shape(const VssnapRoomRuntimeLayer* layer) {
-    if (!chunk_bool(layer->automaticDepth) || !chunk_bool(layer->visible) || !chunk_bool(layer->dynamic)) return false;
-    if (!chunk_string_shape(layer->dynamicName, layer->dynamicNameLength, true)) return false;
-    if (layer->elementCount != 0 && layer->elements == NULL) return false;
+static const char* room_runtime_layer_shape(const VssnapRoomRuntimeLayer* layer) {
+    if (!chunk_bool(layer->automaticDepth) || !chunk_bool(layer->visible) || !chunk_bool(layer->dynamic)) {
+        return "runtime layer bool shape malformed";
+    }
+    if (!chunk_finite_f64(layer->xOffset)) return "runtime layer xOffset is not finite";
+    if (!chunk_finite_f64(layer->yOffset)) return "runtime layer yOffset is not finite";
+    if (!chunk_finite_f64(layer->hSpeed)) return "runtime layer hSpeed is not finite";
+    if (!chunk_finite_f64(layer->vSpeed)) return "runtime layer vSpeed is not finite";
+    if (!chunk_string_shape(layer->dynamicName, layer->dynamicNameLength, true)) return "runtime layer dynamicName shape malformed";
+    if (layer->elementCount != 0 && layer->elements == NULL) return "runtime layer elements count/pointer mismatch";
     for (uint32_t i = 0; i < layer->elementCount; i++) {
-        if (!room_element_shape(&layer->elements[i])) return false;
+        const char* invalid = room_element_shape(&layer->elements[i]);
+        if (invalid != NULL) return invalid;
     }
-    return true;
+    return NULL;
 }
 
-static bool room_saved_state_shape(const VssnapRoomSavedState* state) {
-    if (!chunk_bool(state->drawBackgroundColor) || !chunk_bool(state->viewsEnabled)) return false;
-    if (!room_tile_layers_sorted(state->tileLayers, state->tileLayerCount)) return false;
-    if ((state->tileLayerCount != 0) != (state->tileLayers != NULL)) return false;
-    if ((state->runtimeLayerCount != 0) != (state->runtimeLayers != NULL)) return false;
-    if ((state->instanceCount != 0) != (state->instances != NULL)) return false;
+static const char* room_saved_state_shape(const VssnapRoomSavedState* state) {
+    if (!chunk_bool(state->drawBackgroundColor) || !chunk_bool(state->viewsEnabled)) return "saved room bool shape malformed";
+    const char* invalid = room_tile_layers_shape(state->tileLayers, state->tileLayerCount);
+    if (invalid != NULL) return invalid;
+    if ((state->tileLayerCount != 0) != (state->tileLayers != NULL)) return "saved room tileLayers count/pointer mismatch";
+    if ((state->runtimeLayerCount != 0) != (state->runtimeLayers != NULL)) return "saved room runtimeLayers count/pointer mismatch";
+    if ((state->instanceCount != 0) != (state->instances != NULL)) return "saved room instances count/pointer mismatch";
     for (uint32_t i = 0; i < state->runtimeLayerCount; i++) {
-        if (!room_runtime_layer_shape(&state->runtimeLayers[i])) return false;
+        invalid = room_runtime_layer_shape(&state->runtimeLayers[i]);
+        if (invalid != NULL) return invalid;
     }
     for (uint32_t i = 0; i < state->instanceCount; i++) {
-        if (state->instances[i].kind != VSSNAP_GRAPH_REF_INSTANCE) return false;
+        if (state->instances[i].kind != VSSNAP_GRAPH_REF_INSTANCE) return "saved room instance ref is not an INSTANCE ref";
     }
     for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
-        if (!room_view_shape(&state->views[i])) return false;
+        invalid = room_view_shape(&state->views[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
-        if (!room_background_shape(&state->backgrounds[i])) return false;
+        invalid = room_background_shape(&state->backgrounds[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
-        if (!room_camera_shape(&state->defaultCameras[i])) return false;
+        invalid = room_camera_shape(&state->defaultCameras[i]);
+        if (invalid != NULL) return invalid;
     }
-    return true;
+    return NULL;
 }
 
 const char* vssnap_room_validate_wire_shape(const VssnapRoom* room) {
@@ -1232,25 +1313,35 @@ const char* vssnap_room_validate_wire_shape(const VssnapRoom* room) {
     if ((room->tileLayerCount != 0) != (room->tileLayers != NULL)) return "tileLayers count/pointer mismatch";
     if ((room->runtimeLayerCount != 0) != (room->runtimeLayers != NULL)) return "runtimeLayers count/pointer mismatch";
     if ((room->savedRoomCount != 0) != (room->savedRooms != NULL)) return "savedRooms count/pointer mismatch";
-    if (!room_tile_layers_sorted(room->tileLayers, room->tileLayerCount)) return "tileLayerMap not ascending-depth canonical order";
+    const char* invalid = room_tile_layers_shape(room->tileLayers, room->tileLayerCount);
+    if (invalid != NULL) return invalid;
     for (uint32_t i = 0; i < room->runtimeLayerCount; i++) {
-        if (!room_runtime_layer_shape(&room->runtimeLayers[i])) return "runtime layer shape malformed";
+        invalid = room_runtime_layer_shape(&room->runtimeLayers[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_VIEW_COUNT; i++) {
-        if (!room_view_shape(&room->views[i])) return "view bool shape malformed";
+        invalid = room_view_shape(&room->views[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_BACKGROUND_COUNT; i++) {
-        if (!room_background_shape(&room->backgrounds[i])) return "background bool shape malformed";
+        invalid = room_background_shape(&room->backgrounds[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_DEFAULT_CAMERA_COUNT; i++) {
-        if (!room_camera_shape(&room->defaultCameras[i])) return "default camera bool shape malformed";
+        invalid = room_camera_shape(&room->defaultCameras[i]);
+        if (invalid != NULL) return invalid;
     }
     for (size_t i = 0; i < VSSNAP_ROOM_USER_CAMERA_COUNT; i++) {
-        if (!room_camera_shape(&room->userCameras[i])) return "user camera bool shape malformed";
+        invalid = room_camera_shape(&room->userCameras[i]);
+        if (invalid != NULL) return invalid;
     }
-    if (!room_camera_shape(&room->surfaceCamera) || !room_camera_shape(&room->guiCamera)) return "special camera bool shape malformed";
+    invalid = room_camera_shape(&room->surfaceCamera);
+    if (invalid != NULL) return invalid;
+    invalid = room_camera_shape(&room->guiCamera);
+    if (invalid != NULL) return invalid;
     for (uint32_t i = 0; i < room->savedRoomCount; i++) {
-        if (!room_saved_state_shape(&room->savedRooms[i])) return "saved room state shape malformed";
+        invalid = room_saved_state_shape(&room->savedRooms[i]);
+        if (invalid != NULL) return invalid;
         if (i != 0 && room->savedRooms[i - 1].roomIndex >= room->savedRooms[i].roomIndex)
             return "savedRooms not ascending roomIndex canonical order";
     }
@@ -1478,7 +1569,7 @@ static bool room_write_element(VssnapWireWriter* writer, const VssnapRoomElement
         !vssnap_wire_write_u8(writer, element->backgroundPresent) ||
         !vssnap_wire_write_u8(writer, element->spritePresent) ||
         !vssnap_wire_write_u8(writer, element->tilePresent) ||
-        !vssnap_wire_write_u8(writer, element->tileOwned) ||
+        !vssnap_wire_write_u8(writer, element->tileProvenance) ||
         !vssnap_wire_write_u8(writer, element->tilemapPresent) ||
         !vssnap_wire_write_u8(writer, element->instanceLive) ||
         !room_write_i32(writer, element->instanceId)) return false;
@@ -1500,7 +1591,7 @@ static bool room_read_element(ChunkDecodeCtx* ctx, VssnapRoomElement* element) {
         !vssnap_wire_read_u8(&ctx->reader, &element->backgroundPresent) ||
         !vssnap_wire_read_u8(&ctx->reader, &element->spritePresent) ||
         !vssnap_wire_read_u8(&ctx->reader, &element->tilePresent) ||
-        !vssnap_wire_read_u8(&ctx->reader, &element->tileOwned) ||
+        !vssnap_wire_read_u8(&ctx->reader, &element->tileProvenance) ||
         !vssnap_wire_read_u8(&ctx->reader, &element->tilemapPresent) ||
         !vssnap_wire_read_u8(&ctx->reader, &element->instanceLive) ||
         !room_read_i32(&ctx->reader, &element->instanceId)) return false;

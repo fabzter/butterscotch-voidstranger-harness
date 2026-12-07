@@ -919,6 +919,27 @@ static bool fixture_init(CompletenessFixture* f) {
     liveInstanceEl.blend = 0xeeeeee;
     liveInstanceEl.instanceId = (int32_t) f->liveA->instanceId;
     arrput(rl0.elements, liveInstanceEl);
+
+    // layer_tile_create-shaped dynamic tile: heap-owned AND dynamic. Covers the
+    // owned-dynamic leg of the wire provenance tri-state. Runner_freeRuntimeLayer
+    // releases it in teardown because tileElementOwned stays true.
+    RuntimeLayerElement dynTileEl = {0};
+    dynTileEl.id = 108;
+    dynTileEl.type = RuntimeLayerElementType_Tile;
+    dynTileEl.visible = true;
+    dynTileEl.alpha = 0.9f;
+    dynTileEl.blend = 0x708090;
+    RoomTile* dynTile = (RoomTile*) calloc(1, sizeof(RoomTile));
+    *dynTile = f->legacyTile;
+    dynTile->x = 50;
+    dynTile->y = 60;
+    dynTile->instanceID = 778;
+    dynTile->scaleX = 1.5f;
+    dynTile->scaleY = 1.5f;
+    dynTileEl.tileElement = dynTile;
+    dynTileEl.tileElementOwned = true;
+    dynTileEl.tileElementDynamic = true;
+    arrput(rl0.elements, dynTileEl);
     arrput(f->runner.runtimeLayers, rl0);
 
     RuntimeLayer rl1 = {0};
@@ -985,6 +1006,24 @@ static bool fixture_init(CompletenessFixture* f) {
     st.blend = 0x606060;
     st.tileElement = &f->savedTile;
     arrput(sl.elements, st);
+    // R11 persist-path copy: heap-owned deep copy of parsed tile storage that is
+    // NOT a dynamic drawable. Covers the owned-persisted-parsed leg of the wire
+    // provenance tri-state. Runner_freeRuntimeLayer releases it in teardown.
+    RuntimeLayerElement ownedTileEl = {0};
+    ownedTileEl.id = 109;
+    ownedTileEl.type = RuntimeLayerElementType_Tile;
+    ownedTileEl.visible = true;
+    ownedTileEl.alpha = 0.4f;
+    ownedTileEl.blend = 0x404040;
+    RoomTile* ownedTileCopy = (RoomTile*) calloc(1, sizeof(RoomTile));
+    *ownedTileCopy = f->savedTile;
+    ownedTileCopy->x = 33;
+    ownedTileCopy->y = 34;
+    ownedTileCopy->instanceID = 779;
+    ownedTileEl.tileElement = ownedTileCopy;
+    ownedTileEl.tileElementOwned = true;
+    ownedTileEl.tileElementDynamic = false;
+    arrput(sl.elements, ownedTileEl);
     arrput(saved->runtimeLayers, sl);
     f->savedInstance = Instance_create(100777, 1, 1.0, 2.0);
     f->savedInstance->roomIndex = 1;
@@ -1949,7 +1988,10 @@ static bool cmp_runtime_layer(const CompletenessFixture* f, const RuntimeLayer* 
         CMP_SCALAR("ROOM.element.tilePresent", element->tileElement != nullptr ? 1 : 0, out->tilePresent);
         CMP_SCALAR("ROOM.element.tilemapPresent", element->tilemapData != nullptr ? 1 : 0, out->tilemapPresent);
         if (element->tileElement != nullptr) {
-            CMP_SCALAR("ROOM.element.tileOwned", element->tileElementOwned ? 1 : 0, out->tileOwned);
+            uint8_t expectedProvenance = !element->tileElementOwned ? VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED :
+                (element->tileElementDynamic ? VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC :
+                    VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED);
+            CMP_SCALAR("ROOM.element.tileProvenance", expectedProvenance, out->tileProvenance);
         }
         if (element->type == RuntimeLayerElementType_Instance) {
             // instanceLive is derived: id must name a non-destroyed instance in
@@ -2379,6 +2421,13 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         case MUT_ROOM_SAVED_SCALARS: r->savedRoomStates[1].backgroundColor++; break;
         case MUT_ROOM_SAVED_LAYER: r->savedRoomStates[1].runtimeLayers[0].xOffset += 1.0f; break;
         case MUT_ROOM_SAVED_TILE: f->savedTile.x++; break;
+        case MUT_ROOM_DYNTILE_X: r->runtimeLayers[0].elements[4].tileElement->x++; break;
+        case MUT_ROOM_DYNTILE_PROVENANCE: r->runtimeLayers[0].elements[4].tileElementDynamic = false; break;
+        case MUT_ROOM_SAVED_OWNED_TILE_X: r->savedRoomStates[1].runtimeLayers[0].elements[1].tileElement->x++; break;
+        case MUT_ROOM_SAVED_OWNED_TILE_PROVENANCE: r->savedRoomStates[1].runtimeLayers[0].elements[1].tileElementDynamic = true; break;
+        /* Non-finite camera transform: capture must hard-fail at the ROOM wire
+         * validation boundary (invariant-locked row, no byte delta possible). */
+        case MUT_ROOM_CAMERA_VIEWX_NONFINITE: r->defaultCameras[0].viewX = (float) NAN; break;
         case MUT_GRPH_INSTANCE_ID: f->liveA->instanceId++; break;
         case MUT_GRPH_OBJECT_INDEX: f->liveB->objectIndex++; break;
         case MUT_GRPH_ROOM_INDEX: f->liveA->roomIndex++; break;
@@ -2678,6 +2727,7 @@ static const char* mutation_hard_fail_reason(MutationId id) {
         case MUT_INST_PENDING_ROOM: return "pendingRoom == -1";
         case MUT_INST_AUDIO_SUPPRESSED: return "audioOutputSuppressed == false";
         case MUT_INST_OBSERVED_SEEDS: return "observedRandomizeSeeds empty";
+        case MUT_ROOM_CAMERA_VIEWX_NONFINITE: return "camera viewX is not finite";
         default: return nullptr;
     }
 }

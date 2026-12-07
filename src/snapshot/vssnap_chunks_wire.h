@@ -253,6 +253,17 @@ typedef enum {
     VSSNAP_ROOM_SPRITE_NAME_BORROWED = 1
 } VssnapRoomSpriteNameKind;
 
+/* Tile provenance tri-state (replaces the Phase-1-draft tileOwned bit). The
+ * runtime distinguishes borrowed parsed tiles, dynamic layer_tile_create
+ * tiles, and owned persist-time deep copies of parsed tiles; restore needs
+ * the exact kind. Invariants: dynamic implies owned; borrowed implies not
+ * owned; values outside 0-2 are malformed. */
+typedef enum {
+    VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED = 0,
+    VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC = 1,
+    VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED = 2
+} VssnapRoomTileProvenance;
+
 typedef struct {
     uint8_t present;
     int32_t roomIndex;
@@ -376,7 +387,7 @@ typedef struct {
     uint8_t spritePresent;
     VssnapRoomSpriteElement sprite;
     uint8_t tilePresent;
-    uint8_t tileOwned;
+    uint8_t tileProvenance; /* VssnapRoomTileProvenance; 0 for non-tile elements */
     VssnapRoomRebind tileRebind;
     VssnapRoomTile tile;
     uint8_t tilemapPresent;

@@ -163,7 +163,7 @@ static void write_room_element(JsonOut* json, const VssnapRoomElement* element) 
         write_room_sprite_element(json, &element->sprite);
     }
     JFIELD_BOOL(json, &first, "tile_present", element->tilePresent);
-    JFIELD_BOOL(json, &first, "tile_owned", element->tileOwned);
+    JFIELD_U32(json, &first, "tile_provenance", element->tileProvenance);
     jo_key(json, &first, "tile_rebind");
     write_room_rebind(json, &element->tileRebind);
     if (element->tilePresent) {

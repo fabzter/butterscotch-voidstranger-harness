@@ -320,7 +320,18 @@ static bool capture_layers_fill_element(Runner* runner, int32_t roomIndex, uint3
                 src->tilemapData != nullptr) mismatchedPayload = true;
             else {
                 out->tilePresent = 1;
-                out->tileOwned = src->tileElementOwned ? 1 : 0;
+                /* Provenance tri-state: borrowed parsed storage (0) vs owned
+                 * layer_tile_create dynamic tile (1) vs owned persist-time deep
+                 * copy of parsed storage (2). dynamic without owned is a shape
+                 * the runtime never produces (layer_tile_create allocates), so
+                 * it is an inconsistent-state hard-fail, not a silent borrow. */
+                if (src->tileElementDynamic && !src->tileElementOwned) {
+                    return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                        "dynamic tile element is not owned");
+                }
+                out->tileProvenance = !src->tileElementOwned ? VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED :
+                    (src->tileElementDynamic ? VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC :
+                        VSSNAP_ROOM_TILE_PROVENANCE_OWNED_PERSISTED_PARSED);
                 // Validate/rebind borrowed storage before copying it. Reordering
                 // these operations is load-bearing: a borrowed pointer may belong
                 // to a lazily-unloaded payload, so copying first is a UAF.

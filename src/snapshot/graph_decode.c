@@ -236,16 +236,18 @@ static bool dec_allocate_shells(GraphDecoder* dec) {
 
     for (uint32_t i = 0; i < grph->structCount; i++) {
         const VssnapWireInstance* wire = &grph->structs[i];
-        Instance* inst = Instance_create(wire->instanceId, wire->objectIndex, 0, 0);
+        /* Account BEFORE allocation: a cap-boundary accounting failure after
+         * Instance_create would orphan the unregistered shell. */
         if (!dec_account(dec, sizeof(Instance))) return false;
+        Instance* inst = Instance_create(wire->instanceId, wire->objectIndex, 0, 0);
         inst->refCount = 0;
         inst->structRegistryIndex = -1;
         dec->structs[i].object = inst;
     }
     for (uint32_t i = 0; i < grph->instanceCount; i++) {
         const VssnapWireInstance* wire = &grph->instances[i];
-        Instance* inst = Instance_create(wire->instanceId, wire->objectIndex, 0, 0);
         if (!dec_account(dec, sizeof(Instance))) return false;
+        Instance* inst = Instance_create(wire->instanceId, wire->objectIndex, 0, 0);
         inst->refCount = 0;
         inst->structRegistryIndex = -1;
         dec->instances[i].object = inst;

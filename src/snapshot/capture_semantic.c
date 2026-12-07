@@ -480,7 +480,15 @@ bool vssnap_write_semantic(const char* path, const SemanticSnapshot* snapshot) {
 static bool fetch_chunk(VssnapReader* reader, const char fourcc[4], uint8_t** outBytes, size_t* outLen) {
     uint32_t schema = 0;
     if (vssnap_reader_chunk(reader, fourcc, outBytes, outLen, &schema) != VSSNAP_OK) return false;
-    return schema == VSSNAP_CHUNK_SCHEMA_VERSION;
+    if (schema != VSSNAP_CHUNK_SCHEMA_VERSION) {
+        /* Named diagnostic here, not at the caller: the read itself succeeded,
+         * so vssnap_last_diagnostic() carries nothing about this failure and a
+         * caller-side format would print a stale/empty diagnostic. */
+        return semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+            "chunk %c%c%c%c schema version %u != supported %u",
+            fourcc[0], fourcc[1], fourcc[2], fourcc[3], schema, VSSNAP_CHUNK_SCHEMA_VERSION);
+    }
+    return true;
 }
 
 SemanticSnapshot* vssnap_read_semantic(const char* path, const DataWin* donor) {
@@ -529,8 +537,10 @@ SemanticSnapshot* vssnap_read_semantic(const char* path, const DataWin* donor) {
         fetch_chunk(reader, "DIGS", &snapshot->digsBytes, &snapshot->digsLen);
     vssnap_reader_close(reader);
     if (!ok) {
-        semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
-            "semantic VSSNAP is missing a required chunk or chunk schema: %s", vssnap_last_diagnostic());
+        if (g_captureSemanticError[0] == '\0') {
+            semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+                "semantic VSSNAP is missing a required chunk or chunk schema: %s", vssnap_last_diagnostic());
+        }
         SemanticSnapshot_free(snapshot);
         return nullptr;
     }
