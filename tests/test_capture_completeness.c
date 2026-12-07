@@ -127,6 +127,7 @@ typedef struct {
     int32_t tilesY;
     char* detachedMapKey; // heap key installed by MUT_DSCR_MAP_KEY (stb shfree does not free keys)
     char* addedMapKey;    // heap key installed by MUT_DSCR_MAP_COUNT
+    char* detachedDisabledKey; // heap key installed by MUT_INST_DISABLED_KEY (stb shfree does not free keys)
 } FixtureAllocRecord;
 
 static GMLArray* alloc_legacy_array(const int32_t* rowLengths, int32_t rowCount) {
@@ -370,6 +371,7 @@ static void fixture_free(CompletenessFixture* f) {
     }
     free(f->alloc.detachedMapKey);
     free(f->alloc.addedMapKey);
+    free(f->alloc.detachedDisabledKey);
     arrfree(f->runner.dsMapPool);
     for (size_t i = 0; i < (size_t) arrlen(f->runner.dsListPool); i++) free_pool_rvalues(f->runner.dsListPool[i].items);
     arrfree(f->runner.dsListPool);
@@ -523,10 +525,14 @@ static void fill_live_instance_fields(Instance* inst) {
 
 static char builtinNameStorage[] = "dummy_builtin";
 static char unresolvedNameStorage[] = "missing_fn_a";
+static char disabledKeyZetaStorage[] = "zeta";
+static char disabledKeyAlphStorage[] = "alph";
 
 static bool fixture_init(CompletenessFixture* f) {
     memset(f, 0, sizeof(*f));
     strcpy(builtinNameStorage, "dummy_builtin"); // reset across fixture re-inits
+    strcpy(disabledKeyZetaStorage, "zeta"); // reset across fixture re-inits
+    strcpy(disabledKeyAlphStorage, "alph");
 
     f->strgPtrs[0] = "donor-alpha";
     f->strgPtrs[1] = "donor-beta";
@@ -696,6 +702,10 @@ static bool fixture_init(CompletenessFixture* f) {
     fill_live_instance_fields(f->liveA);
     put_selfvar(f->liveA, PLAYER_INFO_VAR_ID, RValue_makeInt32(0));
     put_selfvar(f->liveA, DYN_Z, owned_string_value("live-a-z"));
+    // Pin the initial gmlStackType explicitly: MUT_GRPH_RVALUE_STACK_TYPE
+    // flips STRING -> VARIABLE and must not become a no-op if the
+    // owned-string constructor default ever changes.
+    IntRValueHashMap_findSlot(&f->liveA->selfVars, DYN_Z)->gmlStackType = GML_TYPE_STRING;
     put_selfvar(f->liveA, DYN_A, strong_array_value(f->shared));
     put_selfvar(f->liveA, 1, RValue_makeInt32(1234));
     put_selfvar(f->liveA, 2, strong_array_value(f->legacy));
@@ -808,8 +818,8 @@ static bool fixture_init(CompletenessFixture* f) {
     f->runner.nextCallLaterId = 90;
     f->runner.xboxAccountPickerPendingId = -1;
     f->runner.currentVertexFormatId = 1;
-    shput(f->runner.disabledObjects, (char*) "zeta", 29);
-    shput(f->runner.disabledObjects, (char*) "alph", 13);
+    shput(f->runner.disabledObjects, disabledKeyZetaStorage, 29);
+    shput(f->runner.disabledObjects, disabledKeyAlphStorage, 13);
 
     f->runner.backgroundColor = 0x112233;
     f->runner.drawBackgroundColor = true;
@@ -1165,20 +1175,25 @@ static bool fixture_init(CompletenessFixture* f) {
     return true;
 }
 
-static SemanticSnapshot* capture_fixture(CompletenessFixture* f) {
-    CaptureInstancesError error = {0};
+static SemanticSnapshot* capture_fixture_err(CompletenessFixture* f, CaptureInstancesError* error) {
+    memset(error, 0, sizeof(*error));
     CaptureRequest request;
     memset(&request, 0, sizeof(request));
     request.captureLane = "completeness-test";
     request.artifactProvenance = "test_capture_completeness fixture";
     request.engineCommit = "test-engine-commit";
     request.semanticFeatureFlags = UINT64_C(0x21);
-    request.error = &error;
+    request.error = error;
     SemanticSnapshot* snapshot = Runner_captureSemantic(&f->runner, &request);
     if (snapshot == nullptr) {
-        fprintf(stderr, "capture failed: %s\n", error.message);
+        fprintf(stderr, "capture failed: %s\n", error->message);
     }
     return snapshot;
+}
+
+static SemanticSnapshot* capture_fixture(CompletenessFixture* f) {
+    CaptureInstancesError error;
+    return capture_fixture_err(f, &error);
 }
 
 typedef struct {
@@ -1811,14 +1826,22 @@ static bool cmp_inst(const CompletenessFixture* f, const VssnapInst* wire, Diff*
     CMP_FLOAT("INST.freeCamPanY", f->runner.freeCamPanY, wire->freeCamPanY);
     CMP_FLOAT("INST.freeCamZoom", f->runner.freeCamZoom, wire->freeCamZoom);
     CMP_SCALAR("INST.applicationSurfaceId", f->runner.applicationSurfaceId, wire->applicationSurfaceId);
-    CMP_SCALAR("INST.audioOutputSuppressed", 0, wire->audioOutputSuppressed);
-    CMP_SCALAR("INST.observedRandomizeSeedCount", 0u, wire->observedRandomizeSeedCount);
+    // Invariant-locked fields (capture hard-fails any other live value):
+    // compared against LIVE state, never pinned literals, so an encoder
+    // emitting a constant is caught by the baseline whenever the live value
+    // is not that constant. Byte-delta tamper is impossible for these two;
+    // the harness asserts the hard-fail IS the observation instead.
+    CMP_SCALAR("INST.audioOutputSuppressed", f->runner.audioOutputSuppressed ? 1 : 0, wire->audioOutputSuppressed);
+    CMP_SCALAR("INST.observedRandomizeSeedCount", (uint32_t) arrlen(f->runner.observedRandomizeSeeds), wire->observedRandomizeSeedCount);
     CMP_SCALAR("INST.gameStartFired", f->runner.gameStartFired ? 1 : 0, wire->gameStartFired);
     CMP_SCALAR("INST.frameCount", f->runner.frameCount, wire->frameCount);
     CMP_SCALAR("INST.nextInstanceId", f->runner.nextInstanceId, wire->nextInstanceId);
     CMP_SCALAR("INST.pendingRoom", f->runner.pendingRoom, wire->pendingRoom);
-    CMP_SCALAR("INST.staticEntryCount", 4, wire->staticEntryCount);
-    for (int i = 0; i < 4; i++) {
+    CMP_SCALAR("INST.staticEntryCount", f->dw.code.count, wire->staticEntryCount);
+    for (uint32_t i = 0; i < f->dw.code.count; i++) {
+        // codeIndex provenance: the capturer assigns the static-table array
+        // index (capture_runner.c), NOT the struct's constructorCodeIndex.
+        CMP_SCALAR("INST.staticEntries.codeIndex", (int32_t) i, wire->staticEntries[i].codeIndex);
         CMP_SCALAR("INST.staticInitialized", f->vm.staticInitialized[i] ? 1 : 0, wire->staticEntries[i].staticInitialized);
         bool present = f->vm.staticStructs[i] != nullptr;
         CMP_SCALAR("INST.staticStruct.kind", present ? VSSNAP_GRAPH_REF_STRUCT : VSSNAP_GRAPH_REF_NULL,
@@ -2165,6 +2188,12 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         case MUT_INST_NEXT_INSTANCE: r->nextInstanceId++; break;
         case MUT_INST_STATIC_INITIALIZED: vm->staticInitialized[0] = true; break;
         case MUT_INST_STATIC_REF: vm->staticStructs[3] = f->staticChild; break;
+        // Invariant-locked fields: these mutations intentionally trip the
+        // capture hard-fail lane; run_one_mutation asserts that hard-fail as
+        // the observation (see the hardFailReason table).
+        case MUT_INST_PENDING_ROOM: r->pendingRoom = 0; break;
+        case MUT_INST_AUDIO_SUPPRESSED: r->audioOutputSuppressed = true; break;
+        case MUT_INST_OBSERVED_SEEDS: arrput(r->observedRandomizeSeeds, 123u); break;
         case MUT_INST_INSTANCE_ORDER: { Instance* t = r->instances[0]; r->instances[0] = r->instances[1]; r->instances[1] = t; } break;
         case MUT_INST_STRUCT_ORDER: { Instance* t = r->structInstances[0]; r->structInstances[0] = r->structInstances[1]; r->structInstances[1] = t; } break;
         case MUT_INST_DEBUG_MODE: r->debugMode = !r->debugMode; break;
@@ -2217,6 +2246,7 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         case MUT_INPT_PAD_AXIS_VALUE: f->gamepads.slots[0].axisValue[0] += 0.1f; break;
         case MUT_INPT_PAD_DEADZONE: f->gamepads.slots[0].deadzone += 0.01f; break;
         case MUT_INPT_PAD_TRIGGER: f->gamepads.slots[0].triggerThreshold += 0.01f; break;
+        case MUT_INPT_PAD_SLOT1_AXIS: f->gamepads.slots[1].axisValue[0] += 0.1f; break;
         case MUT_FILE_CURRENT_DIRTY: r->currentIniDirty = !r->currentIniDirty; break;
         case MUT_FILE_CURRENT_PATH: r->currentIniPath[0]++; break;
         case MUT_FILE_CURRENT_SECTION: r->currentIni->sections[0].name[0]++; break;
@@ -2476,6 +2506,16 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         case MUT_GRPH_METHOD_UNRESOLVED_BOUND: f->unresolvedMethod->boundInstanceId++; break;
         case MUT_INST_OWNER_NULL: vm->currentArrayOwner = nullptr; break;
         case MUT_INST_WINDOW_TITLE_PRESENT: free(r->windowTitle); r->windowTitle = nullptr; break;
+        case MUT_INST_DISABLED_KEY: {
+            // Rename a disabledObjects key via shdel+shput rehash (in-place
+            // key writes break stb hashing). Heap key tracked for teardown.
+            ptrdiff_t idx = shgeti(r->disabledObjects, disabledKeyAlphStorage);
+            int32_t value = r->disabledObjects[idx].value;
+            shdel(r->disabledObjects, disabledKeyAlphStorage);
+            char* replacement = strdup("alpi");
+            shput(r->disabledObjects, replacement, value);
+            f->alloc.detachedDisabledKey = replacement;
+        } break;
         case MUT_INPT_STRING_LENGTH: f->keyboard.string[f->keyboard.stringLen] = 'X'; f->keyboard.stringLen++; f->keyboard.string[f->keyboard.stringLen] = '\0'; break;
         case MUT_DSCR_LIST_FREED: r->dsListPool[0].freed = true; break;
         case MUT_DSCR_QUEUE_FREED: r->dsQueuePool[0].freed = true; break;
@@ -2608,7 +2648,9 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         case MUT_ROOM_SAVED_CAMERA: r->savedRoomStates[1].defaultCameras[0].viewX += 1.0f; break;
         case MUT_ROOM_SAVED_TILELAYER: r->savedRoomStates[1].tileLayerMap[0].value.offsetX += 1.0f; break;
         case MUT_ROOM_SAVED_LAYER_DEPTH: r->savedRoomStates[1].runtimeLayers[0].depth++; break;
-        default: break;
+        default:
+            fprintf(stderr, "unwired mutation %d\n", (int) id);
+            exit(1);
     }
 }
 static bool test_baseline_comparator(void) {
@@ -2626,16 +2668,38 @@ static bool test_baseline_comparator(void) {
     fixture_free(&f);
     return ok;
 }
+// Invariant-locked tamper rows: the capture boundary hard-fails these live
+// values (quiescence pendingRoom == -1; fixed invariants audioOutputSuppressed
+// == false / observedRandomizeSeeds empty). A byte delta is impossible, so the
+// observation IS the named hard-fail: it proves the field is checked at the
+// boundary, and the baseline comparator reads it from live state.
+static const char* mutation_hard_fail_reason(MutationId id) {
+    switch (id) {
+        case MUT_INST_PENDING_ROOM: return "pendingRoom == -1";
+        case MUT_INST_AUDIO_SUPPRESSED: return "audioOutputSuppressed == false";
+        case MUT_INST_OBSERVED_SEEDS: return "observedRandomizeSeeds empty";
+        default: return nullptr;
+    }
+}
 static bool run_one_mutation(MutationId id, const MutationInfo* info) {
     CompletenessFixture f;
     if (!fixture_init(&f)) { fprintf(stderr,"fixture_init failed before %s\n",info->name); return false; }
     SemanticSnapshot* before = capture_fixture(&f);
     if (before == nullptr) { fixture_free(&f); fprintf(stderr,"%s: baseline capture failed\n",info->name); return false; }
     apply_mutation(&f,id);
-    SemanticSnapshot* after = capture_fixture(&f);
+    CaptureInstancesError afterError;
+    SemanticSnapshot* after = capture_fixture_err(&f, &afterError);
+    const char* hardFailReason = mutation_hard_fail_reason(id);
     if (after == nullptr) {
+        bool ok = hardFailReason != nullptr && strstr(afterError.message, hardFailReason) != nullptr;
+        if (!ok) fprintf(stderr,"%s: mutated capture failed (hard-fail or invariant mutation)\n",info->name);
         SemanticSnapshot_free(before); fixture_free(&f);
-        fprintf(stderr,"%s: mutated capture failed (hard-fail or invariant mutation)\n",info->name); return false;
+        return ok;
+    }
+    if (hardFailReason != nullptr) {
+        fprintf(stderr,"%s: expected capture hard-fail (%s) but capture succeeded\n",info->name,hardFailReason);
+        SemanticSnapshot_free(before); SemanticSnapshot_free(after); fixture_free(&f);
+        return false;
     }
     const uint8_t* bb=nullptr; const uint8_t* ab=nullptr; size_t bl=0, al=0;
     bool ok = chunk_bytes(before,info->target,&bb,&bl) && chunk_bytes(after,info->target,&ab,&al);
