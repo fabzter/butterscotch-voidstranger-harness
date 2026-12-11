@@ -669,9 +669,22 @@ static void enable_full_parse(DataWinParserOptions* options) {
     options->computeSha256 = true;
 }
 
+static bool env_truthy(const char* name) {
+    const char* value = getenv(name);
+    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0 && strcmp(value, "false") != 0;
+}
+
+static bool donor_e2e_required(void) {
+    /* CI/gate lanes must never pass by silently skipping the only real donor
+     * end-to-end coverage. Local development may still opt in explicitly. */
+    return env_truthy("VSA_REQUIRE_DONOR_E2E") || env_truthy("CI");
+}
+
 static bool test_donor_end_to_end(void) {
     if (!file_exists(CAPTURE_SEMANTIC_ENGINE_BIN) || !file_exists(CAPTURE_SEMANTIC_INPUTS) ||
         !file_exists(CAPTURE_SEMANTIC_TIMELOG)) {
+        CHECK(!donor_e2e_required(),
+            "donor end-to-end fixtures or Release engine binary missing in gate mode");
         fprintf(stderr, "skip - donor end-to-end fixtures or Release engine binary missing\n");
         return true;
     }
@@ -711,6 +724,31 @@ static bool test_donor_end_to_end(void) {
     CHECK(check_digs_recompute(snapshot), "donor DIGS does not recompute from decoded wire structs");
     CHECK(snapshot->digs->presentMask == UINT32_C(0x1fff),
         "donor DIGS present mask 0x%x != phase-1 mask", snapshot->digs->presentMask);
+
+    /* Richness floor: the donor path must prove it captured real gameplay
+     * state rather than an empty-but-well-formed shell. These are floors or
+     * donor-data invariants, not incidental implementation details. */
+    CHECK(snapshot->inst->frameCount == 996,
+        "donor INST frameCount %d != capture frame 996", snapshot->inst->frameCount);
+    CHECK(snapshot->inst->instanceCount >= 64,
+        "donor live-instance floor too low: %u", snapshot->inst->instanceCount);
+    CHECK(snapshot->grph->instanceCount == snapshot->inst->instanceCount,
+        "donor GRPH/INST live-instance counts diverge: %u vs %u",
+        snapshot->grph->instanceCount, snapshot->inst->instanceCount);
+    CHECK(snapshot->grph->stringCount != 0 && snapshot->grph->arrayCount != 0 &&
+        snapshot->grph->methodCount != 0 && snapshot->grph->structCount != 0,
+        "donor GRPH object tables are degenerate: strings=%u arrays=%u methods=%u structs=%u",
+        snapshot->grph->stringCount, snapshot->grph->arrayCount,
+        snapshot->grph->methodCount, snapshot->grph->structCount);
+    CHECK(snapshot->inst->staticEntryCount != 0,
+        "donor static registry is empty");
+    CHECK(snapshot->room->runtimeLayerCount != 0,
+        "donor current-room runtime layers are empty");
+    CHECK(snapshot->room->savedRoomCount == 314 && snapshot->room->savedRoomCount <= donor->room.count,
+        "deterministic donor saved-room expectation mismatch: got %u, expected 314 within donor table %u",
+        snapshot->room->savedRoomCount, donor->room.count);
+    CHECK(snapshot->vspc->present == 1,
+        "donor VSPC payload is absent");
 
     SemanticSnapshot_free(snapshot);
     DataWin_free(donor);
