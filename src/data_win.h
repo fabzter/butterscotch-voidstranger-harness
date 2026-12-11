@@ -693,6 +693,13 @@ typedef struct {
     uint32_t height;
     uint32_t speed;
     bool persistent;
+    // Donor-original scalar values captured by DataWin_parse before gameplay can
+    // mutate the live header. Capture uses them only when the owning DataWin has
+    // hasOriginalRoomMeta set; synthetic zero-built Room fixtures therefore stay
+    // outside the unsupported-mutation guard.
+    uint32_t originalWidth;
+    uint32_t originalHeight;
+    bool originalPersistent;
     uint32_t backgroundColor;
     bool drawBackgroundColor;
     int32_t creationCodeId;
@@ -950,6 +957,7 @@ struct DataWin {
     uint8_t* mappedFile;
     size_t fileSize; // cached size of the DataWin, captured at parse time. Used for platforms where fseek(SEEK_END)+ftell is unreliable due to buffering (like the PlayStation 2).
     bool hasSha256; // true when DataWinParserOptions.computeSha256 requested hashing at parse time
+    bool hasOriginalRoomMeta; // true only for donor-backed DataWin_parse ROOM headers; never assume for synthetic fixtures
     uint8_t sha256[32]; // SHA-256 of the complete donor data.win bytes when hasSha256 is true
     bool lazyLoadRooms; // mirrors the parser option so Runner can branch without re-reading options
     bool lazyLoadTextures; // ditto, but with TXTR pages

@@ -505,6 +505,31 @@ static bool capture_layers_fill_saved_states(Runner* runner, GraphEncoder* encod
     return true;
 }
 
+static bool capture_layers_validate_original_room_meta(Runner* runner, CaptureInstancesError* error) {
+    if (runner->dataWin == nullptr || !runner->dataWin->hasOriginalRoomMeta) return true;
+    DataWin* dataWin = runner->dataWin;
+    for (uint32_t i = 0; i < dataWin->room.count; i++) {
+        Room* room = &dataWin->room.rooms[i];
+        if (!room->present) continue;
+        if (room->width != room->originalWidth) {
+            return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "unsupported mutation room_width in donor room %u (%u != original %u)",
+                i, room->width, room->originalWidth);
+        }
+        if (room->height != room->originalHeight) {
+            return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "unsupported mutation room_height in donor room %u (%u != original %u)",
+                i, room->height, room->originalHeight);
+        }
+        if (room->persistent != room->originalPersistent) {
+            return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "unsupported mutation room_persistent in donor room %u (%d != original %d)",
+                i, room->persistent ? 1 : 0, room->originalPersistent ? 1 : 0);
+        }
+    }
+    return true;
+}
+
 bool capture_layers(Runner* runner, GraphEncoder* encoder,
                     uint8_t** outRoomBytes, size_t* outRoomLen,
                     CaptureInstancesError* error) {
@@ -516,6 +541,7 @@ bool capture_layers(Runner* runner, GraphEncoder* encoder,
     if (runner == nullptr || encoder == nullptr) {
         return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT, "ROOM runner/encoder is null");
     }
+    if (!capture_layers_validate_original_room_meta(runner, error)) return false;
 
     VssnapRoom* room = (VssnapRoom*)calloc(1, sizeof(*room));
     if (room == nullptr) {

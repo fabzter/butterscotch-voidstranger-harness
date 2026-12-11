@@ -2209,6 +2209,9 @@ static void parseROOM(BinaryReader* reader, DataWin* dw, bool lazyLoadRooms, Str
         room->height = BinaryReader_readUint32(reader);
         room->speed = BinaryReader_readUint32(reader);
         room->persistent = BinaryReader_readBool32(reader);
+        room->originalWidth = room->width;
+        room->originalHeight = room->height;
+        room->originalPersistent = room->persistent;
         room->backgroundColor = BinaryReader_readUint32(reader);
         room->drawBackgroundColor = BinaryReader_readBool32(reader);
         room->creationCodeId = BinaryReader_readInt32(reader);
@@ -3155,6 +3158,7 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
 
     // If lazy-loading rooms, keep the file handle open for DataWin_loadRoomPayload, otherwise close it now
     dw->lazyLoadRooms = options.lazyLoadRooms;
+    dw->hasOriginalRoomMeta = options.parseRoom;
     dw->lazyLoadTextures = options.lazyLoadTextures;
     dw->lazyLoadAudio = options.lazyLoadAudio;
     if (options.lazyLoadRooms || options.lazyLoadTextures || options.lazyLoadAudio) {
