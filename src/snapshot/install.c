@@ -127,7 +127,7 @@ static bool install_validate_graph_instances(PreparedSemanticSnapshot *prepared,
           i);
       break;
     }
-    int key = (int)inst->instanceId;
+    uintptr_t key = (uintptr_t)inst->instanceId;
     if (hmgeti(numericIds, key) >= 0) {
       ok = install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                          "duplicate numeric instanceId %u", inst->instanceId);
@@ -149,7 +149,7 @@ static bool install_validate_graph_instances(PreparedSemanticSnapshot *prepared,
           "struct graph id %u constructorCodeIndex outside donor CODE", i);
       break;
     }
-    int key = (int)inst->instanceId;
+    uintptr_t key = (uintptr_t)inst->instanceId;
     if (hmgeti(numericIds, key) >= 0) {
       ok = install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                          "duplicate numeric instanceId %u", inst->instanceId);
@@ -336,8 +336,7 @@ static bool install_materialize_rvalue_pool(
   arrsetcap(*outItems, wire->itemCount);
   for (uint32_t i = 0; i < wire->itemCount; i++) {
     RValue value;
-    if (!install_decode_value(prepared, &wire->items[i], &value, error,
-                              what)) {
+    if (!install_decode_value(prepared, &wire->items[i], &value, error, what)) {
       install_shallow_free_rvalue_array(*outItems, arrlenu(*outItems));
       *outItems = nullptr;
       return false;
@@ -1466,7 +1465,8 @@ static void install_shallow_free_dscr(Runner *runner) {
 
   for (size_t i = 0; i < arrlenu(runner->dsPriorityPool); i++) {
     for (size_t j = 0; j < arrlenu(runner->dsPriorityPool[i].items); j++)
-      install_shallow_free_root_rvalue(&runner->dsPriorityPool[i].items[j].item);
+      install_shallow_free_root_rvalue(
+          &runner->dsPriorityPool[i].items[j].item);
     arrfree(runner->dsPriorityPool[i].items);
   }
   arrfree(runner->dsPriorityPool);
@@ -1510,7 +1510,8 @@ static void install_shallow_free_dscr(Runner *runner) {
   runner->mpGridPool = nullptr;
 }
 
-static void install_shallow_free_prerelease(PreparedSemanticSnapshot *prepared) {
+static void
+install_shallow_free_prerelease(PreparedSemanticSnapshot *prepared) {
   arrfree(prepared->runner.instances);
   prepared->runner.instances = nullptr;
   arrfree(prepared->runner.structInstances);
