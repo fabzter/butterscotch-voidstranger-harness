@@ -2,6 +2,7 @@
 
 #include "data_win.h"
 #include "runner.h"
+#include "stb_ds.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -218,30 +219,121 @@ static bool validate_dscr_refs(const VssnapGrph* grph, const VssnapDscr* dscr, C
     return true;
 }
 
-static bool validate_cross_chunk_refs(const SemanticSnapshot* snapshot, CaptureInstancesError* error) {
-    if (!validate_grph_internal_refs(snapshot->grph, error)) return false;
-    for (uint32_t i = 0; i < snapshot->inst->instanceCount; i++) {
-        if (!validate_graph_ref(snapshot->grph, snapshot->inst->instances[i], VSSNAP_GRAPH_REF_INSTANCE,
-                                false, "INST live instance", error)) return false;
-    }
-    for (uint32_t i = 0; i < snapshot->inst->structInstanceCount; i++) {
-        if (!validate_graph_ref(snapshot->grph, snapshot->inst->structInstances[i], VSSNAP_GRAPH_REF_STRUCT,
-                                false, "INST struct registry", error)) return false;
-    }
-    for (uint32_t i = 0; i < snapshot->inst->staticEntryCount; i++) {
-        if (!validate_graph_ref(snapshot->grph, snapshot->inst->staticEntries[i].staticStruct,
-                                VSSNAP_GRAPH_REF_STRUCT, true, "INST static struct", error)) return false;
-    }
-    if (!validate_graph_ref(snapshot->grph, snapshot->inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT,
-                            false, "INST global scope", error)) return false;
-    if (!validate_dscr_refs(snapshot->grph, snapshot->dscr, error)) return false;
-    for (uint32_t r = 0; r < snapshot->room->savedRoomCount; r++) {
-        for (uint32_t i = 0; i < snapshot->room->savedRooms[r].instanceCount; i++) {
-            if (!validate_graph_ref(snapshot->grph, snapshot->room->savedRooms[r].instances[i],
-                                    VSSNAP_GRAPH_REF_INSTANCE, false, "ROOM saved-room instance", error)) return false;
-        }
+typedef struct {
+    uint64_t key;
+    uint8_t value;
+} SemanticU64SetEntry;
+
+static bool semantic_u64_set_add(SemanticU64SetEntry** set, uint64_t key) {
+    if (hmgeti(*set, key) >= 0) return false;
+    hmput(*set, key, 1);
+    return true;
+}
+
+static uint64_t semantic_graph_ref_key(VssnapGraphRef ref) {
+    return ((uint64_t)ref.kind << 32) | (uint64_t)ref.id;
+}
+
+static bool validate_numeric_instance_id(SemanticU64SetEntry** numericIds, const VssnapGrph* grph,
+                                         VssnapGraphRef ref, const char* owner,
+                                         CaptureInstancesError* error) {
+    const VssnapWireInstance* object = nullptr;
+    if (ref.kind == VSSNAP_GRAPH_REF_INSTANCE) object = &grph->instances[ref.id];
+    else if (ref.kind == VSSNAP_GRAPH_REF_STRUCT) object = &grph->structs[ref.id];
+    else return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE, "%s numeric-id owner is not an object ref", owner);
+    if (!semantic_u64_set_add(numericIds, object->instanceId)) {
+        return semantic_fail(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "%s duplicates numeric instanceId %u across the instancesById population",
+            owner, object->instanceId);
     }
     return true;
+}
+
+static bool validate_cross_chunk_refs(const SemanticSnapshot* snapshot, CaptureInstancesError* error) {
+    if (!validate_grph_internal_refs(snapshot->grph, error)) return false;
+    const VssnapInst* inst = snapshot->inst;
+    const VssnapRoom* room = snapshot->room;
+    if (inst->frameCount < 0 || (uint64_t)inst->frameCount != snapshot->meta.captureFrame) {
+        return semantic_fail(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "INST frameCount %d does not match META captureFrame %llu",
+            inst->frameCount, (unsigned long long)snapshot->meta.captureFrame);
+    }
+
+    SemanticU64SetEntry* liveRefs = nullptr;
+    SemanticU64SetEntry* structRefs = nullptr;
+    SemanticU64SetEntry* savedRefs = nullptr;
+    SemanticU64SetEntry* numericIds = nullptr;
+    SemanticU64SetEntry* intraRefs = nullptr;
+    bool ok = true;
+
+#define CROSS_CHECK(expr) do {     if (!(expr)) {         ok = false;         goto done;     } } while (0)
+#define CROSS_FAIL(code, ...) do {     semantic_fail(error, code, __VA_ARGS__);     ok = false;     goto done; } while (0)
+
+    for (uint32_t i = 0; i < inst->instanceCount; i++) {
+        VssnapGraphRef ref = inst->instances[i];
+        CROSS_CHECK(validate_graph_ref(snapshot->grph, ref, VSSNAP_GRAPH_REF_INSTANCE,
+                                       false, "INST live instance", error));
+        if (!semantic_u64_set_add(&liveRefs, semantic_graph_ref_key(ref))) {
+            CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "duplicate graph ref inside INST instances");
+        }
+        CROSS_CHECK(validate_numeric_instance_id(&numericIds, snapshot->grph, ref,
+                                                 "INST live instance", error));
+    }
+    for (uint32_t i = 0; i < inst->structInstanceCount; i++) {
+        VssnapGraphRef ref = inst->structInstances[i];
+        CROSS_CHECK(validate_graph_ref(snapshot->grph, ref, VSSNAP_GRAPH_REF_STRUCT,
+                                       false, "INST struct registry", error));
+        if (!semantic_u64_set_add(&structRefs, semantic_graph_ref_key(ref))) {
+            CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "duplicate graph ref inside INST structInstances");
+        }
+        CROSS_CHECK(validate_numeric_instance_id(&numericIds, snapshot->grph, ref,
+                                                 "INST struct registry", error));
+    }
+    for (uint32_t i = 0; i < inst->staticEntryCount; i++) {
+        CROSS_CHECK(validate_graph_ref(snapshot->grph, inst->staticEntries[i].staticStruct,
+                                       VSSNAP_GRAPH_REF_STRUCT, true, "INST static struct", error));
+    }
+    CROSS_CHECK(validate_graph_ref(snapshot->grph, inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT,
+                                   false, "INST global scope", error));
+    CROSS_CHECK(validate_dscr_refs(snapshot->grph, snapshot->dscr, error));
+
+    for (uint32_t r = 0; r < room->savedRoomCount; r++) {
+        const VssnapRoomSavedState* saved = &room->savedRooms[r];
+        for (uint32_t i = 0; i < saved->instanceCount; i++) {
+            VssnapGraphRef ref = saved->instances[i];
+            CROSS_CHECK(validate_graph_ref(snapshot->grph, ref, VSSNAP_GRAPH_REF_INSTANCE,
+                                           false, "ROOM saved-room instance", error));
+            uint64_t key = semantic_graph_ref_key(ref);
+            if (!semantic_u64_set_add(&intraRefs, key)) {
+                CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                    "duplicate graph ref inside saved room %u instances", r);
+            }
+            if (hmgeti(liveRefs, key) >= 0) {
+                CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                    "saved room %u aliases a live INST instance", r);
+            }
+            if (!semantic_u64_set_add(&savedRefs, key)) {
+                CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                    "instance graph ref aliases across saved rooms");
+            }
+            CROSS_CHECK(validate_numeric_instance_id(&numericIds, snapshot->grph, ref,
+                                                     "ROOM saved-room instance", error));
+        }
+        hmfree(intraRefs);
+        intraRefs = nullptr;
+    }
+
+done:
+    hmfree(intraRefs);
+    hmfree(liveRefs);
+    hmfree(structRefs);
+    hmfree(savedRefs);
+    hmfree(numericIds);
+#undef CROSS_CHECK
+#undef CROSS_FAIL
+    return ok;
 }
 
 static bool canonical_equal(const uint8_t* expected, size_t expectedLen, VssnapWireWriter* writer) {
