@@ -67,12 +67,22 @@ const char *GraphErrorCode_toString(GraphErrorCode code);
 
 typedef struct GraphEncoder GraphEncoder;
 
+/* Measurement-only counters for the donor STRG pointer-identity lookup used
+ * by string interning. They are diagnostic encoder state, never serialized. */
+typedef struct {
+  uint64_t lookupCount;
+  uint64_t probeCount;
+  uint64_t lookupNanos;
+} GraphEncoderStrgStats;
+
 GraphEncoder *GraphEncoder_create(struct VMContext *vmContext,
                                   struct DataWin *dataWin);
 void GraphEncoder_free(GraphEncoder *encoder);
 
 GraphErrorCode GraphEncoder_errorCode(const GraphEncoder *encoder);
 const char *GraphEncoder_error(const GraphEncoder *encoder);
+void GraphEncoder_getStrgStats(const GraphEncoder *encoder,
+                               GraphEncoderStrgStats *outStats);
 
 // Encodes one root RValue into the snapshot-wide tables and returns its wire
 // representation. Object payloads are interned before their contents are

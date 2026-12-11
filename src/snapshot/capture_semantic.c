@@ -526,6 +526,14 @@ SemanticSnapshot* Runner_captureSemantic(Runner* runner, const CaptureRequest* r
         semantic_fail(error, CAPTURE_INSTANCES_ERROR_GRAPH, "GRPH build failed: %s", GraphEncoder_error(encoder));
         ok = false;
     }
+    if (getenv("VSA_MEASURE_STRG") != nullptr) {
+        GraphEncoderStrgStats strgStats;
+        GraphEncoder_getStrgStats(encoder, &strgStats);
+        fprintf(stderr, "\nSTRG_LOOKUP_MEASURE calls=%llu probes=%llu nanos=%llu\n",
+            (unsigned long long) strgStats.lookupCount,
+            (unsigned long long) strgStats.probeCount,
+            (unsigned long long) strgStats.lookupNanos);
+    }
     GraphEncoder_free(encoder);
     if (!ok) {
         SemanticSnapshot_free(snapshot);

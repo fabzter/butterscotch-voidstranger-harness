@@ -6,6 +6,7 @@
 #include "int_rvalue_hashmap.h"
 #include "stb_ds.h"
 #include "utils.h"
+#include "gettime.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -78,6 +79,10 @@ struct GraphEncoder {
     GraphStringMapEntry* stringMap;
 
     uint64_t memoryEstimate;
+
+    uint64_t strgLookupCount;
+    uint64_t strgProbeCount;
+    uint64_t strgLookupNanos;
 };
 
 static const char* graph_error_names[] = {
@@ -198,12 +203,30 @@ const char* GraphEncoder_error(const GraphEncoder* enc) {
     return enc->error;
 }
 
-static int32_t find_strg_index(DataWin* dataWin, const char* string) {
+void GraphEncoder_getStrgStats(const GraphEncoder* enc, GraphEncoderStrgStats* outStats) {
+    if (outStats == nullptr) return;
+    memset(outStats, 0, sizeof(*outStats));
+    if (enc == nullptr) return;
+    outStats->lookupCount = enc->strgLookupCount;
+    outStats->probeCount = enc->strgProbeCount;
+    outStats->lookupNanos = enc->strgLookupNanos;
+}
+
+static int32_t find_strg_index(GraphEncoder* enc, const char* string) {
+    DataWin* dataWin = enc == nullptr ? nullptr : enc->dataWin;
     if (dataWin == nullptr || string == nullptr) return -1;
+    uint64_t started = nowNanos();
+    int32_t result = -1;
+    enc->strgLookupCount++;
     repeat(dataWin->strg.count, i) {
-        if (dataWin->strg.strings[i] == string) return (int32_t) i;
+        enc->strgProbeCount++;
+        if (dataWin->strg.strings[i] == string) {
+            result = (int32_t) i;
+            break;
+        }
     }
-    return -1;
+    enc->strgLookupNanos += nowNanos() - started;
+    return result;
 }
 
 static bool enc_intern_string(GraphEncoder* enc, const char* string, bool ownsReference, uint8_t* outStorage, uint32_t* outIndex) {
@@ -212,7 +235,7 @@ static bool enc_intern_string(GraphEncoder* enc, const char* string, bool ownsRe
         *outIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
         return true;
     }
-    int32_t strgIndex = find_strg_index(enc->dataWin, string);
+    int32_t strgIndex = find_strg_index(enc, string);
     if (strgIndex >= 0) {
         if (ownsReference) {
             return enc_fail(enc, GRAPH_ERROR_INVALID_RVALUE,
