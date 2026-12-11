@@ -4,6 +4,7 @@
 #include "ini.h"
 #include "instance.h"
 #include "runner.h"
+#include "runner_mouse_mapping.h"
 #include "snapshot/graph.h"
 #include "snapshot/teardown.h"
 #include "spatial_grid.h"
@@ -29,6 +30,11 @@ typedef struct PreparedSemanticSnapshot {
   const SemanticSnapshot *snapshot;
   bool objectsReleased;
   bool committed;
+  // Flattened canonical-order saved-room instance objects, resolved while the
+  // decoder still owns object shells. ROOM payload materialization happens
+  // after GraphDecoder_releaseObjects by design, so it consumes these staged
+  // pointers rather than querying the released decoder.
+  Instance **savedRoomInstanceObjects;
 } PreparedSemanticSnapshot;
 
 static bool install_error(CaptureInstancesError *error,
@@ -960,14 +966,16 @@ static bool install_materialize_saved_rooms(PreparedSemanticSnapshot *prepared,
       return false;
     arrsetcap(out->instances, src->instanceCount);
     for (uint32_t i = 0; i < src->instanceCount; i++) {
-      bool ok = true;
-      Instance *instance =
-          install_ref_instance(prepared, src->instances[i], &ok);
-      if (!ok) {
-        return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-                             "saved room %u instance ref %u is invalid", r, i);
+      size_t flatIndex = 0;
+      for (uint32_t prior = 0; prior < r; prior++)
+        flatIndex += room->savedRooms[prior].instanceCount;
+      flatIndex += i;
+      if (flatIndex >= arrlenu(prepared->savedRoomInstanceObjects)) {
+        return install_error(
+            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "saved room %u instance ref %u missing pre-release staging", r, i);
       }
-      arrput(out->instances, instance);
+      arrput(out->instances, prepared->savedRoomInstanceObjects[flatIndex]);
     }
   }
   return true;
@@ -1253,6 +1261,30 @@ install_materialize_instances_and_vm(PreparedSemanticSnapshot *prepared,
       shput(staged->disabledObjects, inst->disabledObjects[i].key,
             (int)inst->disabledObjects[i].value);
   }
+  // Wire every ROOM saved-instance root while decoder object shells are still
+  // queryable. The owning refs were already shape/uniqueness-validated, but the
+  // actual object pointers must be captured before finish+releaseObjects: the
+  // binding prepare order intentionally materializes ROOM payloads only after
+  // decoder ownership has transferred into the staged world.
+  size_t savedObjectTotal = 0;
+  const VssnapRoom *roomWire = snapshot->room;
+  for (uint32_t r = 0; r < roomWire->savedRoomCount; r++)
+    savedObjectTotal += roomWire->savedRooms[r].instanceCount;
+  arrsetcap(prepared->savedRoomInstanceObjects, savedObjectTotal);
+  for (uint32_t r = 0; r < roomWire->savedRoomCount; r++) {
+    const VssnapRoomSavedState *saved = &roomWire->savedRooms[r];
+    for (uint32_t i = 0; i < saved->instanceCount; i++) {
+      bool ok = true;
+      Instance *object =
+          install_ref_instance(prepared, saved->instances[i], &ok);
+      if (!ok) {
+        return install_error(
+            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "saved room %u instance ref %u is invalid before release", r, i);
+      }
+      arrput(prepared->savedRoomInstanceObjects, object);
+    }
+  }
   return true;
 }
 
@@ -1339,6 +1371,13 @@ static bool install_build_object_caches(PreparedSemanticSnapshot *prepared,
         hmput(staged->instancesById, key, instance);
       }
     }
+  }
+  // The spatial index is part of the prepared cache population, not a lazy
+  // post-commit structure. instancesById is fully populated above, so the real
+  // sync helper can now materialize collisionCells/grid buckets while every
+  // allocation is still inside prepare.
+  if (staged->spatialGrid != nullptr) {
+    SpatialGrid_syncGrid(staged, staged->spatialGrid);
   }
   return true;
 }
@@ -1539,6 +1578,7 @@ void PreparedSemanticSnapshot_free(PreparedSemanticSnapshot *prepared) {
       install_free_input_states(&prepared->runner);
     }
   }
+  arrfree(prepared->savedRoomInstanceObjects);
   if (prepared->decoder != nullptr)
     GraphDecoder_free(prepared->decoder);
   free(prepared);
@@ -1829,6 +1869,15 @@ install_transfer_semantic_state(Runner *live,
   live->drawableListSortDirty = true;
 
   install_copy_input_back(live, prepared);
+  if (live->mouse != nullptr) {
+    GMLReal roomX = (GMLReal)live->mouse->roomX;
+    GMLReal roomY = (GMLReal)live->mouse->roomY;
+    if (RunnerMouseMapping_computeRoomPosition(live, live->mouse, &roomX,
+                                               &roomY)) {
+      live->mouse->roomX = (double)roomX;
+      live->mouse->roomY = (double)roomY;
+    }
+  }
 }
 
 InstallResult Runner_commitSemanticInstall(Runner *runner,
@@ -1847,10 +1896,11 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
                           "runner vmContext is null");
   }
 
-  // Every fallible cache/map/array allocation happened in prepare. Teardown
-  // and this transfer perform no arrput/hmput/shput and no ownership-copying
+  // The ordered handshake is prepare -> teardown -> commit. By the time this
+  // function runs the live semantic world has already been torn down, so every
+  // fallible cache/map/array allocation must already have happened in prepare.
+  // This transfer performs no arrput/hmput/shput and no ownership-copying
   // allocation; only the explicit installSurfaces backend hook may allocate.
-  Runner_teardownSemanticWorld(runner, nullptr);
   install_free_var_name_map(runner->vmContext);
   install_transfer_semantic_state(runner, prepared);
   prepared->committed = true;
