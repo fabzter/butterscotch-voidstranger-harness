@@ -1322,6 +1322,22 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME capture_completeness COMMAND test_capture_completeness)
 
+    add_executable(test_install_teardown
+        tests/test_install_teardown.c
+    )
+    target_include_directories(test_install_teardown PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_link_libraries(test_install_teardown PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_install_teardown PRIVATE m)
+    endif()
+    add_test(NAME install_teardown COMMAND test_install_teardown)
+
 if(P1B_SPIKES_ENABLED)
     add_executable(test_spike_graph
         tests/test_spike_graph.c
