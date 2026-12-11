@@ -81,6 +81,7 @@ void SemanticSnapshot_free(SemanticSnapshot* snapshot);
  * write failure. CaptureRequest.error remains the preferred caller-owned
  * channel for Runner_captureSemantic. */
 const char* capture_semantic_last_error(void);
+CaptureInstancesErrorCode capture_semantic_last_error_code(void);
 void capture_semantic_clear_last_error(void);
 
 #endif /* _BS_SNAPSHOT_CAPTURE_SEMANTIC_H_ */

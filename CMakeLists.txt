@@ -423,6 +423,21 @@ if(NOT MSVC)
     target_compile_options(butterscotch_miniz PRIVATE -w)
 endif()
 
+# Enable AddressSanitizer by default in Debug builds. The INTERFACE target is
+# defined before every library/executable that may consume it; host tests link
+# engine sources directly and otherwise receive no instrumentation.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(ENABLE_ASAN_DEFAULT ON)
+else()
+    set(ENABLE_ASAN_DEFAULT OFF)
+endif()
+set(ENABLE_ASAN ${ENABLE_ASAN_DEFAULT} CACHE BOOL "Enable AddressSanitizer")
+add_library(butterscotch_asan_opts INTERFACE)
+if(ENABLE_ASAN AND NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    target_compile_options(butterscotch_asan_opts INTERFACE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(butterscotch_asan_opts INTERFACE -fsanitize=address)
+endif()
+
 # Layer-1 VSSNAP container codec. This target is deliberately dependency-free
 # apart from butterscotch_miniz: no engine runtime, SDL, GL, audio, or platform
 # objects. Keep the source list explicit so spike/host-only files cannot leak in
@@ -436,6 +451,9 @@ add_library(butterscotch_vssnap STATIC
 )
 target_include_directories(butterscotch_vssnap PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(butterscotch_vssnap PUBLIC butterscotch_miniz)
+if(TARGET butterscotch_asan_opts)
+    target_link_libraries(butterscotch_vssnap PRIVATE butterscotch_asan_opts)
+endif()
 
 # Host inspection tool for VSSNAP1 containers. It is deliberately outside the
 # engine src glob and links the dependency-free layer-1 wire library only:
@@ -457,12 +475,17 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_layers.c
     src/snapshot/capture_vspc.c
     src/snapshot/capture_semantic.c
+    src/snapshot/install.c
+    src/snapshot/teardown.c
 )
 target_include_directories(butterscotch_snapshot_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/vendor/stb/ds
 )
 target_link_libraries(butterscotch_snapshot_core PUBLIC butterscotch_vssnap)
+if(TARGET butterscotch_asan_opts)
+    target_link_libraries(butterscotch_snapshot_core PRIVATE butterscotch_asan_opts)
+endif()
 target_link_libraries(butterscotch PRIVATE butterscotch_snapshot_core butterscotch_vssnap butterscotch_miniz)
 
 # Video playback source
@@ -771,22 +794,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         target_sources(butterscotch PRIVATE src/backends/${BACKEND}.c)
     endif()
 
-    # Enable AddressSanitizer by default in Debug builds
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        set(ENABLE_ASAN_DEFAULT ON)
-    else()
-        set(ENABLE_ASAN_DEFAULT OFF)
-    endif()
-    set(ENABLE_ASAN ${ENABLE_ASAN_DEFAULT} CACHE BOOL "Enable AddressSanitizer")
-    # ASan compile+link options as an INTERFACE target so host-test targets
-    # (which compile their own copies of engine sources outside the
-    # butterscotch target) can opt into the exact same instrumentation.
-    # Without this, PRIVATE options on butterscotch leave host tests with
-    # zero instrumentation.
-    add_library(butterscotch_asan_opts INTERFACE)
     if(ENABLE_ASAN AND NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
-        target_compile_options(butterscotch_asan_opts INTERFACE -fsanitize=address -fno-omit-frame-pointer)
-        target_link_options(butterscotch_asan_opts INTERFACE -fsanitize=address)
         target_link_libraries(butterscotch PRIVATE butterscotch_asan_opts)
     endif()
 
@@ -1207,6 +1215,10 @@ if(PLATFORM STREQUAL "cli")
         src/runner_time.c
         src/d3d_state.c
         src/runtime_layer_ownership.c
+        src/ini.c
+        src/restore_file_state.c
+        src/spatial_grid.c
+        src/runner_object_lists.c
         src/data_win.c
         src/binary_reader.c
         src/snapshot/sha256.c
@@ -1215,6 +1227,9 @@ if(PLATFORM STREQUAL "cli")
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/vendor/stb/ds
     )
+    if(TARGET butterscotch_asan_opts)
+        target_link_libraries(p1b_test_engine_model PRIVATE butterscotch_asan_opts)
+    endif()
     if(ENABLE_PHYSICS)
         target_link_libraries(p1b_test_engine_model PUBLIC butterscotch_box2d)
     endif()

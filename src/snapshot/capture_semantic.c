@@ -9,13 +9,19 @@
 #include <string.h>
 
 static char g_captureSemanticError[CAPTURE_INSTANCES_ERROR_MESSAGE_CAP] = "";
+static CaptureInstancesErrorCode g_captureSemanticErrorCode = CAPTURE_INSTANCES_ERROR_NONE;
 
 const char* capture_semantic_last_error(void) {
     return g_captureSemanticError;
 }
 
+CaptureInstancesErrorCode capture_semantic_last_error_code(void) {
+    return g_captureSemanticErrorCode;
+}
+
 void capture_semantic_clear_last_error(void) {
     g_captureSemanticError[0] = '\0';
+    g_captureSemanticErrorCode = CAPTURE_INSTANCES_ERROR_NONE;
 }
 
 static bool semantic_fail(CaptureInstancesError* error, CaptureInstancesErrorCode code,
@@ -26,6 +32,7 @@ static bool semantic_fail(CaptureInstancesError* error, CaptureInstancesErrorCod
     vsnprintf(message, sizeof(message), format, args);
     va_end(args);
     snprintf(g_captureSemanticError, sizeof(g_captureSemanticError), "%s", message);
+    g_captureSemanticErrorCode = code;
     if (error != nullptr) {
         error->code = code;
         snprintf(error->message, sizeof(error->message), "%s", message);
@@ -362,8 +369,13 @@ SemanticSnapshot* Runner_captureSemantic(Runner* runner, const CaptureRequest* r
 
     const char* quiescence = capture_instances_check_quiescence(runner);
     if (quiescence != nullptr) {
-        semantic_fail(error, CAPTURE_INSTANCES_ERROR_QUIESCENCE,
-            "quiescence predicate failed before semantic capture: %s", quiescence);
+        const bool fixedInvariant = strcmp(quiescence, "audioOutputSuppressed == false") == 0 ||
+            strcmp(quiescence, "observedRandomizeSeeds empty") == 0;
+        semantic_fail(error,
+            fixedInvariant ? CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE : CAPTURE_INSTANCES_ERROR_QUIESCENCE,
+            fixedInvariant ? "fixed capture invariant failed before semantic capture: %s" :
+                "quiescence predicate failed before semantic capture: %s",
+            quiescence);
         return nullptr;
     }
     const char* unsupported = capture_unsupported_find_active(runner);

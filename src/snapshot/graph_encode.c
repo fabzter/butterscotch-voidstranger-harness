@@ -1,5 +1,8 @@
 #include "snapshot/graph_internal.h"
 
+#include "runner.h"
+#include "vm.h"
+
 #include "int_rvalue_hashmap.h"
 #include "stb_ds.h"
 #include "utils.h"
@@ -203,7 +206,7 @@ static int32_t find_strg_index(DataWin* dataWin, const char* string) {
     return -1;
 }
 
-static bool enc_intern_string(GraphEncoder* enc, const char* string, uint8_t* outStorage, uint32_t* outIndex) {
+static bool enc_intern_string(GraphEncoder* enc, const char* string, bool ownsReference, uint8_t* outStorage, uint32_t* outIndex) {
     if (string == nullptr) {
         *outStorage = VSSNAP_WIRE_STRING_NULL;
         *outIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
@@ -211,6 +214,10 @@ static bool enc_intern_string(GraphEncoder* enc, const char* string, uint8_t* ou
     }
     int32_t strgIndex = find_strg_index(enc->dataWin, string);
     if (strgIndex >= 0) {
+        if (ownsReference) {
+            return enc_fail(enc, GRAPH_ERROR_INVALID_RVALUE,
+                "owned donor STRG string is not representable");
+        }
         *outStorage = VSSNAP_WIRE_STRING_DATAWIN_STRG;
         *outIndex = (uint32_t) strgIndex;
         return true;
@@ -731,7 +738,7 @@ static bool enc_encode_value(GraphEncoder* enc, const RValue* value, VssnapWireR
             if (value->string == nullptr && value->ownsReference) {
                 return enc_fail(enc, GRAPH_ERROR_INVALID_RVALUE, "owned null string");
             }
-            return enc_intern_string(enc, value->string, &out->stringStorage, &out->stringIndex);
+            return enc_intern_string(enc, value->string, value->ownsReference, &out->stringStorage, &out->stringIndex);
         case RVALUE_INT32:
         case RVALUE_BOOL:
         case RVALUE_ASSETREF:
@@ -1045,4 +1052,214 @@ bool GraphWalker_censusRValue(const RValue* root, GraphObjectCensus* outCensus) 
     outCensus->instances = state.instances;
     outCensus->instanceCount = state.instanceCount;
     return true;
+}
+
+// ===[ R4 iterative runner census ]===
+// Teardown reachability uses an explicit heap worklist and one shared pointer
+// visited set across every root.  Unlike the capture-side census above this
+// has no depth cap: dirty gameplay may legally contain arbitrarily deep array
+// chains immediately before restore.
+typedef struct {
+  uint8_t kind; // 1 array, 2 method, 3 instance/struct
+  void *object;
+} RunnerCensusWork;
+
+typedef struct {
+  uintptr_t key;
+  uint8_t value;
+} RunnerCensusSeenEntry;
+
+typedef struct {
+  RunnerCensusWork *work;
+  RunnerCensusSeenEntry *seen;
+  GMLArray **arrays;
+  GMLMethod **methods;
+  Instance **structs;
+  Instance **instances;
+} RunnerCensusState;
+
+static bool runner_census_seen_or_add(RunnerCensusState *state, void *object) {
+  uintptr_t key = (uintptr_t)object;
+  if (hmgeti(state->seen, key) >= 0)
+    return true;
+  hmput(state->seen, key, 1);
+  return false;
+}
+
+static void runner_census_push_object(RunnerCensusState *state, uint8_t kind,
+                                      void *object) {
+  if (object == nullptr || runner_census_seen_or_add(state, object))
+    return;
+  RunnerCensusWork item = {kind, object};
+  arrput(state->work, item);
+}
+
+static void runner_census_push_value(RunnerCensusState *state,
+                                     const RValue *value) {
+  if (value == nullptr)
+    return;
+  if (value->type == RVALUE_ARRAY)
+    runner_census_push_object(state, 1, value->array);
+  else if (value->type == RVALUE_METHOD)
+    runner_census_push_object(state, 2, value->method);
+  else if (value->type == RVALUE_STRUCT)
+    runner_census_push_object(state, 3, value->structInst);
+}
+
+static void runner_census_scan_instance(RunnerCensusState *state,
+                                        Instance *inst) {
+  if (inst == nullptr)
+    return;
+  if (inst->selfVars.entries != nullptr) {
+    for (uint32_t slot = 0; slot < inst->selfVars.capacity; slot++) {
+      const IntRValueEntry *entry = &inst->selfVars.entries[slot];
+      if (entry->key != INT_RVALUE_HASHMAP_EMPTY_KEY)
+        runner_census_push_value(state, &entry->value);
+    }
+  }
+  runner_census_push_object(state, 3, inst->staticParent);
+}
+
+static void runner_census_scan_array(RunnerCensusState *state,
+                                     GMLArray *array) {
+  if (array == nullptr)
+    return;
+  if (array->type == GML_LEGACY_ARRAY) {
+    for (int32_t row = 0; row < array->legacy.rowCount; row++) {
+      for (int32_t col = 0; col < array->legacy.rows[row].length; col++) {
+        runner_census_push_value(state, &array->legacy.rows[row].data[col]);
+      }
+    }
+  } else if (array->type == GML_MODERN_ARRAY) {
+    for (int32_t i = 0; i < array->modern.length; i++)
+      runner_census_push_value(state, &array->modern.data[i]);
+  }
+}
+
+static void runner_census_scan_rvalue_array(RunnerCensusState *state,
+                                            RValue *values) {
+  for (size_t i = 0; i < arrlenu(values); i++)
+    runner_census_push_value(state, &values[i]);
+}
+
+static void *runner_census_malloc_copy(void *stbArray, size_t count,
+                                       size_t elemSize) {
+  if (count == 0)
+    return nullptr;
+  if (elemSize > SIZE_MAX / count)
+    return nullptr;
+  void *copy = malloc(count * elemSize);
+  if (copy != nullptr)
+    memcpy(copy, stbArray, count * elemSize);
+  return copy;
+}
+
+bool GraphWalker_censusRunner(Runner *runner, GraphObjectCensus *outCensus) {
+  if (runner == nullptr || outCensus == nullptr)
+    return false;
+  memset(outCensus, 0, sizeof(*outCensus));
+  RunnerCensusState state;
+  memset(&state, 0, sizeof(state));
+
+  // Seed every live/saved instance and struct role exactly once.
+  for (size_t i = 0; i < arrlenu(runner->instances); i++)
+    runner_census_push_object(&state, 3, runner->instances[i]);
+  for (size_t i = 0; i < arrlenu(runner->structInstances); i++)
+    runner_census_push_object(&state, 3, runner->structInstances[i]);
+  if (runner->vmContext != nullptr) {
+    runner_census_push_object(&state, 3,
+                              runner->vmContext->globalScopeInstance);
+    if (runner->vmContext->staticStructs != nullptr &&
+        runner->dataWin != nullptr) {
+      for (uint32_t i = 0; i < runner->dataWin->code.count; i++)
+        runner_census_push_object(&state, 3,
+                                  runner->vmContext->staticStructs[i]);
+    }
+  }
+  if (runner->savedRoomStates != nullptr && runner->dataWin != nullptr) {
+    for (uint32_t room = 0; room < runner->dataWin->room.count; room++) {
+      SavedRoomState *saved = &runner->savedRoomStates[room];
+      if (!saved->initialized)
+        continue;
+      for (size_t i = 0; i < arrlenu(saved->instances); i++)
+        runner_census_push_object(&state, 3, saved->instances[i]);
+    }
+  }
+
+  // Explicit roots in all six ds pools.
+  for (size_t i = 0; i < arrlenu(runner->dsListPool); i++)
+    runner_census_scan_rvalue_array(&state, runner->dsListPool[i].items);
+  for (size_t i = 0; i < arrlenu(runner->dsQueuePool); i++)
+    runner_census_scan_rvalue_array(&state, runner->dsQueuePool[i].items);
+  for (size_t i = 0; i < arrlenu(runner->dsStackPool); i++)
+    runner_census_scan_rvalue_array(&state, runner->dsStackPool[i].items);
+  for (size_t i = 0; i < arrlenu(runner->dsPriorityPool); i++) {
+    for (size_t j = 0; j < arrlenu(runner->dsPriorityPool[i].items); j++)
+      runner_census_push_value(&state,
+                               &runner->dsPriorityPool[i].items[j].item);
+  }
+  for (size_t i = 0; i < arrlenu(runner->dsGridPool); i++) {
+    DsGrid *grid = &runner->dsGridPool[i];
+    if (grid->items == nullptr || grid->width <= 0 || grid->height <= 0)
+      continue;
+    size_t count = (size_t)grid->width * (size_t)grid->height;
+    for (size_t j = 0; j < count; j++)
+      runner_census_push_value(&state, &grid->items[j]);
+  }
+  for (size_t i = 0; i < arrlenu(runner->dsMapPool); i++) {
+    DsMapEntry *map = runner->dsMapPool[i];
+    for (ptrdiff_t j = 0; j < shlen(map); j++)
+      runner_census_push_value(&state, &map[j].value);
+  }
+
+  while (arrlen(state.work) > 0) {
+    RunnerCensusWork item = arrpop(state.work);
+    if (item.kind == 1) {
+      GMLArray *array = (GMLArray *)item.object;
+      arrput(state.arrays, array);
+      runner_census_scan_array(&state, array);
+    } else if (item.kind == 2) {
+      arrput(state.methods, (GMLMethod *)item.object);
+    } else if (item.kind == 3) {
+      Instance *inst = (Instance *)item.object;
+      if (inst->objectIndex == STRUCT_OBJECT_INDEX)
+        arrput(state.structs, inst);
+      else
+        arrput(state.instances, inst);
+      runner_census_scan_instance(&state, inst);
+    }
+  }
+
+  size_t arrayCount = arrlenu(state.arrays);
+  size_t methodCount = arrlenu(state.methods);
+  size_t structCount = arrlenu(state.structs);
+  size_t instanceCount = arrlenu(state.instances);
+  outCensus->arrays = (GMLArray **)runner_census_malloc_copy(
+      state.arrays, arrayCount, sizeof(GMLArray *));
+  outCensus->methods = (GMLMethod **)runner_census_malloc_copy(
+      state.methods, methodCount, sizeof(GMLMethod *));
+  outCensus->structs = (Instance **)runner_census_malloc_copy(
+      state.structs, structCount, sizeof(Instance *));
+  outCensus->instances = (Instance **)runner_census_malloc_copy(
+      state.instances, instanceCount, sizeof(Instance *));
+  outCensus->arrayCount = arrayCount;
+  outCensus->methodCount = methodCount;
+  outCensus->structCount = structCount;
+  outCensus->instanceCount = instanceCount;
+
+  arrfree(state.work);
+  hmfree(state.seen);
+  arrfree(state.arrays);
+  arrfree(state.methods);
+  arrfree(state.structs);
+  arrfree(state.instances);
+
+  if ((arrayCount != 0 && outCensus->arrays == nullptr) ||
+      (methodCount != 0 && outCensus->methods == nullptr) ||
+      (structCount != 0 && outCensus->structs == nullptr) ||
+      (instanceCount != 0 && outCensus->instances == nullptr)) {
+    GraphObjectCensus_free(outCensus);
+    return false;
+  }
+  return true;
 }

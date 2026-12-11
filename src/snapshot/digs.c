@@ -48,9 +48,16 @@ static bool digs_hash_file(const VssnapFile* file, uint8_t out[32]) {
 }
 
 static bool digs_hash_input(const VssnapInpt* input, uint8_t out[32]) {
+    /* jid is a host joystick binding assigned while rehydrating input devices;
+     * it is not semantic save state and must not make otherwise identical
+     * captures differ across machines or device enumeration order. */
+    VssnapInpt projection = *input;
+    for (uint32_t slot = 0; slot < VSSNAP_INPT_GAMEPAD_COUNT; slot++)
+        projection.gamepads[slot].jid = 0;
+
     VssnapWireWriter writer;
     vssnap_wire_writer_init(&writer);
-    bool ok = vssnap_inpt_encode_wire(input, &writer) &&
+    bool ok = vssnap_inpt_encode_wire(&projection, &writer) &&
         digs_finish_hash("VSSNAP1-DIGS-INPUT-v1", &writer, out);
     vssnap_wire_writer_free(&writer);
     return ok;

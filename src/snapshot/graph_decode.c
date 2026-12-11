@@ -156,6 +156,31 @@ void GraphDecoder_free(GraphDecoder* dec) {
     free(dec);
 }
 
+void GraphDecoder_releaseObjects(GraphDecoder *dec) {
+  if (dec == nullptr)
+    return;
+  if (dec->arrays != nullptr && dec->grph != nullptr)
+    for (uint32_t i = 0; i < dec->grph->arrayCount; i++)
+      dec->arrays[i].object = nullptr;
+  if (dec->methods != nullptr && dec->grph != nullptr)
+    for (uint32_t i = 0; i < dec->grph->methodCount; i++)
+      dec->methods[i].object = nullptr;
+  if (dec->structs != nullptr && dec->grph != nullptr)
+    for (uint32_t i = 0; i < dec->grph->structCount; i++)
+      dec->structs[i].object = nullptr;
+  if (dec->instances != nullptr && dec->grph != nullptr)
+    for (uint32_t i = 0; i < dec->grph->instanceCount; i++)
+      dec->instances[i].object = nullptr;
+}
+
+char **GraphDecoder_takeOwnedMethodNames(GraphDecoder *dec) {
+  if (dec == nullptr)
+    return nullptr;
+  char **names = dec->ownedMethodNames;
+  dec->ownedMethodNames = nullptr;
+  return names;
+}
+
 GraphErrorCode GraphDecoder_errorCode(const GraphDecoder* dec) {
     return dec == nullptr ? GRAPH_ERROR_INVALID_ARGUMENT : dec->code;
 }
@@ -217,6 +242,12 @@ static bool dec_allocate_shells(GraphDecoder* dec) {
         method->refCount = 0;
         method->codeIndex = wire->codeIndex;
         method->boundInstanceId = wire->boundInstanceId;
+        if (wire->kind == VSSNAP_WIRE_METHOD_SCRIPT && dec->dataWin->code.count != 0 &&
+            (wire->codeIndex < 0 || (uint32_t)wire->codeIndex >= dec->dataWin->code.count)) {
+            return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+                "method graph-id %u codeIndex %d outside donor CODE count %u",
+                i, wire->codeIndex, dec->dataWin->code.count);
+        }
         if (wire->kind == VSSNAP_WIRE_METHOD_BUILTIN) {
             if (dec->vmContext == nullptr) return dec_fail(dec, GRAPH_ERROR_BUILTIN_IDENTITY, "builtin decode requires VMContext");
             ptrdiff_t slot = shgeti(dec->vmContext->builtinMap, wire->name);
@@ -263,6 +294,11 @@ static bool dec_validate_wire_value(GraphDecoder* dec, const VssnapWireRValue* w
     }
     if (wire->type == RVALUE_BOOL && wire->int32 != 0 && wire->int32 != 1) {
         return dec_fail(dec, GRAPH_ERROR_INVALID_RVALUE, "BOOL payload %d outside {0,1}", wire->int32);
+    }
+    if (wire->type == RVALUE_STRING && wire->ownsReference &&
+        wire->stringStorage == VSSNAP_WIRE_STRING_DATAWIN_STRG) {
+        return dec_fail(dec, GRAPH_ERROR_INVALID_RVALUE,
+            "owned DATAWIN_STRG string is not representable");
     }
     return true;
 }
@@ -486,9 +522,34 @@ static void copy_wire_instance_scalars(Instance* inst, const VssnapWireInstance*
     inst->physicsBody = nullptr;
 }
 
+static bool dec_validate_instance_donor_refs(GraphDecoder* dec, const VssnapWireInstance* wire,
+    uint32_t id, bool isStruct) {
+    const DataWin* dw = dec->dataWin;
+    if (isStruct) {
+        if (wire->objectIndex != STRUCT_OBJECT_INDEX) {
+            return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+                "struct graph-id %u objectIndex %d is not STRUCT_OBJECT_INDEX", id, wire->objectIndex);
+        }
+    } else if (dw->objt.count != 0 &&
+               (wire->objectIndex < 0 || (uint32_t)wire->objectIndex >= dw->objt.count)) {
+        return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+            "instance graph-id %u objectIndex %d outside donor OBJT count %u",
+            id, wire->objectIndex, dw->objt.count);
+    }
+    if (dw->code.count != 0 &&
+        (wire->constructorCodeIndex < -1 ||
+         (wire->constructorCodeIndex >= 0 && (uint32_t)wire->constructorCodeIndex >= dw->code.count))) {
+        return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+            "instance graph-id %u constructorCodeIndex %d outside donor CODE count %u",
+            id, wire->constructorCodeIndex, dw->code.count);
+    }
+    return true;
+}
+
 static bool dec_fill_instance(GraphDecoder* dec, uint32_t id, bool isStruct) {
     VssnapWireInstance* wire = isStruct ? &dec->grph->structs[id] : &dec->grph->instances[id];
     Instance* inst = isStruct ? dec->structs[id].object : dec->instances[id].object;
+    if (!dec_validate_instance_donor_refs(dec, wire, id, isStruct)) return false;
     copy_wire_instance_scalars(inst, wire);
 
     if (wire->staticParent.kind == VSSNAP_GRAPH_REF_NULL) {
@@ -668,8 +729,26 @@ bool GraphDecoder_finish(GraphDecoder* dec) {
         if (count == 0) return dec_fail(dec, GRAPH_ERROR_WEAK_ONLY_CLOSURE, "decoded method graph-id %u has weak-only closure", i);
         dec->methods[i].object->refCount = (int32_t) count;
     }
+    uint32_t globalCount = 0;
+    for (uint32_t i = 0; i < dec->grph->structCount; i++) {
+        if (dec->structs[i].globalCount != 0) globalCount += dec->structs[i].globalCount;
+    }
+    // The graph codec is also used without INST role metadata in detached
+    // round-trip tests, so zero globals cannot be rejected here. Install's
+    // semantic preflight supplies the exactly-one invariant; the decoder does
+    // reject multiple/conflicting global roles whenever they are noted.
+    if (globalCount > 1) {
+        return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+            "decoded graph has %u global-scope structs, at most one decodable", globalCount);
+    }
     for (uint32_t i = 0; i < dec->grph->structCount; i++) {
         Instance* inst = dec->structs[i].object;
+        if (dec->structs[i].globalCount > 1 ||
+            (dec->structs[i].globalCount == 1 &&
+             (dec->structs[i].registryCount != 0 || dec->structs[i].staticCount != 0))) {
+            return dec_fail(dec, GRAPH_ERROR_MALFORMED_GRPH,
+                "struct graph-id %u has conflicting global/registry/static roles", i);
+        }
         // Instance_structIncRef is a no-op for pinned structs, so effective strong-edge
         // contribution for a pinned struct is zero even when serialized slots are marked owned.
         uint64_t strong = inst->pinned ? 0 : dec->structs[i].strongCount;

@@ -4352,6 +4352,12 @@ void VM_free(VMContext* ctx) {
     // Reset mutable runtime state
     VM_reset(ctx);
 
+    repeat(arrlen(ctx->snapshotOwnedMethodNames), i) {
+        free(ctx->snapshotOwnedMethodNames[i]);
+    }
+    arrfree(ctx->snapshotOwnedMethodNames);
+    ctx->snapshotOwnedMethodNames = nullptr;
+
     // Free profiler (no-op if never enabled)
     Profiler_destroy(ctx->profiler);
     ctx->profiler = nullptr;

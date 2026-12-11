@@ -10,6 +10,10 @@
 
 struct VMContext;
 struct DataWin;
+#ifndef RUNNER_DEFINED
+#define RUNNER_DEFINED
+typedef struct Runner Runner;
+#endif
 
 // ===[ P1b object-graph encoder/decoder ]===
 //
@@ -87,6 +91,8 @@ typedef struct GraphDecoder GraphDecoder;
 
 GraphDecoder* GraphDecoder_create(struct VMContext* vmContext, struct DataWin* dataWin);
 void GraphDecoder_free(GraphDecoder* decoder);
+void GraphDecoder_releaseObjects(GraphDecoder* decoder);
+char** GraphDecoder_takeOwnedMethodNames(GraphDecoder* decoder);
 
 GraphErrorCode GraphDecoder_errorCode(const GraphDecoder* decoder);
 const char* GraphDecoder_error(const GraphDecoder* decoder);
@@ -132,5 +138,6 @@ typedef struct {
 
 void GraphObjectCensus_free(GraphObjectCensus* census);
 bool GraphWalker_censusRValue(const RValue* root, GraphObjectCensus* outCensus);
+bool GraphWalker_censusRunner(Runner* runner, GraphObjectCensus* outCensus);
 
 #endif /* _BS_SNAPSHOT_GRAPH_H_ */

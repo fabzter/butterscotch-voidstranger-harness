@@ -185,6 +185,9 @@ struct VMContext {
     // varName -> varID hash map for self/instance-scoped variables (stb_ds).
     struct { char* key; int32_t value; }* varNameMap;
     int32_t nextDynamicVarID;
+    // Snapshot-restored unresolved method-name arena. Names are borrowed by GMLMethod
+    // objects and therefore owned here rather than by the decoder.
+    char** snapshotOwnedMethodNames; // stb_ds array of heap strings
     // "codeName\tfuncName" -> true, for deduplicating unknown function warnings
     StringBooleanEntry* loggedUnknownFuncs;
     // "codeName\tfuncName" -> true, for deduplicating stubbed function warnings
