@@ -2,21 +2,12 @@
 #include <getopt.h>
 
 #include "../../vendor/tinyfd/tinyfiledialogs.h"
+#include "path_utils.h"
 #ifdef _WIN32
 #include <io.h>
 #else
 #include <unistd.h>
 #endif
-#if ENABLE_P1B_SPIKES
-#include <libgen.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-#endif
-
 static bool parseOsTypeArg(const char* s, YoYoOperatingSystem* out) {
     forEach(const OsTypeNameEntry, entry, OS_TYPE_NAMES, OS_TYPE_NAMES_COUNT) {
         if (strcmp(s, entry->name) == 0) {
@@ -121,48 +112,6 @@ static void printUsage(const char *argv0) {
         , argv0
     );
 }
-
-#if ENABLE_P1B_SPIKES
-// Returns true when the existing graph input and requested inventory output
-// identify the same file. The first branch handles hard links and already-
-// existing outputs through dev/ino identity. When the output does not exist
-// yet, canonicalize the input and the output's parent directory separately:
-// realpath(output) is unusable for ENOENT outputs, while a plain string compare
-// misses ./foo, redundant slashes, and symlinked parent directories.
-static bool spikeInventoryOutputIsInput(const char* inputPath, const char* outputPath) {
-    struct stat inputStat;
-    struct stat outputStat;
-    if (inputPath == nullptr || outputPath == nullptr) return false;
-    if (stat(inputPath, &inputStat) != 0) return false;
-    if (stat(outputPath, &outputStat) == 0) {
-        return inputStat.st_dev == outputStat.st_dev && inputStat.st_ino == outputStat.st_ino;
-    }
-
-    char inputReal[PATH_MAX];
-    if (realpath(inputPath, inputReal) == nullptr) return false;
-    if (strlen(outputPath) >= PATH_MAX) return false;
-
-    char outputDirCopy[PATH_MAX];
-    char outputBaseCopy[PATH_MAX];
-    strcpy(outputDirCopy, outputPath);
-    strcpy(outputBaseCopy, outputPath);
-    const char* outputDir = dirname(outputDirCopy);
-    const char* outputBase = basename(outputBaseCopy);
-    if (outputDir == nullptr || outputBase == nullptr || outputBase[0] == '\0' ||
-        strcmp(outputBase, ".") == 0 || strcmp(outputBase, "..") == 0) {
-        return false;
-    }
-
-    char outputDirReal[PATH_MAX];
-    if (realpath(outputDir, outputDirReal) == nullptr) return false;
-    char outputReal[PATH_MAX];
-    size_t outputDirRealLength = strlen(outputDirReal);
-    const char* separator = outputDirRealLength > 0 && outputDirReal[outputDirRealLength - 1] == '/' ? "" : "/";
-    int outputRealLength = snprintf(outputReal, sizeof(outputReal), "%s%s%s", outputDirReal, separator, outputBase);
-    if (outputRealLength < 0 || (size_t) outputRealLength >= sizeof(outputReal)) return false;
-    return strcmp(inputReal, outputReal) == 0;
-}
-#endif
 
 void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
     ZERO_STRUCT(*args);
@@ -960,7 +909,7 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         exit(1);
     }
     if (args->spikeBuiltinInventoryPath != nullptr && args->spikeGraphInputPath != nullptr &&
-        spikeInventoryOutputIsInput(args->spikeGraphInputPath, args->spikeBuiltinInventoryPath)) {
+        paths_refer_to_same_file(args->spikeGraphInputPath, args->spikeBuiltinInventoryPath)) {
         logError("--spike-builtin-inventory must not name the same file as --spike-graph-input\n");
         exit(1);
     }

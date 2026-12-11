@@ -1322,6 +1322,15 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME capture_completeness COMMAND test_capture_completeness)
 
+    add_executable(test_paths_refer_to_same_file
+        tests/test_paths_refer_to_same_file.c
+        src/cli/path_utils.c
+    )
+    target_include_directories(test_paths_refer_to_same_file PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+    )
+    add_test(NAME paths_refer_to_same_file COMMAND test_paths_refer_to_same_file)
+
     # rr2-C-P1-10: compile every install/teardown workload translation unit
     # directly into this target. Linking the precompiled snapshot/model static
     # libraries would leave their malloc/calloc/realloc/free/strdup calls
