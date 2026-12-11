@@ -288,10 +288,25 @@ void vssnap_meta_encode_wire(const VssnapMeta* meta, uint8_t out[VSSNAP_META_WIR
     memcpy(out + 32, meta->donorSha256, 32);
 }
 
-bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out) {
-    if (!bytes || len != VSSNAP_META_WIRE_SIZE || !out) return false;
-    if (get_u32le(bytes + 12) != 0) return false;
+bool vssnap_meta_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapMeta* out, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (out == NULL) {
+        if (outReason != NULL) *outReason = "META decode output argument is null";
+        return false;
+    }
     memset(out, 0, sizeof(*out));
+    if (bytes == NULL) {
+        if (outReason != NULL) *outReason = "META input bytes are null";
+        return false;
+    }
+    if (len != VSSNAP_META_WIRE_SIZE) {
+        if (outReason != NULL) *outReason = "META wire payload length mismatch";
+        return false;
+    }
+    if (get_u32le(bytes + 12) != 0) {
+        if (outReason != NULL) *outReason = "META reserved0 is nonzero";
+        return false;
+    }
     out->schemaMajor = get_u32le(bytes + 0);
     out->schemaMinor = get_u32le(bytes + 4);
     out->realWidth = get_u32le(bytes + 8);
@@ -299,6 +314,10 @@ bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out) 
     out->captureFrame = get_u64le(bytes + 24);
     memcpy(out->donorSha256, bytes + 32, 32);
     return true;
+}
+
+bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out) {
+    return vssnap_meta_decode_wire_ex(bytes, len, out, NULL);
 }
 
 
@@ -840,14 +859,17 @@ static bool grph_read_instance(GrphDecodeContext* ctx, VssnapWireInstance* inst)
     return true;
 }
 
-bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outGrph) {
+bool vssnap_grph_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapGrph** outGrph, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
     if (!bytes || !outGrph) {
+        if (outReason != NULL) *outReason = !outGrph ? "GRPH decode output argument is null" : "GRPH input bytes are null";
         set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "GRPH decode invalid argument");
         return false;
     }
     *outGrph = NULL;
     VssnapGrph* grph = (VssnapGrph*)calloc(1, sizeof(VssnapGrph));
     if (!grph) {
+        if (outReason != NULL) *outReason = "GRPH decode allocation failed";
         set_error(VSSNAP_ERROR_OUT_OF_MEMORY, "GRPH allocation failed");
         return false;
     }
@@ -992,6 +1014,11 @@ bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outG
     }
 
     if (!ok) {
+        const char* reason;
+        if (ctx.resourceLimit) reason = "GRPH decode memory/resource limit exceeded";
+        else if (ctx.reader.pos != len && !ctx.reader.error) reason = "GRPH trailing bytes";
+        else reason = "GRPH wire payload truncated or malformed logical shape";
+        if (outReason != NULL) *outReason = reason;
         vssnap_grph_free(grph);
         set_error(ctx.resourceLimit ? VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT : VSSNAP_ERROR_GRAPH_MALFORMED,
             "GRPH decode failed at byte %zu", ctx.reader.pos);
@@ -999,6 +1026,10 @@ bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outG
     }
     *outGrph = grph;
     return true;
+}
+
+bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outGrph) {
+    return vssnap_grph_decode_wire_ex(bytes, len, outGrph, NULL);
 }
 
 /* ===[ INST whole-chunk codec ]=== */
@@ -1364,14 +1395,17 @@ static bool inst_read_counted_string(InstDecodeContext* ctx, uint32_t length, bo
     return true;
 }
 
-bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst) {
+bool vssnap_inst_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapInst** outInst, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
     if (!bytes || !outInst) {
+        if (outReason != NULL) *outReason = !outInst ? "INST decode output argument is null" : "INST input bytes are null";
         set_error(VSSNAP_ERROR_INVALID_ARGUMENT, "INST decode invalid argument");
         return false;
     }
     *outInst = NULL;
     VssnapInst* inst = (VssnapInst*)calloc(1, sizeof(VssnapInst));
     if (!inst) {
+        if (outReason != NULL) *outReason = "INST decode allocation failed";
         set_error(VSSNAP_ERROR_OUT_OF_MEMORY, "INST allocation failed");
         return false;
     }
@@ -1530,6 +1564,13 @@ bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outI
     }
 
     if (!ok) {
+        const char* shapeReason = vssnap_inst_validate_wire_shape(inst);
+        const char* reason;
+        if (ctx.resourceLimit) reason = "INST decode memory/resource limit exceeded";
+        else if (ctx.reader.pos != len && !ctx.reader.error) reason = "INST trailing bytes";
+        else if (shapeReason != NULL && !ctx.reader.error) reason = shapeReason;
+        else reason = "INST wire payload truncated or malformed scalar shape";
+        if (outReason != NULL) *outReason = reason;
         vssnap_inst_free(inst);
         set_error(ctx.resourceLimit ? VSSNAP_ERROR_INST_RESOURCE_LIMIT : VSSNAP_ERROR_INST_MALFORMED,
             "INST decode failed at byte %zu", ctx.reader.pos);
@@ -1537,6 +1578,10 @@ bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outI
     }
     *outInst = inst;
     return true;
+}
+
+bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst) {
+    return vssnap_inst_decode_wire_ex(bytes, len, outInst, NULL);
 }
 
 bool vssnap_fourcc_is_registered(const char fourcc[4]) {

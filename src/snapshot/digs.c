@@ -248,16 +248,27 @@ bool vssnap_digs_encode_wire(const VssnapDigs* digs, VssnapWireWriter* writer) {
     return !writer->error;
 }
 
-bool vssnap_digs_decode_wire(const uint8_t* bytes, size_t len, VssnapDigs** outDigs) {
-    if (outDigs == NULL) return false;
+bool vssnap_digs_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapDigs** outDigs, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outDigs == NULL) {
+        if (outReason != NULL) *outReason = "DIGS decode output argument is null";
+        return false;
+    }
     *outDigs = NULL;
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "DIGS input bytes are null";
+        return false;
+    }
     VssnapWireReader reader;
     vssnap_wire_reader_init(&reader, bytes, len);
     uint32_t version = 0;
     uint32_t channelCount = 0;
     uint32_t reserved = 0;
     VssnapDigs* digs = (VssnapDigs*) calloc(1, sizeof(VssnapDigs));
-    if (digs == NULL) return false;
+    if (digs == NULL) {
+        if (outReason != NULL) *outReason = "DIGS decode allocation failed";
+        return false;
+    }
     bool ok = vssnap_wire_read_u32(&reader, &version) &&
         vssnap_wire_read_u32(&reader, &channelCount) &&
         vssnap_wire_read_u32(&reader, &digs->presentMask) &&
@@ -269,11 +280,24 @@ bool vssnap_digs_decode_wire(const uint8_t* bytes, size_t len, VssnapDigs** outD
         reserved == 0 && vssnap_wire_remaining(&reader) == 0 &&
         vssnap_digs_validate_wire_shape(digs) == NULL;
     if (!ok) {
+        const char* shapeReason = vssnap_digs_validate_wire_shape(digs);
+        const char* reason = NULL;
+        if (reader.error) reason = "DIGS wire payload truncated or malformed";
+        else if (version != VSSNAP_DIGS_WIRE_VERSION) reason = "DIGS unsupported wire version";
+        else if (channelCount != VSSNAP_DIGS_CHANNEL_COUNT) reason = "DIGS channel count mismatch";
+        else if (reserved != 0) reason = "DIGS reserved field is nonzero";
+        else if (vssnap_wire_remaining(&reader) != 0) reason = "DIGS trailing bytes";
+        else reason = shapeReason != NULL ? shapeReason : "DIGS decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
         free(digs);
         return false;
     }
     *outDigs = digs;
     return true;
+}
+
+bool vssnap_digs_decode_wire(const uint8_t* bytes, size_t len, VssnapDigs** outDigs) {
+    return vssnap_digs_decode_wire_ex(bytes, len, outDigs, NULL);
 }
 
 void vssnap_digs_free(VssnapDigs* digs) {

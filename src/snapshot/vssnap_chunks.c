@@ -790,13 +790,24 @@ static bool file_read_state(ChunkDecodeCtx* ctx, VssnapFileIniState* state) {
     return file_read_ini(ctx, &state->ini);
 }
 
-bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outFile) {
-    if (outFile == NULL) return false;
+bool vssnap_file_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapFile** outFile, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outFile == NULL) {
+        if (outReason != NULL) *outReason = "FILE decode output argument is null";
+        return false;
+    }
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "FILE input bytes are null";
+        return false;
+    }
     *outFile = NULL;
     ChunkDecodeCtx ctx;
     chunk_decode_init(&ctx, bytes, len, VSSNAP_FILE_MAX_DECODE_MEMORY_BYTES);
     VssnapFile* file = (VssnapFile*)chunk_calloc(&ctx, 1, sizeof(VssnapFile));
-    if (file == NULL) return false;
+    if (file == NULL) {
+        if (outReason != NULL) *outReason = ctx.failureReason != NULL ? ctx.failureReason : "FILE decode allocation failed";
+        return false;
+    }
     uint32_t reserved0 = UINT32_MAX;
     bool ok = file_read_state(&ctx, &file->current) &&
         file_read_state(&ctx, &file->cached) &&
@@ -804,11 +815,22 @@ bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outF
         vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
         vssnap_file_validate_wire_shape(file) == NULL;
     if (!ok) {
+        const char* shapeReason = vssnap_file_validate_wire_shape(file);
+        const char* reason = ctx.failureReason;
+        if (reason == NULL && ctx.reader.error) reason = "FILE wire payload truncated or malformed";
+        if (reason == NULL && reserved0 != 0) reason = "FILE reserved0 is nonzero";
+        if (reason == NULL && vssnap_wire_remaining(&ctx.reader) != 0) reason = "FILE trailing bytes";
+        if (reason == NULL) reason = shapeReason != NULL ? shapeReason : "FILE decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
         vssnap_file_free(file);
         return false;
     }
     *outFile = file;
     return true;
+}
+
+bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outFile) {
+    return vssnap_file_decode_wire_ex(bytes, len, outFile, NULL);
 }
 
 /* ===[ TIME codec ]=== */
@@ -850,13 +872,24 @@ void vssnap_time_free(VssnapTime* timeValue) {
     free(timeValue);
 }
 
-bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outTime) {
-    if (outTime == NULL) return false;
+bool vssnap_time_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapTime** outTime, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outTime == NULL) {
+        if (outReason != NULL) *outReason = "TIME decode output argument is null";
+        return false;
+    }
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "TIME input bytes are null";
+        return false;
+    }
     *outTime = NULL;
     VssnapWireReader reader;
     vssnap_wire_reader_init(&reader, bytes, len);
     VssnapTime* timeValue = (VssnapTime*)calloc(1, sizeof(VssnapTime));
-    if (timeValue == NULL) return false;
+    if (timeValue == NULL) {
+        if (outReason != NULL) *outReason = "TIME decode allocation failed";
+        return false;
+    }
     uint32_t reserved0 = UINT32_MAX;
     bool ok = vssnap_wire_read_f64(&reader, &timeValue->deltaTime) &&
         vssnap_wire_read_f64(&reader, &timeValue->osTimeMs) &&
@@ -874,11 +907,22 @@ bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outT
         vssnap_wire_remaining(&reader) == 0 && !reader.error &&
         vssnap_time_validate_wire_shape(timeValue) == NULL;
     if (!ok) {
+        const char* shapeReason = vssnap_time_validate_wire_shape(timeValue);
+        const char* reason = NULL;
+        if (reader.error) reason = "TIME wire payload truncated or malformed";
+        else if (reserved0 != 0) reason = "TIME reserved0 is nonzero";
+        else if (vssnap_wire_remaining(&reader) != 0) reason = "TIME trailing bytes";
+        else reason = shapeReason != NULL ? shapeReason : "TIME decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
         free(timeValue);
         return false;
     }
     *outTime = timeValue;
     return true;
+}
+
+bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outTime) {
+    return vssnap_time_decode_wire_ex(bytes, len, outTime, NULL);
 }
 
 /* ===[ INPT codec ]=== */
@@ -980,13 +1024,24 @@ void vssnap_inpt_free(VssnapInpt* input) {
     free(input);
 }
 
-bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outInput) {
-    if (outInput == NULL) return false;
+bool vssnap_inpt_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapInpt** outInput, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outInput == NULL) {
+        if (outReason != NULL) *outReason = "INPT decode output argument is null";
+        return false;
+    }
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "INPT input bytes are null";
+        return false;
+    }
     *outInput = NULL;
     VssnapWireReader reader;
     vssnap_wire_reader_init(&reader, bytes, len);
     VssnapInpt* input = (VssnapInpt*)calloc(1, sizeof(VssnapInpt));
-    if (input == NULL) return false;
+    if (input == NULL) {
+        if (outReason != NULL) *outReason = "INPT decode allocation failed";
+        return false;
+    }
     bool ok = chunk_read_u8_array(&reader, input->keyboard.keyDown, VSSNAP_INPT_KEY_COUNT) &&
         chunk_read_u8_array(&reader, input->keyboard.keyPressed, VSSNAP_INPT_KEY_COUNT) &&
         chunk_read_u8_array(&reader, input->keyboard.keyReleased, VSSNAP_INPT_KEY_COUNT);
@@ -1069,11 +1124,22 @@ bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outI
         vssnap_wire_remaining(&reader) == 0 && !reader.error &&
         vssnap_inpt_validate_wire_shape(input) == NULL;
     if (!ok) {
+        const char* shapeReason = vssnap_inpt_validate_wire_shape(input);
+        const char* reason = NULL;
+        if (reader.error) reason = "INPT wire payload truncated or malformed";
+        else if (reserved0 != 0) reason = "INPT reserved0 is nonzero";
+        else if (vssnap_wire_remaining(&reader) != 0) reason = "INPT trailing bytes";
+        else reason = shapeReason != NULL ? shapeReason : "INPT decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
         vssnap_inpt_free(input);
         return false;
     }
     *outInput = input;
     return true;
+}
+
+bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outInput) {
+    return vssnap_inpt_decode_wire_ex(bytes, len, outInput, NULL);
 }
 
 /* ===[ ROOM codec ]=== */
@@ -1811,13 +1877,24 @@ void vssnap_room_free(VssnapRoom* room) {
     free(room);
 }
 
-bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outRoom) {
-    if (outRoom == NULL) return false;
+bool vssnap_room_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapRoom** outRoom, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outRoom == NULL) {
+        if (outReason != NULL) *outReason = "ROOM decode output argument is null";
+        return false;
+    }
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "ROOM input bytes are null";
+        return false;
+    }
     *outRoom = NULL;
     ChunkDecodeCtx ctx;
     chunk_decode_init(&ctx, bytes, len, VSSNAP_ROOM_MAX_DECODE_MEMORY_BYTES);
     VssnapRoom* room = (VssnapRoom*)chunk_calloc(&ctx, 1, sizeof(VssnapRoom));
-    if (room == NULL) return false;
+    if (room == NULL) {
+        if (outReason != NULL) *outReason = ctx.failureReason != NULL ? ctx.failureReason : "ROOM decode allocation failed";
+        return false;
+    }
     uint32_t reserved0 = UINT32_MAX;
     bool ok = room_read_i32(&ctx.reader, &room->currentRoomIndex) &&
         room_read_i32(&ctx.reader, &room->currentRoomOrderPosition) &&
@@ -1863,11 +1940,22 @@ bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outR
     ok = ok && vssnap_wire_remaining(&ctx.reader) == 0 && !ctx.reader.error &&
         vssnap_room_validate_wire_shape(room) == NULL;
     if (!ok) {
+        const char* shapeReason = vssnap_room_validate_wire_shape(room);
+        const char* reason = ctx.failureReason;
+        if (reason == NULL && ctx.reader.error) reason = "ROOM wire payload truncated or malformed";
+        if (reason == NULL && reserved0 != 0) reason = "ROOM reserved0 is nonzero";
+        if (reason == NULL && vssnap_wire_remaining(&ctx.reader) != 0) reason = "ROOM trailing bytes";
+        if (reason == NULL) reason = shapeReason != NULL ? shapeReason : "ROOM decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
         vssnap_room_free(room);
         return false;
     }
     *outRoom = room;
     return true;
+}
+
+bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outRoom) {
+    return vssnap_room_decode_wire_ex(bytes, len, outRoom, NULL);
 }
 
 /* ===[ VSPC codec ]=== */
@@ -1896,18 +1984,38 @@ void vssnap_vspc_free(VssnapVspc* vspc) {
     free(vspc);
 }
 
-bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc) {
-    if (outVspc == NULL) return false;
+bool vssnap_vspc_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapVspc** outVspc, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outVspc == NULL) {
+        if (outReason != NULL) *outReason = "VSPC decode output argument is null";
+        return false;
+    }
     *outVspc = NULL;
-    if (len != VSSNAP_VSPC_WIRE_SIZE) return false;
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "VSPC input bytes are null";
+        return false;
+    }
+    if (len != VSSNAP_VSPC_WIRE_SIZE) {
+        if (outReason != NULL) *outReason = "VSPC wire payload length mismatch";
+        return false;
+    }
     VssnapVspc* vspc = (VssnapVspc*)calloc(1, sizeof(VssnapVspc));
-    if (vspc == NULL) return false;
+    if (vspc == NULL) {
+        if (outReason != NULL) *outReason = "VSPC decode allocation failed";
+        return false;
+    }
     vspc->present = bytes[0];
     memcpy(vspc->sha256, bytes + 1, 32);
-    if (vssnap_vspc_validate_wire_shape(vspc) != NULL) {
+    const char* shapeReason = vssnap_vspc_validate_wire_shape(vspc);
+    if (shapeReason != NULL) {
+        if (outReason != NULL) *outReason = shapeReason;
         free(vspc);
         return false;
     }
     *outVspc = vspc;
     return true;
+}
+
+bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc) {
+    return vssnap_vspc_decode_wire_ex(bytes, len, outVspc, NULL);
 }

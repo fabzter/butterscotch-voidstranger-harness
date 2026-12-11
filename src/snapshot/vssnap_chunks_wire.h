@@ -524,31 +524,37 @@ void vssnap_dscr_free(VssnapDscr* dscr);
 const char* vssnap_file_validate_wire_shape(const VssnapFile* file);
 bool vssnap_file_encode_wire(const VssnapFile* file, VssnapWireWriter* writer);
 bool vssnap_file_decode_wire(const uint8_t* bytes, size_t len, VssnapFile** outFile);
+bool vssnap_file_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapFile** outFile, const char** outReason);
 void vssnap_file_free(VssnapFile* file);
 
 const char* vssnap_time_validate_wire_shape(const VssnapTime* timeValue);
 bool vssnap_time_encode_wire(const VssnapTime* timeValue, VssnapWireWriter* writer);
 bool vssnap_time_decode_wire(const uint8_t* bytes, size_t len, VssnapTime** outTime);
+bool vssnap_time_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapTime** outTime, const char** outReason);
 void vssnap_time_free(VssnapTime* timeValue);
 
 const char* vssnap_inpt_validate_wire_shape(const VssnapInpt* input);
 bool vssnap_inpt_encode_wire(const VssnapInpt* input, VssnapWireWriter* writer);
 bool vssnap_inpt_decode_wire(const uint8_t* bytes, size_t len, VssnapInpt** outInput);
+bool vssnap_inpt_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapInpt** outInput, const char** outReason);
 void vssnap_inpt_free(VssnapInpt* input);
 
 const char* vssnap_room_validate_wire_shape(const VssnapRoom* room);
 bool vssnap_room_encode_wire(const VssnapRoom* room, VssnapWireWriter* writer);
 bool vssnap_room_decode_wire(const uint8_t* bytes, size_t len, VssnapRoom** outRoom);
+bool vssnap_room_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapRoom** outRoom, const char** outReason);
 void vssnap_room_free(VssnapRoom* room);
 
 const char* vssnap_vspc_validate_wire_shape(const VssnapVspc* vspc);
 bool vssnap_vspc_encode_wire(const VssnapVspc* vspc, VssnapWireWriter* writer);
 bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc);
+bool vssnap_vspc_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapVspc** outVspc, const char** outReason);
 void vssnap_vspc_free(VssnapVspc* vspc);
 
 const char* vssnap_digs_validate_wire_shape(const VssnapDigs* digs);
 bool vssnap_digs_encode_wire(const VssnapDigs* digs, VssnapWireWriter* writer);
 bool vssnap_digs_decode_wire(const uint8_t* bytes, size_t len, VssnapDigs** outDigs);
+bool vssnap_digs_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapDigs** outDigs, const char** outReason);
 void vssnap_digs_free(VssnapDigs* digs);
 bool vssnap_digs_compute(const VssnapDigsSource* source, VssnapDigs* outDigs);
 

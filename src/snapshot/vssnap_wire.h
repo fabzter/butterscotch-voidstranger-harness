@@ -437,6 +437,7 @@ bool vssnap_wire_write_f64(VssnapWireWriter* writer, double value);
 
 void vssnap_meta_encode_wire(const VssnapMeta* meta, uint8_t out[VSSNAP_META_WIRE_SIZE]);
 bool vssnap_meta_decode_wire(const uint8_t* bytes, size_t len, VssnapMeta* out);
+bool vssnap_meta_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapMeta* out, const char** outReason);
 
 /* Generic GRPH primitive codecs. These serialize references and metadata but
  * intentionally do not know table bounds; the GRPH codec validates ids against
@@ -454,6 +455,7 @@ bool vssnap_wire_read_rvalue(VssnapWireReader* reader, VssnapWireRValue* out);
  */
 bool vssnap_grph_encode_wire(const VssnapGrph* grph, VssnapWireWriter* writer);
 bool vssnap_grph_decode_wire(const uint8_t* bytes, size_t len, VssnapGrph** outGrph);
+bool vssnap_grph_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapGrph** outGrph, const char** outReason);
 void vssnap_grph_free(VssnapGrph* grph);
 
 
@@ -469,6 +471,7 @@ void vssnap_grph_free(VssnapGrph* grph);
 const char* vssnap_inst_validate_wire_shape(const VssnapInst* inst);
 bool vssnap_inst_encode_wire(const VssnapInst* inst, VssnapWireWriter* writer);
 bool vssnap_inst_decode_wire(const uint8_t* bytes, size_t len, VssnapInst** outInst);
+bool vssnap_inst_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapInst** outInst, const char** outReason);
 void vssnap_inst_free(VssnapInst* inst);
 
 /* Registered initial fourcc namespace from spec section 3.2. */
