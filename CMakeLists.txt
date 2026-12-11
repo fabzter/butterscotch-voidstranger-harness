@@ -1322,17 +1322,68 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME capture_completeness COMMAND test_capture_completeness)
 
+    # rr2-C-P1-10: compile every install/teardown workload translation unit
+    # directly into this target. Linking the precompiled snapshot/model static
+    # libraries would leave their malloc/calloc/realloc/free/strdup calls
+    # unremapped and make the in-process alloc-delta oracle vacuous.
     add_executable(test_install_teardown
         tests/test_install_teardown.c
+        src/snapshot/spike_counted_alloc.c
+        src/snapshot/sha256.c
+        src/snapshot/digs.c
+        src/snapshot/vssnap.c
+        src/snapshot/vssnap_chunks.c
+        src/snapshot/vssnap_json.c
+        src/snapshot/graph_encode.c
+        src/snapshot/graph_decode.c
+        src/snapshot/capture_runner.c
+        src/snapshot/capture_pools.c
+        src/snapshot/capture_file.c
+        src/snapshot/capture_time.c
+        src/snapshot/capture_input.c
+        src/snapshot/capture_layers.c
+        src/snapshot/capture_vspc.c
+        src/snapshot/capture_semantic.c
+        src/snapshot/install.c
+        src/snapshot/teardown.c
+        src/gml_array.c
+        src/gml_method.c
+        src/instance.c
+        src/int_rvalue_hashmap.c
+        ${PHYSICS_SOURCES}
+        src/log.c
+        src/stb_ds.c
+        src/gettime.c
+        src/runner_time.c
+        src/d3d_state.c
+        src/runtime_layer_ownership.c
+        src/ini.c
+        src/restore_file_state.c
+        src/spatial_grid.c
+        src/runner_object_lists.c
+        src/data_win.c
+        src/binary_reader.c
     )
     target_include_directories(test_install_teardown PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/vendor/stb/ds
     )
-    target_link_libraries(test_install_teardown PRIVATE
-        butterscotch_snapshot_core
-        p1b_test_engine_model
+    target_compile_definitions(test_install_teardown PRIVATE
+        malloc=spike_counted_malloc
+        calloc=spike_counted_calloc
+        realloc=spike_counted_realloc
+        free=spike_counted_free
+        strdup=spike_counted_strdup
     )
+    target_link_libraries(test_install_teardown PRIVATE
+        butterscotch_miniz
+    )
+    if(TARGET butterscotch_asan_opts)
+        target_link_libraries(test_install_teardown PRIVATE butterscotch_asan_opts)
+    endif()
+    if(ENABLE_PHYSICS)
+        target_link_libraries(test_install_teardown PRIVATE butterscotch_box2d)
+    endif()
     if(NOT MSVC)
         target_link_libraries(test_install_teardown PRIVATE m)
     endif()
