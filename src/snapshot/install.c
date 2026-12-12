@@ -1334,26 +1334,14 @@ static bool install_build_object_caches(PreparedSemanticSnapshot *prepared,
   free(inclusiveCounts);
   free(exactCounts);
 
-  // Fill the pre-reserved staged tables. arrput cannot grow here because the
-  // capacity calculation above is exact for the immutable snapshot population.
+  // Fill the pre-reserved staged tables through the same helper that maintains
+  // live object caches. arrput cannot grow here because the capacity
+  // calculation above is exact for the immutable snapshot population.
   for (size_t i = 0; i < arrlenu(staged->instances); i++) {
     Instance *instance = staged->instances[i];
-    int32_t object = instance->objectIndex;
-    int32_t depth = 0;
-    while (object >= 0 && (uint32_t)object < objectCount && depth < 32) {
-      arrput(staged->instancesByObject[object], instance);
-      object = donor->objt.objects[object].parentId;
-      depth++;
-    }
-    if (instance->objectIndex >= 0 &&
-        (uint32_t)instance->objectIndex < objectCount) {
-      arrput(staged->instancesByExactObject[instance->objectIndex], instance);
-    }
+    Runner_addInstanceToObjectLists(staged, instance);
     int key = (int)instance->instanceId;
     hmput(staged->instancesById, key, instance);
-    if (staged->spatialGrid != nullptr) {
-      SpatialGrid_markInstanceAsDirty(staged->spatialGrid, instance);
-    }
   }
   for (size_t i = 0; i < arrlenu(staged->structInstances); i++) {
     Instance *instance = staged->structInstances[i];
