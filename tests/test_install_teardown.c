@@ -1379,6 +1379,136 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
       return false;
   }
 
+  // P0-2 round 2: two arrays strongly cycling with each other must still be
+  // census-owned when their ONLY semantic root is a pre-wired saved-room
+  // instance. The current-room sprite rebind below is valid until post-release
+  // ROOM materialization, so the failure happens after decoder release and
+  // before install_materialize_saved_rooms can set SavedRoomState.initialized.
+  // The rejection needle proves the intended post-release trigger fired; the
+  // zero byte/block delta proves teardown censused and dismantled the cycle.
+  {
+    CHECK(snapshot->room->savedRooms[0].instanceCount == 1,
+          "saved-room census fixture instance count %u != 1",
+          snapshot->room->savedRooms[0].instanceCount);
+    VssnapGraphRef savedRef = snapshot->room->savedRooms[0].instances[0];
+    CHECK(savedRef.kind == VSSNAP_GRAPH_REF_INSTANCE &&
+              savedRef.id < snapshot->grph->instanceCount,
+          "saved-room census fixture ref is not a valid instance ref");
+
+    VssnapGrph grphCopy = *snapshot->grph;
+    uint32_t arrayBase = snapshot->grph->arrayCount;
+    VssnapWireArray *arrayTable =
+        (VssnapWireArray *)malloc((arrayBase + 2) * sizeof(*arrayTable));
+    CHECK(arrayTable != nullptr,
+          "saved-room cyclic-array table allocation failed");
+    memcpy(arrayTable, snapshot->grph->arrays, arrayBase * sizeof(*arrayTable));
+    uint32_t rowLenA = 1;
+    uint32_t rowLenB = 1;
+    VssnapWireRValue cellA;
+    memset(&cellA, 0, sizeof(cellA));
+    cellA.type = RVALUE_ARRAY;
+    cellA.ownsReference = 1;
+    cellA.gmlStackType = GML_TYPE_VARIABLE;
+    cellA.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    cellA.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+    cellA.objectRef.id = arrayBase + 1;
+    VssnapWireRValue cellB;
+    memset(&cellB, 0, sizeof(cellB));
+    cellB.type = RVALUE_ARRAY;
+    cellB.ownsReference = 1;
+    cellB.gmlStackType = GML_TYPE_VARIABLE;
+    cellB.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    cellB.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+    cellB.objectRef.id = arrayBase;
+    memset(&arrayTable[arrayBase], 0, sizeof(arrayTable[arrayBase]));
+    arrayTable[arrayBase].type = VSSNAP_WIRE_ARRAY_MODERN;
+    arrayTable[arrayBase].ownerKind = VSSNAP_WIRE_ARRAY_OWNER_NULL;
+    arrayTable[arrayBase].rowCount = 1;
+    arrayTable[arrayBase].rowLengths = &rowLenA;
+    arrayTable[arrayBase].cellCount = 1;
+    arrayTable[arrayBase].cells = &cellA;
+    memset(&arrayTable[arrayBase + 1], 0, sizeof(arrayTable[arrayBase + 1]));
+    arrayTable[arrayBase + 1].type = VSSNAP_WIRE_ARRAY_MODERN;
+    arrayTable[arrayBase + 1].ownerKind = VSSNAP_WIRE_ARRAY_OWNER_NULL;
+    arrayTable[arrayBase + 1].rowCount = 1;
+    arrayTable[arrayBase + 1].rowLengths = &rowLenB;
+    arrayTable[arrayBase + 1].cellCount = 1;
+    arrayTable[arrayBase + 1].cells = &cellB;
+    grphCopy.arrays = arrayTable;
+    grphCopy.arrayCount = arrayBase + 2;
+
+    uint32_t instanceCount = snapshot->grph->instanceCount;
+    VssnapWireInstance *instanceTable =
+        (VssnapWireInstance *)malloc(instanceCount * sizeof(*instanceTable));
+    CHECK(instanceTable != nullptr,
+          "saved-room cyclic-instance table allocation failed");
+    memcpy(instanceTable, snapshot->grph->instances,
+           instanceCount * sizeof(*instanceTable));
+    uint32_t oldSelfVarCount =
+        snapshot->grph->instances[savedRef.id].selfVarCount;
+    VssnapWireSelfVar *savedSelfVars = (VssnapWireSelfVar *)malloc(
+        (oldSelfVarCount + 1) * sizeof(*savedSelfVars));
+    CHECK(savedSelfVars != nullptr,
+          "saved-room cyclic selfVars allocation failed");
+    if (oldSelfVarCount != 0) {
+      memcpy(savedSelfVars, snapshot->grph->instances[savedRef.id].selfVars,
+             oldSelfVarCount * sizeof(*savedSelfVars));
+    }
+    VssnapWireSelfVar *cycleVar = &savedSelfVars[oldSelfVarCount];
+    memset(cycleVar, 0, sizeof(*cycleVar));
+    cycleVar->key = 100000;
+    cycleVar->value.type = RVALUE_ARRAY;
+    cycleVar->value.ownsReference = 1;
+    cycleVar->value.gmlStackType = GML_TYPE_VARIABLE;
+    cycleVar->value.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    cycleVar->value.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+    cycleVar->value.objectRef.id = arrayBase;
+    instanceTable[savedRef.id].selfVarCount = oldSelfVarCount + 1;
+    instanceTable[savedRef.id].selfVars = savedSelfVars;
+    grphCopy.instances = instanceTable;
+
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_grph_encode_wire(&grphCopy, &writer),
+          "failed to encode saved-room cyclic-array variant");
+    SemanticSnapshot variant;
+    CHECK(make_encoded_grph_variant(snapshot, &writer, &variant),
+          "failed to build saved-room cyclic-array variant");
+    variant.grph = &grphCopy;
+
+    VssnapRoom roomCopy = *snapshot->room;
+    VssnapRoomRuntimeLayer layerCopy = snapshot->room->runtimeLayers[0];
+    VssnapRoomElement elements[2];
+    memcpy(elements, snapshot->room->runtimeLayers[0].elements,
+           sizeof(elements));
+    memset(&elements[1], 0, sizeof(elements[1]));
+    elements[1].id = 102;
+    elements[1].type = RuntimeLayerElementType_Sprite;
+    elements[1].visible = 1;
+    elements[1].alpha = 1.0f;
+    elements[1].spritePresent = 1;
+    elements[1].sprite.nameKind = VSSNAP_ROOM_SPRITE_NAME_BORROWED;
+    elements[1].sprite.nameRebind.present = 1;
+    elements[1].sprite.nameRebind.roomIndex = 777;
+    elements[1].sprite.nameRebind.layerId = 100;
+    elements[1].sprite.nameRebind.elementIndex = 0;
+    elements[1].sprite.spriteIndex = -1;
+    layerCopy.elements = elements;
+    VssnapRoomRuntimeLayer layers[1] = {layerCopy};
+    roomCopy.runtimeLayers = layers;
+    variant.room = &roomCopy;
+
+    bool ok = expect_prepare_reject(f, &variant,
+                                    "saved-room cyclic arrays post-release",
+                                    "rebind roomIndex");
+    free(variant.grphBytes);
+    free(savedSelfVars);
+    free(instanceTable);
+    free(arrayTable);
+    if (!ok)
+      return false;
+  }
+
   // P0-3: a dynamic variable named exactly like a donor VARI entry collides
   // with the donor-preserving varNameMap insert. shput would overwrite the
   // donor mapping and leak the duplicate key copy, so prepare must reject the
@@ -1400,6 +1530,36 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
       return false;
     CHECK(shget(f->vm.varNameMap, "probe") == VAR_PROBE,
           "donor var probe mapping not preserved after collision rejection");
+  }
+
+  // P3: duplicate saved-room roomIndex entries are impossible in canonical
+  // captures even in the zero-instance degenerate form. They must be rejected
+  // explicitly rather than silently overwriting/re-materializing one slot.
+  {
+    SemanticSnapshot variant = *snapshot;
+    // Keep the erstwhile saved instance reachable as an extra live root so
+    // graph-object coverage cannot reject this variant for an unrelated
+    // reason: without the explicit duplicate fence, prepare must otherwise
+    // reach post-release materialization successfully.
+    VssnapInst instCopy = *snapshot->inst;
+    VssnapGraphRef liveRefs[5];
+    memcpy(liveRefs, snapshot->inst->instances, 4 * sizeof(*liveRefs));
+    liveRefs[4] = snapshot->room->savedRooms[0].instances[0];
+    instCopy.instances = liveRefs;
+    instCopy.instanceCount = 5;
+    variant.inst = &instCopy;
+    VssnapRoom roomCopy = *snapshot->room;
+    VssnapRoomSavedState savedRooms[2];
+    savedRooms[0] = snapshot->room->savedRooms[0];
+    savedRooms[0].instances = nullptr;
+    savedRooms[0].instanceCount = 0;
+    savedRooms[1] = savedRooms[0];
+    roomCopy.savedRooms = savedRooms;
+    roomCopy.savedRoomCount = 2;
+    variant.room = &roomCopy;
+    if (!expect_prepare_reject(f, &variant, "duplicate saved room roomIndex",
+                               "duplicate saved room roomIndex"))
+      return false;
   }
 
   return true;

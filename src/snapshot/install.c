@@ -203,6 +203,7 @@ static bool install_validate_cross_refs(PreparedSemanticSnapshot *prepared,
   InstallPtrSetEntry *instanceRefs = nullptr;
   InstallPtrSetEntry *structRefs = nullptr;
   InstallPtrSetEntry *savedRefs = nullptr;
+  InstallPtrSetEntry *savedRoomIndexes = nullptr;
   bool ok = true;
 
   if (inst->staticEntryCount != donor->code.count) {
@@ -264,6 +265,14 @@ static bool install_validate_cross_refs(PreparedSemanticSnapshot *prepared,
                          r);
       break;
     }
+    uintptr_t roomIndexKey = (uintptr_t)saved->roomIndex;
+    if (hmgeti(savedRoomIndexes, roomIndexKey) >= 0) {
+      ok = install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "duplicate saved room roomIndex %u", saved->roomIndex);
+      break;
+    }
+    hmput(savedRoomIndexes, roomIndexKey, 1);
+
     InstallPtrSetEntry *intra = nullptr;
     for (uint32_t i = 0; ok && i < saved->instanceCount; i++) {
       if (saved->instances[i].kind != VSSNAP_GRAPH_REF_INSTANCE ||
@@ -298,6 +307,7 @@ static bool install_validate_cross_refs(PreparedSemanticSnapshot *prepared,
   hmfree(instanceRefs);
   hmfree(structRefs);
   hmfree(savedRefs);
+  hmfree(savedRoomIndexes);
   if (!ok)
     return false;
 

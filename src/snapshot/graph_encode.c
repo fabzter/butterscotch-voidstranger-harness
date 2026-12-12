@@ -1202,8 +1202,10 @@ bool GraphWalker_censusRunner(Runner *runner, GraphObjectCensus *outCensus) {
   if (runner->savedRoomStates != nullptr && runner->dataWin != nullptr) {
     for (uint32_t room = 0; room < runner->dataWin->room.count; room++) {
       SavedRoomState *saved = &runner->savedRoomStates[room];
-      if (!saved->initialized)
-        continue;
+      // `initialized` marks fully materialized persistent-room metadata, not
+      // ownership of the instance array. Install pre-wires saved instances
+      // before that flag is set, and teardown frees every array entry
+      // unconditionally, so census must seed any present instance regardless.
       for (size_t i = 0; i < arrlenu(saved->instances); i++)
         runner_census_push_object(&state, 3, saved->instances[i]);
     }
