@@ -564,7 +564,6 @@ static bool probe_install_surfaces(Runner *runner,
   return true;
 }
 
-
 typedef struct {
   int frameCount;
   int pendingRoom;
@@ -585,8 +584,9 @@ static InstallLiveFingerprint install_live_fingerprint(InstallFixture *f) {
   return out;
 }
 
-static bool install_live_fingerprint_matches(InstallFixture *f,
-                                             const InstallLiveFingerprint *before) {
+static bool
+install_live_fingerprint_matches(InstallFixture *f,
+                                 const InstallLiveFingerprint *before) {
   InstallLiveFingerprint after = install_live_fingerprint(f);
   return after.frameCount == before->frameCount &&
          after.pendingRoom == before->pendingRoom &&
@@ -601,7 +601,8 @@ static bool install_live_fingerprint_matches(InstallFixture *f,
  * and the live world is byte-for-byte untouched at the fingerprint level. */
 static bool expect_prepare_reject(InstallFixture *f,
                                   const SemanticSnapshot *variant,
-                                  const char *label, const char *messageNeedle) {
+                                  const char *label,
+                                  const char *messageNeedle) {
   CaptureInstancesError error = {0};
   InstallLiveFingerprint before = install_live_fingerprint(f);
   int64_t beforeBytes = spike_counted_live_bytes();
@@ -614,7 +615,8 @@ static bool expect_prepare_reject(InstallFixture *f,
   }
   CHECK(error.code != CAPTURE_INSTANCES_ERROR_NONE,
         "%s: rejection carried no error code", label);
-  CHECK(error.message[0] != '\0', "%s: rejection carried no named error", label);
+  CHECK(error.message[0] != '\0', "%s: rejection carried no named error",
+        label);
   if (messageNeedle != nullptr) {
     CHECK(strstr(error.message, messageNeedle) != nullptr,
           "%s: error '%s' lacks expected substring '%s'", label, error.message,
@@ -1010,7 +1012,6 @@ static bool assert_installed_world(InstallFixture *f) {
   return true;
 }
 
-
 static bool run_two_global_decoder_negative(InstallFixture *f,
                                             const SemanticSnapshot *snapshot) {
   /* INST has exactly one globalScopeInstance field, so a two-global snapshot
@@ -1153,9 +1154,9 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
 
   {
     SemanticSnapshot variant;
-    CHECK(make_grph_instance_edit_variant(
-              snapshot, 0, INSTALL_GRPH_EDIT_OBJECT_INDEX,
-              f->dataWin.objt.count, &variant),
+    CHECK(make_grph_instance_edit_variant(snapshot, 0,
+                                          INSTALL_GRPH_EDIT_OBJECT_INDEX,
+                                          f->dataWin.objt.count, &variant),
           "failed to encode OOB objectIndex variant");
     bool ok = expect_prepare_reject(f, &variant, "OOB objectIndex",
                                     "outside donor OBJT");
@@ -1216,11 +1217,189 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
     SemanticSnapshot variant;
     CHECK(make_deep_graph_variant(snapshot, &variant),
           "failed to build encode-depth variant");
-    bool ok = expect_prepare_reject(f, &variant, "encode-depth negative",
-                                    "depth");
+    bool ok =
+        expect_prepare_reject(f, &variant, "encode-depth negative", "depth");
     free(variant.grphBytes);
     if (!ok)
       return false;
+  }
+
+  // ===[ t1-contrarian P0 negative matrix ]===
+  CHECK(snapshot->room->runtimeLayerCount == 1,
+        "negative fixture current-room runtime layer count %u != 1",
+        snapshot->room->runtimeLayerCount);
+  CHECK(snapshot->room->runtimeLayers[0].elementCount == 2,
+        "negative fixture runtime element count %u != 2",
+        snapshot->room->runtimeLayers[0].elementCount);
+  CHECK(snapshot->room->runtimeLayers[0].elements[1].tilemapPresent == 1,
+        "negative fixture element 1 is not the tilemap");
+
+  // P0-1: a syntactically valid sprite element whose borrowed-name rebind
+  // names a room outside the donor inventory passes layer-1 shape checks but
+  // fails resolution AFTER the payload shell stage. Prepare must reject it
+  // without stranding the partial element allocation.
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapRoom roomCopy = *snapshot->room;
+    VssnapRoomRuntimeLayer layerCopy = snapshot->room->runtimeLayers[0];
+    VssnapRoomElement elements[2];
+    memcpy(elements, snapshot->room->runtimeLayers[0].elements,
+           sizeof(elements));
+    memset(&elements[1], 0, sizeof(elements[1]));
+    elements[1].id = 102;
+    elements[1].type = RuntimeLayerElementType_Sprite;
+    elements[1].visible = 1;
+    elements[1].alpha = 1.0f;
+    elements[1].spritePresent = 1;
+    elements[1].sprite.nameKind = VSSNAP_ROOM_SPRITE_NAME_BORROWED;
+    elements[1].sprite.nameRebind.present = 1;
+    elements[1].sprite.nameRebind.roomIndex = 777;
+    elements[1].sprite.nameRebind.layerId = 100;
+    elements[1].sprite.nameRebind.elementIndex = 0;
+    elements[1].sprite.spriteIndex = -1;
+    layerCopy.elements = elements;
+    VssnapRoomRuntimeLayer layers[1] = {layerCopy};
+    roomCopy.runtimeLayers = layers;
+    variant.room = &roomCopy;
+    if (!expect_prepare_reject(f, &variant, "unresolvable sprite rebind",
+                               "rebind roomIndex"))
+      return false;
+  }
+
+  // P0-1: a tilemap element whose serialized cell count exceeds the host
+  // allocation range fails AFTER the shell stage in the original
+  // implementation. Prepare must reject it with zero allocation drift.
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapRoom roomCopy = *snapshot->room;
+    VssnapRoomRuntimeLayer layerCopy = snapshot->room->runtimeLayers[0];
+    VssnapRoomElement elements[2];
+    memcpy(elements, snapshot->room->runtimeLayers[0].elements,
+           sizeof(elements));
+    elements[1].tilemap.cellCount = UINT64_MAX;
+    layerCopy.elements = elements;
+    VssnapRoomRuntimeLayer layers[1] = {layerCopy};
+    roomCopy.runtimeLayers = layers;
+    variant.room = &roomCopy;
+    if (!expect_prepare_reject(f, &variant, "oversized tilemap cells",
+                               "tilemap cell count"))
+      return false;
+  }
+
+  // P0-2: an otherwise valid INSTANCE object present in GRPH but omitted from
+  // both INST wiring and every saved-room instance list satisfies the decoder
+  // closure yet has no owner after releaseObjects. Prepare must reject it
+  // while the decoder still owns every object.
+  {
+    VssnapGrph grphCopy = *snapshot->grph;
+    uint32_t n = snapshot->grph->instanceCount;
+    VssnapWireInstance *table =
+        (VssnapWireInstance *)malloc((n + 1) * sizeof(*table));
+    CHECK(table != nullptr, "omitted-instance table allocation failed");
+    memcpy(table, snapshot->grph->instances, n * sizeof(*table));
+    table[n] = snapshot->grph->instances[0];
+    table[n].instanceId = 100999;
+    table[n].selfVarCount = 0;
+    table[n].selfVars = nullptr;
+    grphCopy.instances = table;
+    grphCopy.instanceCount = n + 1;
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_grph_encode_wire(&grphCopy, &writer),
+          "failed to encode omitted-instance variant");
+    SemanticSnapshot variant;
+    CHECK(make_encoded_grph_variant(snapshot, &writer, &variant),
+          "failed to build omitted-instance variant");
+    variant.grph = &grphCopy;
+    bool ok = expect_prepare_reject(f, &variant, "omitted extra instance",
+                                    "unreachable");
+    free(variant.grphBytes);
+    free(table);
+    if (!ok)
+      return false;
+  }
+
+  // P0-2: two arrays strongly referencing each other but disconnected from
+  // every semantic root satisfy the strong-count closure while remaining
+  // unreachable. Prepare must reject the orphaned cycle.
+  {
+    VssnapGrph grphCopy = *snapshot->grph;
+    uint32_t n = snapshot->grph->arrayCount;
+    VssnapWireArray *table =
+        (VssnapWireArray *)malloc((n + 2) * sizeof(*table));
+    CHECK(table != nullptr, "cyclic-array table allocation failed");
+    memcpy(table, snapshot->grph->arrays, n * sizeof(*table));
+    uint32_t rowLenA = 1;
+    uint32_t rowLenB = 1;
+    VssnapWireRValue cellA;
+    memset(&cellA, 0, sizeof(cellA));
+    cellA.type = RVALUE_ARRAY;
+    cellA.ownsReference = 1;
+    cellA.gmlStackType = GML_TYPE_VARIABLE;
+    cellA.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    cellA.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+    cellA.objectRef.id = n + 1;
+    VssnapWireRValue cellB;
+    memset(&cellB, 0, sizeof(cellB));
+    cellB.type = RVALUE_ARRAY;
+    cellB.ownsReference = 1;
+    cellB.gmlStackType = GML_TYPE_VARIABLE;
+    cellB.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+    cellB.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+    cellB.objectRef.id = n;
+    memset(&table[n], 0, sizeof(table[n]));
+    table[n].type = VSSNAP_WIRE_ARRAY_MODERN;
+    table[n].ownerKind = VSSNAP_WIRE_ARRAY_OWNER_NULL;
+    table[n].rowCount = 1;
+    table[n].rowLengths = &rowLenA;
+    table[n].cellCount = 1;
+    table[n].cells = &cellA;
+    memset(&table[n + 1], 0, sizeof(table[n + 1]));
+    table[n + 1].type = VSSNAP_WIRE_ARRAY_MODERN;
+    table[n + 1].ownerKind = VSSNAP_WIRE_ARRAY_OWNER_NULL;
+    table[n + 1].rowCount = 1;
+    table[n + 1].rowLengths = &rowLenB;
+    table[n + 1].cellCount = 1;
+    table[n + 1].cells = &cellB;
+    grphCopy.arrays = table;
+    grphCopy.arrayCount = n + 2;
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    CHECK(vssnap_grph_encode_wire(&grphCopy, &writer),
+          "failed to encode cyclic-array variant");
+    SemanticSnapshot variant;
+    CHECK(make_encoded_grph_variant(snapshot, &writer, &variant),
+          "failed to build cyclic-array variant");
+    variant.grph = &grphCopy;
+    bool ok = expect_prepare_reject(f, &variant, "disconnected cyclic arrays",
+                                    "unreachable");
+    free(variant.grphBytes);
+    free(table);
+    if (!ok)
+      return false;
+  }
+
+  // P0-3: a dynamic variable named exactly like a donor VARI entry collides
+  // with the donor-preserving varNameMap insert. shput would overwrite the
+  // donor mapping and leak the duplicate key copy, so prepare must reject the
+  // impossible-by-construction artifact and leave the live donor map intact.
+  {
+    CHECK(snapshot->inst->dynamicVarCount == 2,
+          "negative fixture dynamic var count %u != 2",
+          snapshot->inst->dynamicVarCount);
+    SemanticSnapshot variant = *snapshot;
+    VssnapInst instCopy = *snapshot->inst;
+    VssnapInstDynamicVar dynVars[2];
+    memcpy(dynVars, snapshot->inst->dynamicVars, sizeof(dynVars));
+    dynVars[0].name = (char *)"probe";
+    dynVars[0].nameLength = 5;
+    instCopy.dynamicVars = dynVars;
+    variant.inst = &instCopy;
+    if (!expect_prepare_reject(f, &variant, "donor-name dynamic var collision",
+                               "collides"))
+      return false;
+    CHECK(shget(f->vm.varNameMap, "probe") == VAR_PROBE,
+          "donor var probe mapping not preserved after collision rejection");
   }
 
   return true;

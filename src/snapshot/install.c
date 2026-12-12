@@ -764,21 +764,25 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
     if (!wire->spritePresent)
       return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                            "sprite runtime element lacks payload");
-    out->spriteElement =
-        (RuntimeSpriteElement *)calloc(1, sizeof(*out->spriteElement));
-    if (out->spriteElement == nullptr)
-      return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
-                           "sprite element allocation failed");
     const VssnapRoomSpriteElement *src = &wire->sprite;
-    out->spriteElement->name = nullptr;
+    // Resolve and validate the borrowed sprite name BEFORE allocating the
+    // payload shell: a donor-unresolvable rebind must never strand a partial
+    // element outside layer.elements ownership (t1-contrarian P0-1).
+    const char *resolvedName = nullptr;
     if (src->nameKind == VSSNAP_ROOM_SPRITE_NAME_BORROWED) {
-      if (!install_resolve_sprite_name(donor, &src->nameRebind,
-                                       &out->spriteElement->name, error))
+      if (!install_resolve_sprite_name(donor, &src->nameRebind, &resolvedName,
+                                       error))
         return false;
     } else if (src->nameKind != VSSNAP_ROOM_SPRITE_NAME_NULL) {
       return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                            "sprite name kind %u is malformed", src->nameKind);
     }
+    out->spriteElement =
+        (RuntimeSpriteElement *)calloc(1, sizeof(*out->spriteElement));
+    if (out->spriteElement == nullptr)
+      return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                           "sprite element allocation failed");
+    out->spriteElement->name = resolvedName;
     out->spriteElement->spriteIndex = src->spriteIndex;
     out->spriteElement->x = src->x;
     out->spriteElement->y = src->y;
@@ -838,6 +842,15 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
     if (!wire->tilemapPresent)
       return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                            "tilemap runtime element lacks payload");
+    // Validate the cell shape BEFORE allocating the shell, and release the
+    // shell again if the cell allocation itself fails: no failure path may
+    // strand a partial element outside layer.elements ownership
+    // (t1-contrarian P0-1).
+    if (wire->tilemap.cellCount != 0 &&
+        wire->tilemap.cellCount > SIZE_MAX / sizeof(uint32_t)) {
+      return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                           "tilemap cell count exceeds host allocation range");
+    }
     out->tilemapData =
         (RoomLayerTilesData *)calloc(1, sizeof(*out->tilemapData));
     if (out->tilemapData == nullptr)
@@ -847,14 +860,11 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
     out->tilemapData->tilesX = wire->tilemap.tilesX;
     out->tilemapData->tilesY = wire->tilemap.tilesY;
     if (wire->tilemap.cellCount != 0) {
-      if (wire->tilemap.cellCount > SIZE_MAX / sizeof(uint32_t)) {
-        return install_error(
-            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-            "tilemap cell count exceeds host allocation range");
-      }
       out->tilemapData->tileData = (uint32_t *)malloc(
           (size_t)wire->tilemap.cellCount * sizeof(uint32_t));
       if (out->tilemapData->tileData == nullptr) {
+        free(out->tilemapData);
+        out->tilemapData = nullptr;
         return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
                              "tilemap cells allocation failed");
       }
@@ -939,11 +949,16 @@ static bool install_materialize_saved_rooms(PreparedSemanticSnapshot *prepared,
                                             CaptureInstancesError *error) {
   Runner *staged = &prepared->runner;
   DataWin *donor = prepared->donor;
-  staged->savedRoomStates =
-      (SavedRoomState *)calloc(donor->room.count, sizeof(SavedRoomState));
-  if (staged->savedRoomStates == nullptr && donor->room.count != 0) {
-    return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
-                         "savedRoomStates allocation failed");
+  // savedRoomStates and its per-room instance wiring are established before
+  // decoder release in install_materialize_instances_and_vm; keep the backing
+  // allocation here idempotent only as a defensive fallback.
+  if (staged->savedRoomStates == nullptr) {
+    staged->savedRoomStates =
+        (SavedRoomState *)calloc(donor->room.count, sizeof(SavedRoomState));
+    if (staged->savedRoomStates == nullptr && donor->room.count != 0) {
+      return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                           "savedRoomStates allocation failed");
+    }
   }
   for (uint32_t r = 0; r < room->savedRoomCount; r++) {
     const VssnapRoomSavedState *src = &room->savedRooms[r];
@@ -964,18 +979,15 @@ static bool install_materialize_saved_rooms(PreparedSemanticSnapshot *prepared,
                                             src->runtimeLayerCount,
                                             &out->runtimeLayers, error))
       return false;
-    arrsetcap(out->instances, src->instanceCount);
-    for (uint32_t i = 0; i < src->instanceCount; i++) {
-      size_t flatIndex = 0;
-      for (uint32_t prior = 0; prior < r; prior++)
-        flatIndex += room->savedRooms[prior].instanceCount;
-      flatIndex += i;
-      if (flatIndex >= arrlenu(prepared->savedRoomInstanceObjects)) {
-        return install_error(
-            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-            "saved room %u instance ref %u missing pre-release staging", r, i);
-      }
-      arrput(out->instances, prepared->savedRoomInstanceObjects[flatIndex]);
+    // Instance objects were already wired into out->instances in canonical
+    // order before decoder release, so a failure anywhere in this post-release
+    // phase still leaves every decoded object reachable for teardown. Verify
+    // the pre-wiring instead of wiring here.
+    if (arrlenu(out->instances) != src->instanceCount) {
+      return install_error(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "saved room %u pre-wired instance count %td != serialized %u", r,
+          arrlen(out->instances), src->instanceCount);
     }
   }
   return true;
@@ -1241,6 +1253,20 @@ install_materialize_instances_and_vm(PreparedSemanticSnapshot *prepared,
         inst->baseDynamicVarID, maxSelfVarID + 1);
   }
   for (uint32_t i = 0; i < inst->dynamicVarCount; i++) {
+    // stb_ds shput does not copy the key and silently updates the value when
+    // the key already exists: a dynamic name colliding with a donor-preserved
+    // entry would both overwrite the mandatory donor mapping and leak the
+    // strdup'd duplicate key. A valid capture cannot contain this state (the
+    // live map itself cannot hold duplicate keys), so it is impossible by
+    // construction and must be rejected before any copy is made
+    // (t1-contrarian P0-3).
+    if (shgeti(vm->varNameMap, inst->dynamicVars[i].name) >= 0) {
+      return install_error(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "dynamic variable name '%s' collides with an existing varNameMap "
+          "entry",
+          inst->dynamicVars[i].name);
+    }
     char *key = install_strdup(inst->dynamicVars[i].name);
     if (key == nullptr) {
       return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
@@ -1270,9 +1296,28 @@ install_materialize_instances_and_vm(PreparedSemanticSnapshot *prepared,
   const VssnapRoom *roomWire = snapshot->room;
   for (uint32_t r = 0; r < roomWire->savedRoomCount; r++)
     savedObjectTotal += roomWire->savedRooms[r].instanceCount;
+  // The savedRoomStates backing array and the per-room instance wiring are
+  // established HERE, while the decoder still owns every object shell. The
+  // instance objects are decoded heap memory; if they only entered the staged
+  // world inside the post-release ROOM materialization, any failure in that
+  // phase (e.g. a crafted runtime-layer element) would leave them unreachable
+  // from every runner root and therefore unfreeable — a measured 328-byte
+  // leak per omitted object on the prepare failure path. Wiring them into the
+  // world now keeps every decoded object covered by the census-based teardown
+  // no matter where post-release materialization fails.
+  if (staged->savedRoomStates == nullptr) {
+    staged->savedRoomStates =
+        (SavedRoomState *)calloc(donor->room.count, sizeof(SavedRoomState));
+    if (staged->savedRoomStates == nullptr && donor->room.count != 0) {
+      return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                           "savedRoomStates allocation failed");
+    }
+  }
   arrsetcap(prepared->savedRoomInstanceObjects, savedObjectTotal);
   for (uint32_t r = 0; r < roomWire->savedRoomCount; r++) {
     const VssnapRoomSavedState *saved = &roomWire->savedRooms[r];
+    arrsetcap(staged->savedRoomStates[saved->roomIndex].instances,
+              saved->instanceCount);
     for (uint32_t i = 0; i < saved->instanceCount; i++) {
       bool ok = true;
       Instance *object =
@@ -1283,6 +1328,7 @@ install_materialize_instances_and_vm(PreparedSemanticSnapshot *prepared,
             "saved room %u instance ref %u is invalid before release", r, i);
       }
       arrput(prepared->savedRoomInstanceObjects, object);
+      arrput(staged->savedRoomStates[saved->roomIndex].instances, object);
     }
   }
   return true;
@@ -1551,6 +1597,18 @@ install_shallow_free_prerelease(PreparedSemanticSnapshot *prepared) {
   install_free_var_name_map(&prepared->vm);
   shfree(prepared->runner.disabledObjects);
   prepared->runner.disabledObjects = nullptr;
+  // The saved-room instance backing arrays are prepared-side memory even
+  // though the objects they reference stay decoder-owned until release; drop
+  // the backing arrays here without touching the decoder-owned instances.
+  if (prepared->runner.savedRoomStates != nullptr &&
+      prepared->donor != nullptr) {
+    for (uint32_t room = 0; room < prepared->donor->room.count; room++) {
+      arrfree(prepared->runner.savedRoomStates[room].instances);
+      prepared->runner.savedRoomStates[room].instances = nullptr;
+    }
+    free(prepared->runner.savedRoomStates);
+    prepared->runner.savedRoomStates = nullptr;
+  }
 }
 
 void PreparedSemanticSnapshot_free(PreparedSemanticSnapshot *prepared) {
@@ -1570,6 +1628,195 @@ void PreparedSemanticSnapshot_free(PreparedSemanticSnapshot *prepared) {
   if (prepared->decoder != nullptr)
     GraphDecoder_free(prepared->decoder);
   free(prepared);
+}
+
+// ===[ Semantic-root reachability coverage (t1-contrarian P0-2) ]===
+// GraphDecoder_finish proves only local strong-closure: a crafted artifact can
+// carry decoded objects that no semantic root references — an instance omitted
+// from INST/ROOM wiring, or a disconnected strongly-cycling array pair whose
+// internal edges satisfy the strong-count closure. After releaseObjects those
+// objects would have no owner: install wires only root-referenced objects and
+// teardown censuses only runner roots, so they would leak on every path.
+// Before any ownership transfer, every decoded array/method/struct/instance
+// must be reachable from the staged semantic roots. A canonical capture only
+// serializes what its own root walk reaches, so anything unreachable is
+// impossible by construction and rejects the artifact while the decoder still
+// owns every object, keeping failure cleanup allocation-neutral. Edge types
+// and roots mirror the GraphWalker_censusRunner teardown census exactly, plus
+// the pre-release saved-room staging that only materializes into
+// savedRoomStates after releaseObjects.
+typedef struct {
+  uint8_t kind; // 1 array, 2 method, 3 instance/struct
+  void *object;
+} InstallCoverageWork;
+
+static void install_coverage_push(InstallPtrSetEntry **seen,
+                                  InstallCoverageWork **work, uint8_t kind,
+                                  void *object) {
+  if (object == nullptr)
+    return;
+  uintptr_t key = (uintptr_t)object;
+  if (hmgeti(*seen, key) >= 0)
+    return;
+  hmput(*seen, key, 1);
+  InstallCoverageWork item = {kind, object};
+  arrput(*work, item);
+}
+
+static bool install_coverage_contains(InstallPtrSetEntry *seen,
+                                      const void *object) {
+  uintptr_t key = (uintptr_t)object;
+  return hmgeti(seen, key) >= 0;
+}
+
+static void install_coverage_push_value(InstallPtrSetEntry **seen,
+                                        InstallCoverageWork **work,
+                                        const RValue *value) {
+  if (value == nullptr)
+    return;
+  if (value->type == RVALUE_ARRAY)
+    install_coverage_push(seen, work, 1, value->array);
+  else if (value->type == RVALUE_METHOD)
+    install_coverage_push(seen, work, 2, value->method);
+  else if (value->type == RVALUE_STRUCT)
+    install_coverage_push(seen, work, 3, value->structInst);
+}
+
+static void install_coverage_scan_instance(InstallPtrSetEntry **seen,
+                                           InstallCoverageWork **work,
+                                           Instance *inst) {
+  if (inst->selfVars.entries != nullptr) {
+    for (uint32_t slot = 0; slot < inst->selfVars.capacity; slot++) {
+      const IntRValueEntry *entry = &inst->selfVars.entries[slot];
+      if (entry->key != INT_RVALUE_HASHMAP_EMPTY_KEY)
+        install_coverage_push_value(seen, work, &entry->value);
+    }
+  }
+  install_coverage_push(seen, work, 3, inst->staticParent);
+}
+
+static void install_coverage_scan_array(InstallPtrSetEntry **seen,
+                                        InstallCoverageWork **work,
+                                        GMLArray *array) {
+  if (array->type == GML_LEGACY_ARRAY) {
+    for (int32_t row = 0; row < array->legacy.rowCount; row++) {
+      for (int32_t col = 0; col < array->legacy.rows[row].length; col++)
+        install_coverage_push_value(seen, work,
+                                    &array->legacy.rows[row].data[col]);
+    }
+  } else if (array->type == GML_MODERN_ARRAY) {
+    for (int32_t i = 0; i < array->modern.length; i++)
+      install_coverage_push_value(seen, work, &array->modern.data[i]);
+  }
+}
+
+static void install_coverage_seed_rvalue_array(InstallPtrSetEntry **seen,
+                                               InstallCoverageWork **work,
+                                               RValue *items) {
+  for (size_t i = 0; i < arrlenu(items); i++)
+    install_coverage_push_value(seen, work, &items[i]);
+}
+
+static bool
+install_verify_graph_object_coverage(PreparedSemanticSnapshot *prepared,
+                                     const SemanticSnapshot *snapshot,
+                                     CaptureInstancesError *error) {
+  Runner *staged = &prepared->runner;
+  VMContext *vm = &prepared->vm;
+  const VssnapInst *inst = snapshot->inst;
+  const VssnapGrph *grph = snapshot->grph;
+  InstallPtrSetEntry *seen = nullptr;
+  InstallCoverageWork *work = nullptr;
+
+  for (size_t i = 0; i < arrlenu(staged->instances); i++)
+    install_coverage_push(&seen, &work, 3, staged->instances[i]);
+  for (size_t i = 0; i < arrlenu(staged->structInstances); i++)
+    install_coverage_push(&seen, &work, 3, staged->structInstances[i]);
+  install_coverage_push(&seen, &work, 3, vm->globalScopeInstance);
+  if (vm->staticStructs != nullptr) {
+    for (uint32_t i = 0; i < inst->staticEntryCount; i++)
+      install_coverage_push(&seen, &work, 3, vm->staticStructs[i]);
+  }
+  for (size_t i = 0; i < arrlenu(prepared->savedRoomInstanceObjects); i++)
+    install_coverage_push(&seen, &work, 3,
+                          prepared->savedRoomInstanceObjects[i]);
+  for (size_t i = 0; i < arrlenu(staged->dsListPool); i++)
+    install_coverage_seed_rvalue_array(&seen, &work,
+                                       staged->dsListPool[i].items);
+  for (size_t i = 0; i < arrlenu(staged->dsQueuePool); i++)
+    install_coverage_seed_rvalue_array(&seen, &work,
+                                       staged->dsQueuePool[i].items);
+  for (size_t i = 0; i < arrlenu(staged->dsStackPool); i++)
+    install_coverage_seed_rvalue_array(&seen, &work,
+                                       staged->dsStackPool[i].items);
+  for (size_t i = 0; i < arrlenu(staged->dsPriorityPool); i++) {
+    for (size_t j = 0; j < arrlenu(staged->dsPriorityPool[i].items); j++)
+      install_coverage_push_value(&seen, &work,
+                                  &staged->dsPriorityPool[i].items[j].item);
+  }
+  for (size_t i = 0; i < arrlenu(staged->dsGridPool); i++) {
+    DsGrid *grid = &staged->dsGridPool[i];
+    if (grid->items == nullptr || grid->width <= 0 || grid->height <= 0)
+      continue;
+    size_t count = (size_t)grid->width * (size_t)grid->height;
+    for (size_t j = 0; j < count; j++)
+      install_coverage_push_value(&seen, &work, &grid->items[j]);
+  }
+  for (size_t i = 0; i < arrlenu(staged->dsMapPool); i++) {
+    DsMapEntry *map = staged->dsMapPool[i];
+    for (ptrdiff_t j = 0; j < shlen(map); j++)
+      install_coverage_push_value(&seen, &work, &map[j].value);
+  }
+
+  while (arrlen(work) > 0) {
+    InstallCoverageWork item = arrpop(work);
+    if (item.kind == 1)
+      install_coverage_scan_array(&seen, &work, (GMLArray *)item.object);
+    else if (item.kind == 3)
+      install_coverage_scan_instance(&seen, &work, (Instance *)item.object);
+    // kind 2 methods are leaf objects: no outgoing object references.
+  }
+
+  const char *uncoveredKind = nullptr;
+  uint32_t uncoveredId = 0;
+  for (uint32_t i = 0; uncoveredKind == nullptr && i < grph->arrayCount; i++) {
+    GMLArray *object = GraphDecoder_getArray(prepared->decoder, i);
+    if (object == nullptr || !install_coverage_contains(seen, object)) {
+      uncoveredKind = "array";
+      uncoveredId = i;
+    }
+  }
+  for (uint32_t i = 0; uncoveredKind == nullptr && i < grph->methodCount; i++) {
+    GMLMethod *object = GraphDecoder_getMethod(prepared->decoder, i);
+    if (object == nullptr || !install_coverage_contains(seen, object)) {
+      uncoveredKind = "method";
+      uncoveredId = i;
+    }
+  }
+  for (uint32_t i = 0; uncoveredKind == nullptr && i < grph->structCount; i++) {
+    Instance *object = GraphDecoder_getStruct(prepared->decoder, i);
+    if (object == nullptr || !install_coverage_contains(seen, object)) {
+      uncoveredKind = "struct";
+      uncoveredId = i;
+    }
+  }
+  for (uint32_t i = 0; uncoveredKind == nullptr && i < grph->instanceCount;
+       i++) {
+    Instance *object = GraphDecoder_getInstance(prepared->decoder, i);
+    if (object == nullptr || !install_coverage_contains(seen, object)) {
+      uncoveredKind = "instance";
+      uncoveredId = i;
+    }
+  }
+  arrfree(work);
+  hmfree(seen);
+  if (uncoveredKind != nullptr) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "decoded %s graph-id %u is unreachable from semantic roots",
+        uncoveredKind, uncoveredId);
+  }
+  return true;
 }
 
 static bool install_prepare_validate_inputs(Runner *runner,
@@ -1668,6 +1915,14 @@ Runner_prepareSemanticInstall(Runner *runner, const SemanticSnapshot *snapshot,
     PreparedSemanticSnapshot_free(prepared);
     return nullptr;
   }
+  // Positive reachability closure: every decoded object must be reachable
+  // from the wired semantic roots BEFORE ownership transfers out of the
+  // decoder, so a rejection here is cleaned by the decoder bulk itself.
+  if (!install_verify_graph_object_coverage(prepared, snapshot, error)) {
+    PreparedSemanticSnapshot_free(prepared);
+    return nullptr;
+  }
+
   GraphDecoder_releaseObjects(prepared->decoder);
   prepared->objectsReleased = true;
   prepared->vm.snapshotOwnedMethodNames =
