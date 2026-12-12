@@ -1,4 +1,5 @@
 #include "snapshot/capture_semantic.h"
+#include "snapshot/graph.h"
 #include "snapshot/install.h"
 #include "snapshot/spike_counted_alloc.h"
 #include "snapshot/teardown.h"
@@ -563,6 +564,260 @@ static bool probe_install_surfaces(Runner *runner,
   return true;
 }
 
+
+typedef struct {
+  int frameCount;
+  int pendingRoom;
+  ptrdiff_t instanceCount;
+  ptrdiff_t structCount;
+  Instance *firstInstance;
+  Instance *globalScope;
+} InstallLiveFingerprint;
+
+static InstallLiveFingerprint install_live_fingerprint(InstallFixture *f) {
+  InstallLiveFingerprint out;
+  out.frameCount = f->runner.frameCount;
+  out.pendingRoom = f->runner.pendingRoom;
+  out.instanceCount = arrlen(f->runner.instances);
+  out.structCount = arrlen(f->runner.structInstances);
+  out.firstInstance = out.instanceCount > 0 ? f->runner.instances[0] : nullptr;
+  out.globalScope = f->vm.globalScopeInstance;
+  return out;
+}
+
+static bool install_live_fingerprint_matches(InstallFixture *f,
+                                             const InstallLiveFingerprint *before) {
+  InstallLiveFingerprint after = install_live_fingerprint(f);
+  return after.frameCount == before->frameCount &&
+         after.pendingRoom == before->pendingRoom &&
+         after.instanceCount == before->instanceCount &&
+         after.structCount == before->structCount &&
+         after.firstInstance == before->firstInstance &&
+         after.globalScope == before->globalScope;
+}
+
+/* Every preflight negative must fail inside prepare, before teardown/commit.
+ * The counted-allocator bytes and blocks therefore return exactly to baseline,
+ * and the live world is byte-for-byte untouched at the fingerprint level. */
+static bool expect_prepare_reject(InstallFixture *f,
+                                  const SemanticSnapshot *variant,
+                                  const char *label, const char *messageNeedle) {
+  CaptureInstancesError error = {0};
+  InstallLiveFingerprint before = install_live_fingerprint(f);
+  int64_t beforeBytes = spike_counted_live_bytes();
+  int64_t beforeBlocks = spike_counted_live_blocks();
+  struct PreparedSemanticSnapshot *prepared =
+      Runner_prepareSemanticInstall(&f->runner, variant, nullptr, &error);
+  if (prepared != nullptr) {
+    PreparedSemanticSnapshot_free(prepared);
+    CHECK(false, "%s: prepare unexpectedly succeeded", label);
+  }
+  CHECK(error.code != CAPTURE_INSTANCES_ERROR_NONE,
+        "%s: rejection carried no error code", label);
+  CHECK(error.message[0] != '\0', "%s: rejection carried no named error", label);
+  if (messageNeedle != nullptr) {
+    CHECK(strstr(error.message, messageNeedle) != nullptr,
+          "%s: error '%s' lacks expected substring '%s'", label, error.message,
+          messageNeedle);
+  }
+  CHECK(spike_counted_live_bytes() == beforeBytes,
+        "%s: failed prepare byte delta %lld", label,
+        (long long)(spike_counted_live_bytes() - beforeBytes));
+  CHECK(spike_counted_live_blocks() == beforeBlocks,
+        "%s: failed prepare block delta %lld", label,
+        (long long)(spike_counted_live_blocks() - beforeBlocks));
+  CHECK(install_live_fingerprint_matches(f, &before),
+        "%s: failed prepare mutated the live world", label);
+  return true;
+}
+
+static bool make_encoded_grph_variant(const SemanticSnapshot *snapshot,
+                                      VssnapWireWriter *writer,
+                                      SemanticSnapshot *outVariant) {
+  if (writer->error)
+    return false;
+  *outVariant = *snapshot;
+  outVariant->grphBytes = writer->bytes;
+  outVariant->grphLen = writer->len;
+  return true;
+}
+
+typedef enum {
+  INSTALL_GRPH_EDIT_OBJECT_INDEX,
+  INSTALL_GRPH_EDIT_CONSTRUCTOR_CODE_INDEX,
+  INSTALL_GRPH_EDIT_INSTANCE_ID
+} InstallGrphInstanceEditKind;
+
+static bool make_grph_instance_edit_variant(const SemanticSnapshot *snapshot,
+                                            uint32_t graphIndex,
+                                            InstallGrphInstanceEditKind kind,
+                                            int64_t value,
+                                            SemanticSnapshot *outVariant) {
+  if (graphIndex >= snapshot->grph->instanceCount)
+    return false;
+  VssnapWireInstance *wire = &snapshot->grph->instances[graphIndex];
+  int32_t oldI32 = 0;
+  uint32_t oldU32 = 0;
+  switch (kind) {
+  case INSTALL_GRPH_EDIT_OBJECT_INDEX:
+    oldI32 = wire->objectIndex;
+    wire->objectIndex = (int32_t)value;
+    break;
+  case INSTALL_GRPH_EDIT_CONSTRUCTOR_CODE_INDEX:
+    oldI32 = wire->constructorCodeIndex;
+    wire->constructorCodeIndex = (int32_t)value;
+    break;
+  case INSTALL_GRPH_EDIT_INSTANCE_ID:
+    oldU32 = wire->instanceId;
+    wire->instanceId = (uint32_t)value;
+    break;
+  }
+
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  bool encoded = vssnap_grph_encode_wire(snapshot->grph, &writer);
+  switch (kind) {
+  case INSTALL_GRPH_EDIT_OBJECT_INDEX:
+    wire->objectIndex = oldI32;
+    break;
+  case INSTALL_GRPH_EDIT_CONSTRUCTOR_CODE_INDEX:
+    wire->constructorCodeIndex = oldI32;
+    break;
+  case INSTALL_GRPH_EDIT_INSTANCE_ID:
+    wire->instanceId = oldU32;
+    break;
+  }
+  if (!encoded) {
+    vssnap_wire_writer_free(&writer);
+    return false;
+  }
+  return make_encoded_grph_variant(snapshot, &writer, outVariant);
+}
+
+static bool make_grph_method_code_edit_variant(const SemanticSnapshot *snapshot,
+                                               int32_t codeIndex,
+                                               SemanticSnapshot *outVariant) {
+  uint32_t methodIndex = UINT32_MAX;
+  for (uint32_t i = 0; i < snapshot->grph->methodCount; i++) {
+    if (snapshot->grph->methods[i].kind == VSSNAP_WIRE_METHOD_SCRIPT) {
+      methodIndex = i;
+      break;
+    }
+  }
+  if (methodIndex == UINT32_MAX)
+    return false;
+  VssnapWireMethod *wire = &snapshot->grph->methods[methodIndex];
+  int32_t oldCodeIndex = wire->codeIndex;
+  wire->codeIndex = codeIndex;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  bool encoded = vssnap_grph_encode_wire(snapshot->grph, &writer);
+  wire->codeIndex = oldCodeIndex;
+  if (!encoded) {
+    vssnap_wire_writer_free(&writer);
+    return false;
+  }
+  return make_encoded_grph_variant(snapshot, &writer, outVariant);
+}
+
+static void write_manual_header(VssnapWireWriter *writer, uint32_t strings,
+                                uint32_t arrays, uint32_t methods,
+                                uint32_t structs, uint32_t instances) {
+  vssnap_wire_write_u32(writer, strings);
+  vssnap_wire_write_u32(writer, arrays);
+  vssnap_wire_write_u32(writer, methods);
+  vssnap_wire_write_u32(writer, structs);
+  vssnap_wire_write_u32(writer, instances);
+  vssnap_wire_write_u32(writer, 0);
+}
+
+static void write_manual_array_header(VssnapWireWriter *writer, uint8_t type,
+                                      uint8_t ownerKind, uint64_t ownerToken,
+                                      uint32_t rowCount) {
+  vssnap_wire_write_u8(writer, type);
+  vssnap_wire_write_u8(writer, ownerKind);
+  vssnap_wire_write_u64(writer, ownerToken);
+  vssnap_wire_write_u32(writer, rowCount);
+}
+
+static void write_manual_array_ref_cell(VssnapWireWriter *writer, uint8_t owns,
+                                        uint32_t refId) {
+  VssnapWireRValue value;
+  memset(&value, 0, sizeof(value));
+  value.type = RVALUE_ARRAY;
+  value.ownsReference = owns;
+  value.gmlStackType = GML_TYPE_VARIABLE;
+  value.stringIndex = VSSNAP_GRAPH_STRING_INDEX_NULL;
+  value.objectRef.kind = VSSNAP_GRAPH_REF_ARRAY;
+  value.objectRef.id = refId;
+  vssnap_wire_write_rvalue(writer, &value);
+}
+
+static bool finish_manual_grph_variant(const SemanticSnapshot *snapshot,
+                                       VssnapWireWriter *writer,
+                                       SemanticSnapshot *outVariant) {
+  if (writer->error) {
+    vssnap_wire_writer_free(writer);
+    return false;
+  }
+  return make_encoded_grph_variant(snapshot, writer, outVariant);
+}
+
+static bool make_owned_strg_variant(const SemanticSnapshot *snapshot,
+                                    SemanticSnapshot *outVariant) {
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  write_manual_header(&writer, 0, 1, 0, 0, 0);
+  write_manual_array_header(&writer, VSSNAP_WIRE_ARRAY_MODERN,
+                            VSSNAP_WIRE_ARRAY_OWNER_NULL, 0, 1);
+  vssnap_wire_write_u32(&writer, 1);
+  VssnapWireRValue value;
+  memset(&value, 0, sizeof(value));
+  value.type = RVALUE_STRING;
+  value.ownsReference = 1;
+  value.gmlStackType = GML_TYPE_STRING;
+  value.stringStorage = VSSNAP_WIRE_STRING_DATAWIN_STRG;
+  value.stringIndex = 0;
+  value.objectRef.kind = VSSNAP_GRAPH_REF_NULL;
+  value.objectRef.id = 0;
+  vssnap_wire_write_rvalue(&writer, &value);
+  return finish_manual_grph_variant(snapshot, &writer, outVariant);
+}
+
+static bool make_deep_graph_variant(const SemanticSnapshot *snapshot,
+                                    SemanticSnapshot *outVariant) {
+  const uint32_t deepCount = VSSNAP_MAX_GRAPH_DEPTH + 2;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  write_manual_header(&writer, 0, deepCount, 0, 0, 0);
+  for (uint32_t i = 0; i < deepCount; i++) {
+    write_manual_array_header(&writer, VSSNAP_WIRE_ARRAY_MODERN,
+                              VSSNAP_WIRE_ARRAY_OWNER_NULL, 0, 1);
+    vssnap_wire_write_u32(&writer, 1);
+    uint32_t target = i + 1 < deepCount ? i + 1 : 0;
+    write_manual_array_ref_cell(&writer, 1, target);
+  }
+  return finish_manual_grph_variant(snapshot, &writer, outVariant);
+}
+
+static bool make_shell_cap_variant(const SemanticSnapshot *snapshot,
+                                   SemanticSnapshot *outVariant) {
+  /* Empty modern arrays are tiny on the wire and in the layer-1 logical POD,
+   * but the layer-2 decoder reserves the per-shell object cost before any
+   * semantic validation. 175k shells crosses the 64 MiB shell-accounting cap
+   * while keeping this test's real allocation pressure small. */
+  const uint32_t shellCount = 175000;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  write_manual_header(&writer, 0, shellCount, 0, 0, 0);
+  for (uint32_t i = 0; i < shellCount; i++) {
+    write_manual_array_header(&writer, VSSNAP_WIRE_ARRAY_MODERN,
+                              VSSNAP_WIRE_ARRAY_OWNER_NULL, 0, 1);
+    vssnap_wire_write_u32(&writer, 0);
+  }
+  return finish_manual_grph_variant(snapshot, &writer, outVariant);
+}
+
 static bool assert_installed_world(InstallFixture *f) {
   Runner *runner = &f->runner;
   VMContext *vm = runner->vmContext;
@@ -755,6 +1010,222 @@ static bool assert_installed_world(InstallFixture *f) {
   return true;
 }
 
+
+static bool run_two_global_decoder_negative(InstallFixture *f,
+                                            const SemanticSnapshot *snapshot) {
+  /* INST has exactly one globalScopeInstance field, so a two-global snapshot
+   * is not representable through the semantic wire schema. The underlying
+   * decoder multiplicity fence is pinned directly on a minimal two-struct
+   * graph; the prepare-side zero-global case below covers the representable
+   * API mutation. */
+  int64_t beforeBytes = spike_counted_live_bytes();
+  int64_t beforeBlocks = spike_counted_live_blocks();
+  CHECK(snapshot->grph->structCount >= 2,
+        "two-global fixture lacks two structs");
+  VssnapWireInstance structs[2];
+  memcpy(structs, snapshot->grph->structs, sizeof(structs));
+  for (size_t i = 0; i < 2; i++) {
+    structs[i].staticParent.kind = VSSNAP_GRAPH_REF_NULL;
+    structs[i].staticParent.id = 0;
+    structs[i].selfVarCount = 0;
+    structs[i].selfVars = nullptr;
+  }
+  VssnapGrph minimal;
+  memset(&minimal, 0, sizeof(minimal));
+  minimal.structCount = 2;
+  minimal.structs = structs;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  CHECK(vssnap_grph_encode_wire(&minimal, &writer),
+        "two-global minimal GRPH encode failed");
+  uint8_t *bytes = writer.bytes;
+  size_t len = writer.len;
+
+  GraphDecoder *decoder = GraphDecoder_create(&f->vm, &f->dataWin);
+  CHECK(decoder != nullptr, "two-global decoder allocation failed");
+  bool loadOk = GraphDecoder_loadGRPH(decoder, bytes, len);
+  CHECK(loadOk, "two-global fixture GRPH load failed: %s",
+        GraphDecoder_error(decoder));
+  CHECK(GraphDecoder_noteGlobalScopeInstance(decoder, 0),
+        "first global note failed");
+  CHECK(GraphDecoder_noteGlobalScopeInstance(decoder, 1),
+        "second global note failed");
+  bool finishOk = GraphDecoder_finish(decoder);
+  const char *decoderError = GraphDecoder_error(decoder);
+  bool rejected = !finishOk && strstr(decoderError, "global-scope") != nullptr;
+  GraphDecoder_free(decoder);
+  free(bytes);
+  CHECK(rejected, "two global-scope structs were not rejected");
+  CHECK(spike_counted_live_bytes() == beforeBytes,
+        "two-global decoder byte delta %lld",
+        (long long)(spike_counted_live_bytes() - beforeBytes));
+  CHECK(spike_counted_live_blocks() == beforeBlocks,
+        "two-global decoder block delta %lld",
+        (long long)(spike_counted_live_blocks() - beforeBlocks));
+  return true;
+}
+
+static bool run_negative_preflight_matrix(InstallFixture *f,
+                                          const SemanticSnapshot *snapshot) {
+  CHECK(snapshot->inst->instanceCount == 4,
+        "negative matrix fixture live ref count %u != 4",
+        snapshot->inst->instanceCount);
+  CHECK(snapshot->room->savedRoomCount == 1,
+        "negative matrix fixture saved room count %u != 1",
+        snapshot->room->savedRoomCount);
+  CHECK(run_two_global_decoder_negative(f, snapshot),
+        "two-global decoder negative failed");
+
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapInst instCopy = *snapshot->inst;
+    instCopy.frameCount++;
+    variant.inst = &instCopy;
+    if (!expect_prepare_reject(f, &variant, "frameCount mismatch",
+                               "does not match META captureFrame"))
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapInst instCopy = *snapshot->inst;
+    VssnapGraphRef refs[4];
+    memcpy(refs, snapshot->inst->instances, sizeof(refs));
+    refs[1] = refs[0];
+    instCopy.instances = refs;
+    variant.inst = &instCopy;
+    if (!expect_prepare_reject(f, &variant, "duplicate live graph ref",
+                               "duplicate graph ref inside INST instances"))
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapInst instCopy = *snapshot->inst;
+    VssnapGraphRef refs[4];
+    memcpy(refs, snapshot->inst->instances, sizeof(refs));
+    refs[0].kind = VSSNAP_GRAPH_REF_STRUCT;
+    refs[0].id = 0;
+    instCopy.instances = refs;
+    variant.inst = &instCopy;
+    if (!expect_prepare_reject(f, &variant, "mistyped live graph ref",
+                               "dangling or mistyped"))
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapInst instCopy = *snapshot->inst;
+    instCopy.globalScopeInstance.kind = VSSNAP_GRAPH_REF_NULL;
+    instCopy.globalScopeInstance.id = 0;
+    variant.inst = &instCopy;
+    if (!expect_prepare_reject(f, &variant, "zero global scope",
+                               "globalScopeInstance is missing or mistyped"))
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant = *snapshot;
+    VssnapRoom roomCopy = *snapshot->room;
+    VssnapGraphRef aliasRef = snapshot->inst->instances[0];
+    VssnapRoomSavedState savedCopy = snapshot->room->savedRooms[0];
+    savedCopy.instances = &aliasRef;
+    savedCopy.instanceCount = 1;
+    VssnapRoomSavedState savedRooms[1] = {savedCopy};
+    roomCopy.savedRooms = savedRooms;
+    variant.room = &roomCopy;
+    if (!expect_prepare_reject(f, &variant, "cross-room aliased instance",
+                               "aliases a live INST instance"))
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_grph_method_code_edit_variant(
+              snapshot, (int32_t)f->dataWin.code.count, &variant),
+          "failed to encode OOB method codeIndex variant");
+    bool ok = expect_prepare_reject(f, &variant, "OOB method codeIndex",
+                                    "outside donor CODE");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_grph_instance_edit_variant(
+              snapshot, 0, INSTALL_GRPH_EDIT_OBJECT_INDEX,
+              f->dataWin.objt.count, &variant),
+          "failed to encode OOB objectIndex variant");
+    bool ok = expect_prepare_reject(f, &variant, "OOB objectIndex",
+                                    "outside donor OBJT");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_grph_instance_edit_variant(
+              snapshot, 0, INSTALL_GRPH_EDIT_CONSTRUCTOR_CODE_INDEX,
+              f->dataWin.code.count, &variant),
+          "failed to encode OOB constructorCodeIndex variant");
+    bool ok = expect_prepare_reject(f, &variant, "OOB constructorCodeIndex",
+                                    "constructorCodeIndex");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_grph_instance_edit_variant(
+              snapshot, 0, INSTALL_GRPH_EDIT_INSTANCE_ID,
+              snapshot->grph->instances[1].instanceId, &variant),
+          "failed to encode duplicate numeric instanceId variant");
+    bool ok = expect_prepare_reject(f, &variant, "duplicate numeric instanceId",
+                                    "duplicate numeric instanceId");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_owned_strg_variant(snapshot, &variant),
+          "failed to build owned DATAWIN_STRG variant");
+    bool ok = expect_prepare_reject(f, &variant, "owned DATAWIN_STRG",
+                                    "owned DATAWIN_STRG");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_shell_cap_variant(snapshot, &variant),
+          "failed to build shell cap-edge variant");
+    bool ok = expect_prepare_reject(f, &variant, "shell allocation cap-edge",
+                                    "memory");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  {
+    SemanticSnapshot variant;
+    CHECK(make_deep_graph_variant(snapshot, &variant),
+          "failed to build encode-depth variant");
+    bool ok = expect_prepare_reject(f, &variant, "encode-depth negative",
+                                    "depth");
+    free(variant.grphBytes);
+    if (!ok)
+      return false;
+  }
+
+  return true;
+}
+
 static bool semantic_lifecycle_once(InstallFixture *f,
                                     const SemanticSnapshot *snapshot,
                                     InstallProbe *probe) {
@@ -821,8 +1292,13 @@ int main(void) {
              captureError.message[0] != '\0' ? captureError.message
                                              : capture_semantic_last_error());
 
+  if (!run_negative_preflight_matrix(&fixture, snapshot)) {
+    SemanticSnapshot_free(snapshot);
+    return 1;
+  }
+
   InstallProbe probe = {0};
-  const int iterations = 200;
+  const int iterations = 1000;
   int64_t baselineBytes = -1;
   int64_t baselineBlocks = -1;
   for (int i = 0; i < iterations; i++) {

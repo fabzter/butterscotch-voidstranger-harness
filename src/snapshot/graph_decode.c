@@ -288,6 +288,9 @@ static bool dec_allocate_shells(GraphDecoder *dec) {
     method->refCount = 0;
     method->codeIndex = wire->codeIndex;
     method->boundInstanceId = wire->boundInstanceId;
+    // Register the shell before validation so every donor-bounds/builtin
+    // failure path is cleaned by GraphDecoder_free.
+    dec->methods[i].object = method;
     if (wire->kind == VSSNAP_WIRE_METHOD_SCRIPT &&
         dec->dataWin->code.count != 0 &&
         (wire->codeIndex < 0 ||
@@ -319,7 +322,6 @@ static bool dec_allocate_shells(GraphDecoder *dec) {
       method->unresolvedName = copy; // decoder arena; never freed by GMLMethod
       method->codeIndex = -1;
     }
-    dec->methods[i].object = method;
   }
 
   for (uint32_t i = 0; i < grph->structCount; i++) {
@@ -820,13 +822,15 @@ bool GraphDecoder_loadGRPH(GraphDecoder *dec, const uint8_t *bytes,
                "invalid loadGRPH argument or GRPH already loaded");
     return false;
   }
-  if (!vssnap_grph_decode_wire(bytes, len, &dec->grph)) {
+  const char *wireReason = nullptr;
+  if (!vssnap_grph_decode_wire_ex(bytes, len, &dec->grph, &wireReason)) {
     GraphErrorCode code =
         vssnap_last_error() == VSSNAP_ERROR_GRAPH_RESOURCE_LIMIT
             ? GRAPH_ERROR_RESOURCE_LIMIT
             : GRAPH_ERROR_MALFORMED_GRPH;
     return dec_fail(dec, code, "layer-1 GRPH decode failed: %s",
-                    vssnap_last_diagnostic());
+                    wireReason != nullptr ? wireReason
+                                          : vssnap_last_diagnostic());
   }
   if (!dec_allocate_shells(dec))
     return false;

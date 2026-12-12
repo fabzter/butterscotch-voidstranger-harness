@@ -723,18 +723,27 @@ bool vssnap_grph_encode_wire(const VssnapGrph* grph, VssnapWireWriter* writer) {
 
 void vssnap_grph_free(VssnapGrph* grph) {
     if (!grph) return;
-    for (uint32_t i = 0; i < grph->stringCount; i++) free(grph->strings[i].bytes);
+    /* Decode failure cleanup uses this on partially initialized logical
+     * graphs. A table pointer can legitimately be null while its count is
+     * nonzero when the resource fence fires before table allocation. */
+    if (grph->strings != NULL)
+        for (uint32_t i = 0; i < grph->stringCount; i++) free(grph->strings[i].bytes);
     free(grph->strings);
-    for (uint32_t i = 0; i < grph->arrayCount; i++) {
-        free(grph->arrays[i].rowLengths);
-        free(grph->arrays[i].cells);
+    if (grph->arrays != NULL) {
+        for (uint32_t i = 0; i < grph->arrayCount; i++) {
+            free(grph->arrays[i].rowLengths);
+            free(grph->arrays[i].cells);
+        }
     }
     free(grph->arrays);
-    for (uint32_t i = 0; i < grph->methodCount; i++) free(grph->methods[i].name);
+    if (grph->methods != NULL)
+        for (uint32_t i = 0; i < grph->methodCount; i++) free(grph->methods[i].name);
     free(grph->methods);
-    for (uint32_t i = 0; i < grph->structCount; i++) free(grph->structs[i].selfVars);
+    if (grph->structs != NULL)
+        for (uint32_t i = 0; i < grph->structCount; i++) free(grph->structs[i].selfVars);
     free(grph->structs);
-    for (uint32_t i = 0; i < grph->instanceCount; i++) free(grph->instances[i].selfVars);
+    if (grph->instances != NULL)
+        for (uint32_t i = 0; i < grph->instanceCount; i++) free(grph->instances[i].selfVars);
     free(grph->instances);
     free(grph);
 }
