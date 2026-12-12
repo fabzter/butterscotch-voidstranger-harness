@@ -2428,7 +2428,7 @@ static void apply_mutation(CompletenessFixture* f, MutationId id) {
         /* Non-finite camera transform: capture must hard-fail at the ROOM wire
          * validation boundary (invariant-locked row, no byte delta possible). */
         case MUT_ROOM_CAMERA_VIEWX_NONFINITE: r->defaultCameras[0].viewX = (float) NAN; break;
-        case MUT_GRPH_INSTANCE_ID: f->liveA->instanceId++; break;
+        case MUT_GRPH_INSTANCE_ID: f->liveA->instanceId += 1000; break;
         case MUT_GRPH_OBJECT_INDEX: f->liveB->objectIndex++; break;
         case MUT_GRPH_ROOM_INDEX: f->liveA->roomIndex++; break;
         case MUT_GRPH_X: f->liveA->x += 1.0f; break;
