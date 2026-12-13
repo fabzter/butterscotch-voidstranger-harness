@@ -974,7 +974,19 @@ static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
         options.lazyLoadAudio = audio->dw->lazyLoadAudio;
         if (audio->dw->mappedFile)
             options.loadType = DATAWINLOADTYPE_MAP_FILE;
-        DataWin *audioGroup = DataWin_parse(((MaAudioSystem*)audio)->fileSystem->vtable->resolvePath(((MaAudioSystem*)audio)->fileSystem, buf), options);
+        char* resolvedGroupPath = ((MaAudioSystem*)audio)->fileSystem->vtable->resolvePath(((MaAudioSystem*)audio)->fileSystem, buf);
+        if (resolvedGroupPath == nullptr) {
+            // Resolution refused the path outright (containment violation);
+            // the group cannot load, so keep the group list consistent with
+            // the not-found path above by leaving it absent.
+            logWarn("Audio: path resolution refused audio group file '%s'\n", buf);
+            free(buf);
+            return;
+        }
+        // NOTE: resolvedGroupPath ownership transfers into the parser (lazy
+        // audio loading retains it); it is deliberately not freed here, same
+        // as the pre-guard code.
+        DataWin *audioGroup = DataWin_parse(resolvedGroupPath, options);
         arrput(audio->audioGroups, audioGroup);
         free(buf);
     } else {

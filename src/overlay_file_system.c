@@ -1,12 +1,12 @@
 #include "overlay_file_system.h"
-#include "utils.h"
 #include "stb_ds.h"
+#include "utils.h"
 
 #include "stdio_compat.h"
-#include <stdlib.h>
 #include "string_compat.h"
-#include <sys/stat.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -14,8 +14,8 @@
 #define overlayMkdir(path) _mkdir(path)
 #define overlayRmdir(path) _rmdir(path)
 #else
-#include <unistd.h>
 #include <dirent.h>
+#include <unistd.h>
 #define overlayMkdir(path) mkdir((path), 0777)
 #define overlayRmdir(path) rmdir(path)
 #endif
@@ -26,445 +26,748 @@
 
 // ===[ Helpers ]===
 
-// Replaces all backslashes (\) with forward slashes (/) in a path string. (dealing with windows paths)
-static inline char* normalizePath(const char* path) {
-    if (path == nullptr) return nullptr;
-    char* normalized = safeStrdup(path);
-    for (int i = 0; normalized[i] != '\0'; i++) {
-        if (normalized[i] == '\\') {
-            normalized[i] = '/';
-        }
+// Replaces all backslashes (\) with forward slashes (/) in a path string.
+// (dealing with windows paths)
+static inline char *normalizePath(const char *path) {
+  if (path == nullptr)
+    return nullptr;
+  char *normalized = safeStrdup(path);
+  for (int i = 0; normalized[i] != '\0'; i++) {
+    if (normalized[i] == '\\') {
+      normalized[i] = '/';
     }
-    // Canonicalize redundant leading "./" segments away (a lone "." becomes the empty root).
-    // Include-file declarations and game-supplied paths must agree on one canonical
-    // relative form or hermetic parent-directory matching misfires.
-    while (normalized[0] == '.' && (normalized[1] == '/' || normalized[1] == '\0')) {
-        size_t skip = normalized[1] == '/' ? 2 : 1;
-        memmove(normalized, normalized + skip, strlen(normalized) - skip + 1);
-    }
-    return normalized;
+  }
+  // Canonicalize redundant leading "./" segments away (a lone "." becomes the
+  // empty root). Include-file declarations and game-supplied paths must agree
+  // on one canonical relative form or hermetic parent-directory matching
+  // misfires.
+  while (normalized[0] == '.' &&
+         (normalized[1] == '/' || normalized[1] == '\0')) {
+    size_t skip = normalized[1] == '/' ? 2 : 1;
+    memmove(normalized, normalized + skip, strlen(normalized) - skip + 1);
+  }
+  return normalized;
 }
 
-static bool isAbsolute(const char* path) {
-    return path != nullptr && path[0] == '/';
-}
-
-// Joins basePath (assumed to end with '/') with a relative path. Absolute inputs pass through as-is.
-// Returns a heap-allocated string the caller must free.
-static char* joinPath(const char* basePath, const char* normalizedPath) {
-    if (isAbsolute(normalizedPath)) {
-        // Absolute paths are passed through verbatim.
-        return safeStrdup(normalizedPath);
+// Lexically canonicalizes a normalized (slash-unified) RELATIVE path:
+// collapses duplicate slashes and "." segments and resolves interior ".."
+// pairs. Returns nullptr when the path would escape its root (a ".." with no
+// preceding component to pop). The result never contains leading/trailing
+// slashes, duplicate separators, or any "." / ".." component, so a joined
+// root + canonical path is CONTAINED in that root structurally - string
+// concatenation can no longer smuggle traversal into either the save area or
+// the bundle probe.
+static char *canonicalizeRelativePath(const char *normalized) {
+  if (normalized == nullptr)
+    return nullptr;
+  // Components are written back into the same buffer with a write cursor
+  // that never overtakes the read cursor, so this is a safe in-place pass.
+  char *result = safeStrdup(normalized);
+  size_t componentOffsets[64];
+  size_t depth = 0;
+  size_t writeLen = 0;
+  bool escape = false;
+  const char *cursor = result;
+  // Iterate over the ORIGINAL string, not the mutated output.
+  char *copy = safeStrdup(normalized);
+  cursor = copy;
+  while (*cursor != '\0' && !escape) {
+    while (*cursor == '/')
+      cursor++;
+    if (*cursor == '\0')
+      break;
+    const char *start = cursor;
+    while (*cursor != '\0' && *cursor != '/')
+      cursor++;
+    size_t len = (size_t)(cursor - start);
+    if (len == 1 && start[0] == '.')
+      continue;
+    if (len == 2 && start[0] == '.' && start[1] == '.') {
+      if (depth == 0) {
+        escape = true;
+        break;
+      }
+      depth--;
+      // Rewind the write cursor to the START of the popped component, which
+      // is exactly where it began; everything past it was the component
+      // itself.
+      writeLen = componentOffsets[depth];
+      continue;
     }
-    size_t baseLen = strlen(basePath);
-    size_t relLen = strlen(normalizedPath);
-    char* full = (char *)safeMalloc(baseLen + relLen + 1);
-    memcpy(full, basePath, baseLen);
-    memcpy(full + baseLen, normalizedPath, relLen);
-    full[baseLen + relLen] = '\0';
-    return full;
+    if (depth >= 64) {
+      // Absurdly deep paths are not legitimate game asset paths; refuse
+      // them rather than silently truncating containment accounting.
+      escape = true;
+      break;
+    }
+    if (writeLen != 0 && result[writeLen - 1] != '/')
+      result[writeLen++] = '/';
+    componentOffsets[depth] = writeLen;
+    memmove(result + writeLen, start, len);
+    writeLen += len;
+    depth++;
+  }
+  free(copy);
+  if (escape) {
+    free(result);
+    return nullptr;
+  }
+  result[writeLen] = '\0';
+  return result;
 }
 
-static bool pathExists(const char* fullPath) {
+// Save-side symlink containment. The save area is a harness- or user-controlled
+// mutable-state root that never legitimately contains symlinks, while the
+// bundle side deliberately MAY (verified-donor staging symlinks the pinned
+// payload into per-run directories). Therefore: any SYMLINK component at or
+// below the save root refuses the operation - reads treat the target as
+// nonexistent, writes/deletes/renames fail - regardless of where the link
+// points. Components above the root are trusted because the root itself is
+// configuration, not attacker-controlled content. Windows has no portable
+// lstat; there the check degrades to lexical containment only.
+static bool saveSideSymlinkEscape(const char *saveRootWithSlash,
+                                  const char *joinedPath) {
+#ifdef _WIN32
+  (void)saveRootWithSlash;
+  (void)joinedPath;
+  return false;
+#else
+  size_t rootLen = strlen(saveRootWithSlash);
+  if (strncmp(joinedPath, saveRootWithSlash, rootLen) != 0)
+    return false;
+  // lstat every existing component below the root. The first missing
+  // component ends the walk: nothing beyond it can exist either.
+  char probe[1024];
+  size_t joinedLen = strlen(joinedPath);
+  if (joinedLen >= sizeof(probe))
+    return true;
+  memcpy(probe, joinedPath, joinedLen + 1);
+  for (size_t i = rootLen; i <= joinedLen; i++) {
+    if (probe[i] != '/' && probe[i] != '\0')
+      continue;
+    char saved = probe[i];
+    probe[i] = '\0';
     struct stat st;
-    return stat(fullPath, &st) == 0;
+    if (lstat(probe, &st) != 0) {
+      probe[i] = saved;
+      break;
+    }
+    if (S_ISLNK(st.st_mode)) {
+      probe[i] = saved;
+      return true;
+    }
+    probe[i] = saved;
+  }
+  return false;
+#endif
 }
 
-// Returns true when the normalized relative path may fall back to the bundle copy on reads.
-// In legacy mode every relative path may; in hermetic mode only declared Included Files may.
-static bool overlayBundleFallbackAllowed(OverlayFileSystem* ofs, const char* normalized) {
-    if (!ofs->hermeticSaveReads) return true;
-    return shgeti(ofs->bundleIncludeFiles, (char*) normalized) >= 0;
+static bool isAbsolute(const char *path) {
+  return path != nullptr && path[0] == '/';
 }
 
-// Returns a heap-allocated full path for reads. Absolute inputs pass through as-is.
-// For relative inputs, savePath wins if the file exists there, else bundlePath.
-static char* resolveForRead(OverlayFileSystem* ofs, const char* relativePath) {
-    char* normalized = normalizePath(relativePath);
-    if (isAbsolute(normalized)) return normalized;
+// Joins basePath (assumed to end with '/') with a relative path. Absolute
+// inputs pass through as-is. Returns a heap-allocated string the caller must
+// free.
+static char *joinPath(const char *basePath, const char *normalizedPath) {
+  if (isAbsolute(normalizedPath)) {
+    // Absolute paths are passed through verbatim.
+    return safeStrdup(normalizedPath);
+  }
+  size_t baseLen = strlen(basePath);
+  size_t relLen = strlen(normalizedPath);
+  char *full = (char *)safeMalloc(baseLen + relLen + 1);
+  memcpy(full, basePath, baseLen);
+  memcpy(full + baseLen, normalizedPath, relLen);
+  full[baseLen + relLen] = '\0';
+  return full;
+}
 
-    // Check if the path is already resolved
-    if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0) return normalized;
-    if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0) return normalized;
+static bool pathExists(const char *fullPath) {
+  struct stat st;
+  return stat(fullPath, &st) == 0;
+}
 
-    char* saveFull = joinPath(ofs->savePath, normalized);
-    if (pathExists(saveFull)) {
-        free(normalized);
-        return saveFull;
-    }
+// Returns true when the normalized relative path may fall back to the bundle
+// copy on reads. In legacy mode every relative path may; in hermetic mode only
+// declared Included Files may.
+static bool overlayBundleFallbackAllowed(OverlayFileSystem *ofs,
+                                         const char *normalized) {
+  if (!ofs->hermeticSaveReads)
+    return true;
+  return shgeti(ofs->bundleIncludeFiles, (char *)normalized) >= 0;
+}
 
-    if (!overlayBundleFallbackAllowed(ofs, normalized)) {
-        // The bundle copy, when one exists, is being actively hidden. That is either
-        // a loose mutable-state contaminant (the P1a incident class) or a legitimate
-        // shipped file the launcher failed to declare with --bundle-include-file.
-        // Warn once per path so both classes are observable without spamming
-        // per-frame probes.
-        char* bundleProbe = joinPath(ofs->bundlePath, normalized);
-        bool bundleHasCopy = pathExists(bundleProbe);
-        free(bundleProbe);
-        if (bundleHasCopy && shgeti(ofs->hermeticWarnedPaths, (char*) normalized) < 0) {
-            logWarn("hermetic save-area reads: hiding bundle file '%s' (not declared via "
-                    "--bundle-include-file; the save folder is the exclusive read area)\n",
-                    normalized);
-            shput(ofs->hermeticWarnedPaths, normalized, true);
-        }
-        free(normalized);
-        return saveFull;
-    }
+// Returns a heap-allocated full path for reads, or nullptr when the relative
+// input is rejected (escaping root traversal). Absolute inputs pass through
+// as-is. For relative inputs, savePath wins if the file exists there, else
+// bundlePath. A symlinked save-side copy is treated as nonexistent: the save
+// area never legitimately contains symlinks, so one can only be a containment
+// escape attempt. Bundle-side symlinks are deliberately followed because
+// verified-donor staging symlinks the pinned payload into per-run dirs.
+static char *resolveForRead(OverlayFileSystem *ofs, const char *relativePath) {
+  char *normalized = normalizePath(relativePath);
+  if (normalized == nullptr)
+    return nullptr;
+  if (isAbsolute(normalized))
+    return normalized;
 
+  // Check if the path is already resolved
+  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
+    return normalized;
+  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
+    return normalized;
+
+  char *canonical = canonicalizeRelativePath(normalized);
+  free(normalized);
+  if (canonical == nullptr)
+    return nullptr;
+
+  char *saveFull = joinPath(ofs->savePath, canonical);
+  if (saveSideSymlinkEscape(ofs->savePath, saveFull)) {
+    // A symlink anywhere inside the save area is a containment violation:
+    // refuse the read outright rather than returning a path fopen would
+    // happily follow outside the sandbox.
     free(saveFull);
-    char* bundleFull = joinPath(ofs->bundlePath, normalized);
-    free(normalized);
-    return bundleFull;
-}
+    free(canonical);
+    return nullptr;
+  }
+  if (pathExists(saveFull)) {
+    free(canonical);
+    return saveFull;
+  }
 
-// Returns a heap-allocated full path for writes. Absolute inputs pass through as-is.
-// For relative inputs, it will always be the save path.
-static char* resolveForWrite(OverlayFileSystem* ofs, const char* relativePath) {
-    char* normalized = normalizePath(relativePath);
-    if (isAbsolute(normalized)) return normalized;
-
-    // Check if the path is already resolved
-    if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0) return normalized;
-    if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0) return normalized;
-
-    char* full = joinPath(ofs->savePath, normalized);
-    free(normalized);
-    return full;
-}
-
-// mkdir -p for the parent directory of fullPath. Used so writes to nested save paths work without the caller having to pre-create the directory tree.
-static void ensureParentDir(const char* fullPath) {
-    char buf[1024];
-    size_t len = strlen(fullPath);
-    if (len >= sizeof(buf)) return;
-    memcpy(buf, fullPath, len + 1);
-    char* lastSlash = strrchr(buf, '/');
-    if (lastSlash == nullptr || lastSlash == buf) return;
-    *lastSlash = '\0';
-    // Walk forward, creating each component.
-    for (size_t i = 1; len > i; i++) {
-        if (buf[i] == '/') {
-            buf[i] = '\0';
-            overlayMkdir(buf);
-            buf[i] = '/';
-        }
+  if (!overlayBundleFallbackAllowed(ofs, canonical)) {
+    // The bundle copy, when one exists, is being actively hidden. That is
+    // either a loose mutable-state contaminant (the P1a incident class) or a
+    // legitimate shipped file the launcher failed to declare with
+    // --bundle-include-file. Warn once per path so both classes are observable
+    // without spamming per-frame probes.
+    char *bundleProbe = joinPath(ofs->bundlePath, canonical);
+    bool bundleHasCopy = pathExists(bundleProbe);
+    free(bundleProbe);
+    if (bundleHasCopy &&
+        shgeti(ofs->hermeticWarnedPaths, (char *)canonical) < 0) {
+      logWarn(
+          "hermetic save-area reads: hiding bundle file '%s' (not declared via "
+          "--bundle-include-file; the save folder is the exclusive read "
+          "area)\n",
+          canonical);
+      shput(ofs->hermeticWarnedPaths, canonical, true);
     }
-    overlayMkdir(buf);
+    free(canonical);
+    return saveFull;
+  }
+
+  free(saveFull);
+  char *bundleFull = joinPath(ofs->bundlePath, canonical);
+  free(canonical);
+  return bundleFull;
+}
+
+// Returns a heap-allocated full path for writes, or nullptr when the write is
+// rejected: escaping root traversal, or any symlink component at or below the
+// save root (a symlinked save directory would otherwise redirect the write
+// outside the sandbox). Absolute inputs pass through as-is.
+static char *resolveForWrite(OverlayFileSystem *ofs, const char *relativePath) {
+  char *normalized = normalizePath(relativePath);
+  if (normalized == nullptr)
+    return nullptr;
+  if (isAbsolute(normalized))
+    return normalized;
+
+  // Check if the path is already resolved
+  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
+    return normalized;
+  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
+    return normalized;
+
+  char *canonical = canonicalizeRelativePath(normalized);
+  free(normalized);
+  if (canonical == nullptr)
+    return nullptr;
+
+  char *full = joinPath(ofs->savePath, canonical);
+  free(canonical);
+  if (saveSideSymlinkEscape(ofs->savePath, full)) {
+    logWarn("save-area write refused: '%s' crosses a symlink inside the save "
+            "area, which never legitimately contains symlinks\n",
+            full);
+    free(full);
+    return nullptr;
+  }
+  return full;
+}
+
+// mkdir -p for the parent directory of fullPath. Used so writes to nested save
+// paths work without the caller having to pre-create the directory tree.
+static void ensureParentDir(const char *fullPath) {
+  char buf[1024];
+  size_t len = strlen(fullPath);
+  if (len >= sizeof(buf))
+    return;
+  memcpy(buf, fullPath, len + 1);
+  char *lastSlash = strrchr(buf, '/');
+  if (lastSlash == nullptr || lastSlash == buf)
+    return;
+  *lastSlash = '\0';
+  // Walk forward, creating each component.
+  for (size_t i = 1; len > i; i++) {
+    if (buf[i] == '/') {
+      buf[i] = '\0';
+      overlayMkdir(buf);
+      buf[i] = '/';
+    }
+  }
+  overlayMkdir(buf);
 }
 
 // ===[ Vtable Implementations ]===
 
-// Resolves a path in the "working_directory" convention (That is, it uses the bundle folder when resolving)
-static char* overlayResolvePath(FileSystem* fs, const char* relativePath) {
-    OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
-    char* normalized = normalizePath(relativePath);
-    if (isAbsolute(normalized)) return normalized;
+// Resolves a path in the "working_directory" convention (That is, it uses the
+// bundle folder when resolving)
+static char *overlayResolvePath(FileSystem *fs, const char *relativePath) {
+  OverlayFileSystem *ofs = (OverlayFileSystem *)fs;
+  char *normalized = normalizePath(relativePath);
+  if (normalized == nullptr)
+    return nullptr;
+  if (isAbsolute(normalized))
+    return normalized;
 
-    // Check if the path is already resolved
-    if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0) return normalized;
-    if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0) return normalized;
+  // Check if the path is already resolved
+  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
+    return normalized;
+  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
+    return normalized;
 
-    char* full = joinPath(ofs->bundlePath, normalized);
-    free(normalized);
+  char *canonical = canonicalizeRelativePath(normalized);
+  free(normalized);
+  if (canonical == nullptr)
+    return nullptr;
+
+  if (!ofs->hermeticSaveReads) {
+    char *full = joinPath(ofs->bundlePath, canonical);
+    free(canonical);
     return full;
+  }
+
+  // Hermetic mode: resolvePath is a READ side channel - consumers open the
+  // returned path directly (video decoder, audio streams, audio groups), so
+  // the positive-list invariant must be enforced here exactly as in
+  // resolveForRead: save area when a copy exists there, bundle only for
+  // declared Included Files, and a nonexistent save-side path otherwise.
+  // (working_directory, the empty path, resolves to the save root in hermetic
+  // mode; that is the sandboxed-run GameMaker convention and keeps later
+  // string-concatenated reads inside the overlay.)
+  char *saveFull = joinPath(ofs->savePath, canonical);
+  if (saveSideSymlinkEscape(ofs->savePath, saveFull)) {
+    free(saveFull);
+    free(canonical);
+    return nullptr;
+  }
+  if (pathExists(saveFull)) {
+    free(canonical);
+    return saveFull;
+  }
+  if (overlayBundleFallbackAllowed(ofs, canonical)) {
+    free(saveFull);
+    char *bundleFull = joinPath(ofs->bundlePath, canonical);
+    free(canonical);
+    return bundleFull;
+  }
+  free(canonical);
+  return saveFull;
 }
 
-static bool overlayFileExists(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
-    bool exists = pathExists(fullPath);
-    free(fullPath);
-    return exists;
+static bool overlayFileExists(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForRead((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  bool exists = pathExists(fullPath);
+  free(fullPath);
+  return exists;
 }
 
-static char* overlayReadFileText(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
-    FILE* f = fopen(fullPath, "rb");
-    free(fullPath);
-    if (f == nullptr) return nullptr;
+static char *overlayReadFileText(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForRead((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return nullptr;
+  FILE *f = fopen(fullPath, "rb");
+  free(fullPath);
+  if (f == nullptr)
+    return nullptr;
 
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    if (size < 0 || size > 100 * 1024 * 1024) {
-        fclose(f);
-        return nullptr;
-    }
-    fseek(f, 0, SEEK_SET);
-
-    char* content = (char *)safeMalloc((size_t) size + 1);
-    size_t bytesRead = fread(content, 1, (size_t) size, f);
-    content[bytesRead] = '\0';
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  if (size < 0 || size > 100 * 1024 * 1024) {
     fclose(f);
-    return content;
+    return nullptr;
+  }
+  fseek(f, 0, SEEK_SET);
+
+  char *content = (char *)safeMalloc((size_t)size + 1);
+  size_t bytesRead = fread(content, 1, (size_t)size, f);
+  content[bytesRead] = '\0';
+  fclose(f);
+  return content;
 }
 
-static bool overlayWriteFileText(FileSystem* fs, const char* relativePath, const char* contents) {
-    char* fullPath = resolveForWrite((OverlayFileSystem*) fs, relativePath);
-    ensureParentDir(fullPath);
-    FILE* f = fopen(fullPath, "wb");
-    free(fullPath);
-    if (f == nullptr) return false;
+static bool overlayWriteFileText(FileSystem *fs, const char *relativePath,
+                                 const char *contents) {
+  char *fullPath = resolveForWrite((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  ensureParentDir(fullPath);
+  FILE *f = fopen(fullPath, "wb");
+  free(fullPath);
+  if (f == nullptr)
+    return false;
 
-    size_t len = strlen(contents);
-    size_t written = fwrite(contents, 1, len, f);
-    fclose(f);
-    return written == len;
+  size_t len = strlen(contents);
+  size_t written = fwrite(contents, 1, len, f);
+  fclose(f);
+  return written == len;
 }
 
-static bool overlayDeleteFile(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForWrite((OverlayFileSystem*) fs, relativePath);
-    int result = remove(fullPath);
-    free(fullPath);
-    return result == 0;
+static bool overlayDeleteFile(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForWrite((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  int result = remove(fullPath);
+  free(fullPath);
+  return result == 0;
 }
 
-static bool overlayRenameFile(FileSystem* fs, const char* oldRelativePath, const char* newRelativePath) {
-    char* oldFullPath = resolveForWrite((OverlayFileSystem*) fs, oldRelativePath);
-    char* newFullPath = resolveForWrite((OverlayFileSystem*) fs, newRelativePath);
-    int result = rename(oldFullPath, newFullPath);
+static bool overlayRenameFile(FileSystem *fs, const char *oldRelativePath,
+                              const char *newRelativePath) {
+  char *oldFullPath = resolveForWrite((OverlayFileSystem *)fs, oldRelativePath);
+  char *newFullPath = resolveForWrite((OverlayFileSystem *)fs, newRelativePath);
+  if (oldFullPath == nullptr || newFullPath == nullptr) {
     free(oldFullPath);
     free(newFullPath);
-    return result == 0;
+    return false;
+  }
+  int result = rename(oldFullPath, newFullPath);
+  free(oldFullPath);
+  free(newFullPath);
+  return result == 0;
 }
 
-static bool overlayReadFileBinary(FileSystem* fs, const char* relativePath, uint8_t** outData, int32_t* outSize) {
-    char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
-    FILE* f = fopen(fullPath, "rb");
-    free(fullPath);
-    if (f == nullptr) return false;
+static bool overlayReadFileBinary(FileSystem *fs, const char *relativePath,
+                                  uint8_t **outData, int32_t *outSize) {
+  char *fullPath = resolveForRead((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  FILE *f = fopen(fullPath, "rb");
+  free(fullPath);
+  if (f == nullptr)
+    return false;
 
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
 
-    uint8_t* data = (uint8_t *)safeMalloc((size_t) size);
-    size_t bytesRead = fread(data, 1, (size_t) size, f);
-    fclose(f);
+  uint8_t *data = (uint8_t *)safeMalloc((size_t)size);
+  size_t bytesRead = fread(data, 1, (size_t)size, f);
+  fclose(f);
 
-    *outData = data;
-    *outSize = (int32_t) bytesRead;
-    return true;
+  *outData = data;
+  *outSize = (int32_t)bytesRead;
+  return true;
 }
 
-static bool overlayWriteFileBinary(FileSystem* fs, const char* relativePath, const uint8_t* data, int32_t size) {
-    char* fullPath = resolveForWrite((OverlayFileSystem*) fs, relativePath);
-    ensureParentDir(fullPath);
-    FILE* f = fopen(fullPath, "wb");
-    free(fullPath);
-    if (f == nullptr) return false;
+static bool overlayWriteFileBinary(FileSystem *fs, const char *relativePath,
+                                   const uint8_t *data, int32_t size) {
+  char *fullPath = resolveForWrite((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  ensureParentDir(fullPath);
+  FILE *f = fopen(fullPath, "wb");
+  free(fullPath);
+  if (f == nullptr)
+    return false;
 
-    size_t written = fwrite(data, 1, (size_t) size, f);
-    fclose(f);
-    return written == (size_t) size;
+  size_t written = fwrite(data, 1, (size_t)size, f);
+  fclose(f);
+  return written == (size_t)size;
 }
 
 // ===[ Streaming Binary I/O ]===
 // Handle wraps the FILE* plus the resolved on-disk path
 
 typedef struct {
-    FILE* fp;
-    char* fullPath; // already-resolved absolute path used at open time
+  FILE *fp;
+  char *fullPath; // already-resolved absolute path used at open time
 } OverlayBinaryHandle;
 
-static OverlayBinaryHandle* overlayBinaryHandleNew(FILE* fp, char* fullPathTaken) {
-    OverlayBinaryHandle* h = (OverlayBinaryHandle *)safeMalloc(sizeof(OverlayBinaryHandle));
-    h->fp = fp;
-    h->fullPath = fullPathTaken; // takes ownership
-    return h;
+static OverlayBinaryHandle *overlayBinaryHandleNew(FILE *fp,
+                                                   char *fullPathTaken) {
+  OverlayBinaryHandle *h =
+      (OverlayBinaryHandle *)safeMalloc(sizeof(OverlayBinaryHandle));
+  h->fp = fp;
+  h->fullPath = fullPathTaken; // takes ownership
+  return h;
 }
 
-static void* overlayBinaryOpen(FileSystem* fs, const char* relativePath, int32_t mode) {
-    OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
-    if (mode == GML_FILE_BIN_READ) {
-        char* path = resolveForRead(ofs, relativePath);
-        FILE* f = fopen(path, "rb");
-        if (f == nullptr) { free(path); return nullptr; }
-        return overlayBinaryHandleNew(f, path);
+static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
+                               int32_t mode) {
+  OverlayFileSystem *ofs = (OverlayFileSystem *)fs;
+  if (mode == GML_FILE_BIN_READ) {
+    char *path = resolveForRead(ofs, relativePath);
+    if (path == nullptr)
+      return nullptr;
+    FILE *f = fopen(path, "rb");
+    if (f == nullptr) {
+      free(path);
+      return nullptr;
     }
-    if (mode == GML_FILE_BIN_WRITE) {
-        char* path = resolveForWrite(ofs, relativePath);
-        ensureParentDir(path);
-        FILE* f = fopen(path, "wb");
-        if (f == nullptr) { free(path); return nullptr; }
-        return overlayBinaryHandleNew(f, path);
+    return overlayBinaryHandleNew(f, path);
+  }
+  if (mode == GML_FILE_BIN_WRITE) {
+    char *path = resolveForWrite(ofs, relativePath);
+    if (path == nullptr)
+      return nullptr;
+    ensureParentDir(path);
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+      free(path);
+      return nullptr;
     }
-    // GML_FILE_BIN_READWRITE: preserve existing contents
-    char* readPath = resolveForRead(ofs, relativePath);
-    FILE* f = fopen(readPath, "r+b");
-    if (f != nullptr) return overlayBinaryHandleNew(f, readPath);
-    free(readPath);
-    char* writePath = resolveForWrite(ofs, relativePath);
-    ensureParentDir(writePath);
-    f = fopen(writePath, "w+b");
-    if (f == nullptr) { free(writePath); return nullptr; }
-    return overlayBinaryHandleNew(f, writePath);
+    return overlayBinaryHandleNew(f, path);
+  }
+  // GML_FILE_BIN_READWRITE: preserve existing contents
+  char *readPath = resolveForRead(ofs, relativePath);
+  if (readPath == nullptr)
+    return nullptr;
+  FILE *f = fopen(readPath, "r+b");
+  if (f != nullptr)
+    return overlayBinaryHandleNew(f, readPath);
+  free(readPath);
+  char *writePath = resolveForWrite(ofs, relativePath);
+  if (writePath == nullptr)
+    return nullptr;
+  ensureParentDir(writePath);
+  f = fopen(writePath, "w+b");
+  if (f == nullptr) {
+    free(writePath);
+    return nullptr;
+  }
+  return overlayBinaryHandleNew(f, writePath);
 }
 
-static void overlayBinaryClose(MAYBE_UNUSED FileSystem* fs, void* handle) {
-    if (handle == nullptr) return;
-    OverlayBinaryHandle* h = (OverlayBinaryHandle*) handle;
-    if (h->fp != nullptr) fclose(h->fp);
-    free(h->fullPath);
-    free(h);
+static void overlayBinaryClose(MAYBE_UNUSED FileSystem *fs, void *handle) {
+  if (handle == nullptr)
+    return;
+  OverlayBinaryHandle *h = (OverlayBinaryHandle *)handle;
+  if (h->fp != nullptr)
+    fclose(h->fp);
+  free(h->fullPath);
+  free(h);
 }
 
-static int32_t overlayBinaryRead(MAYBE_UNUSED FileSystem* fs, void* handle, void* dst, int32_t n) {
-    if (handle == nullptr || 0 >= n) return 0;
-    return (int32_t) fread(dst, 1, (size_t) n, ((OverlayBinaryHandle*) handle)->fp);
+static int32_t overlayBinaryRead(MAYBE_UNUSED FileSystem *fs, void *handle,
+                                 void *dst, int32_t n) {
+  if (handle == nullptr || 0 >= n)
+    return 0;
+  return (int32_t)fread(dst, 1, (size_t)n, ((OverlayBinaryHandle *)handle)->fp);
 }
 
-static int32_t overlayBinaryWrite(MAYBE_UNUSED FileSystem* fs, void* handle, const void* src, int32_t n) {
-    if (handle == nullptr || 0 >= n) return 0;
-    return (int32_t) fwrite(src, 1, (size_t) n, ((OverlayBinaryHandle*) handle)->fp);
+static int32_t overlayBinaryWrite(MAYBE_UNUSED FileSystem *fs, void *handle,
+                                  const void *src, int32_t n) {
+  if (handle == nullptr || 0 >= n)
+    return 0;
+  return (int32_t)fwrite(src, 1, (size_t)n,
+                         ((OverlayBinaryHandle *)handle)->fp);
 }
 
-static int32_t overlayBinaryTell(MAYBE_UNUSED FileSystem* fs, void* handle) {
-    if (handle == nullptr) return 0;
-    return (int32_t) ftell(((OverlayBinaryHandle*) handle)->fp);
+static int32_t overlayBinaryTell(MAYBE_UNUSED FileSystem *fs, void *handle) {
+  if (handle == nullptr)
+    return 0;
+  return (int32_t)ftell(((OverlayBinaryHandle *)handle)->fp);
 }
 
-static bool overlayBinarySeek(MAYBE_UNUSED FileSystem* fs, void* handle, int32_t pos) {
-    if (handle == nullptr) return false;
-    return fseek(((OverlayBinaryHandle*) handle)->fp, pos, SEEK_SET) == 0;
+static bool overlayBinarySeek(MAYBE_UNUSED FileSystem *fs, void *handle,
+                              int32_t pos) {
+  if (handle == nullptr)
+    return false;
+  return fseek(((OverlayBinaryHandle *)handle)->fp, pos, SEEK_SET) == 0;
 }
 
-static int32_t overlayBinarySize(MAYBE_UNUSED FileSystem* fs, void* handle) {
-    if (handle == nullptr) return 0;
-    FILE* f = ((OverlayBinaryHandle*) handle)->fp;
-    long saved = ftell(f);
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, saved, SEEK_SET);
-    return (int32_t) size;
+static int32_t overlayBinarySize(MAYBE_UNUSED FileSystem *fs, void *handle) {
+  if (handle == nullptr)
+    return 0;
+  FILE *f = ((OverlayBinaryHandle *)handle)->fp;
+  long saved = ftell(f);
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, saved, SEEK_SET);
+  return (int32_t)size;
 }
 
-static void overlayBinaryRewrite(MAYBE_UNUSED FileSystem* fs, void* handle) {
-    if (handle == nullptr) return;
-    OverlayBinaryHandle* h = (OverlayBinaryHandle*) handle;
-    if (h->fp != nullptr) fclose(h->fp);
-    // "wb+" truncates the existing file (or creates it if it vanished since open) and gives back read+write
-    h->fp = fopen(h->fullPath, "wb+");
+static void overlayBinaryRewrite(MAYBE_UNUSED FileSystem *fs, void *handle) {
+  if (handle == nullptr)
+    return;
+  OverlayBinaryHandle *h = (OverlayBinaryHandle *)handle;
+  if (h->fp != nullptr)
+    fclose(h->fp);
+  // "wb+" truncates the existing file (or creates it if it vanished since open)
+  // and gives back read+write
+  h->fp = fopen(h->fullPath, "wb+");
 }
 
-static bool overlayDirectoryExists(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForRead((OverlayFileSystem*) fs, relativePath);
-    struct stat st;
-    bool exists = (stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode));
-    free(fullPath);
-    return exists;
+static bool overlayDirectoryExists(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForRead((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  struct stat st;
+  bool exists = (stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode));
+  free(fullPath);
+  return exists;
 }
 
-static bool overlayCreateDirectory(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForWrite((OverlayFileSystem*) fs, relativePath);
-    int result = overlayMkdir(fullPath);
-    free(fullPath);
-    return result == 0;
+static bool overlayCreateDirectory(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForWrite((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  int result = overlayMkdir(fullPath);
+  free(fullPath);
+  return result == 0;
 }
 
-static bool overlayDeleteDirectory(FileSystem* fs, const char* relativePath) {
-    char* fullPath = resolveForWrite((OverlayFileSystem*) fs, relativePath);
-    int result = overlayRmdir(fullPath);
-    free(fullPath);
-    return result == 0;
+static bool overlayDeleteDirectory(FileSystem *fs, const char *relativePath) {
+  char *fullPath = resolveForWrite((OverlayFileSystem *)fs, relativePath);
+  if (fullPath == nullptr)
+    return false;
+  int result = overlayRmdir(fullPath);
+  free(fullPath);
+  return result == 0;
 }
 
 // ===[ Directory Enumeration ]===
 
 // Appends an entry, deduping by name.
-static void dirListPush(FileSystemDirEntry** list, const char* name, bool isDirectory) {
-    repeat(arrlen(*list), i) {
-        if (strcmp((*list)[i].name, name) == 0) return;
-    }
-    FileSystemDirEntry entry = {0};
-    entry.name = safeStrdup(name);
-    entry.isDirectory = isDirectory;
-    arrput(*list, entry);
+static void dirListPush(FileSystemDirEntry **list, const char *name,
+                        bool isDirectory) {
+  repeat(arrlen(*list), i) {
+    if (strcmp((*list)[i].name, name) == 0)
+      return;
+  }
+  FileSystemDirEntry entry = {0};
+  entry.name = safeStrdup(name);
+  entry.isDirectory = isDirectory;
+  arrput(*list, entry);
 }
 
-// Enumerates a single on-disk directory, appending its entries to the list. Missing directories are silently skipped.
-static void listSingleDir(FileSystemDirEntry** list, const char* fullDir) {
+// Enumerates a single on-disk directory, appending its entries to the list.
+// Missing directories are silently skipped.
+static void listSingleDir(FileSystemDirEntry **list, const char *fullDir) {
 #ifdef _WIN32
-    // FindFirstFileA wants a "<dir>/*" search pattern.
-    size_t dirLen = strlen(fullDir);
-    char* search = (char *)safeMalloc(dirLen + 3);
-    memcpy(search, fullDir, dirLen);
-    search[dirLen] = '/';
-    search[dirLen + 1] = '*';
-    search[dirLen + 2] = '\0';
-    WIN32_FIND_DATAA findData;
-    HANDLE h = FindFirstFileA(search, &findData);
-    free(search);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        const char* name = findData.cFileName;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        dirListPush(list, name, isDir);
-    } while (FindNextFileA(h, &findData));
-    FindClose(h);
+  // FindFirstFileA wants a "<dir>/*" search pattern.
+  size_t dirLen = strlen(fullDir);
+  char *search = (char *)safeMalloc(dirLen + 3);
+  memcpy(search, fullDir, dirLen);
+  search[dirLen] = '/';
+  search[dirLen + 1] = '*';
+  search[dirLen + 2] = '\0';
+  WIN32_FIND_DATAA findData;
+  HANDLE h = FindFirstFileA(search, &findData);
+  free(search);
+  if (h == INVALID_HANDLE_VALUE)
+    return;
+  do {
+    const char *name = findData.cFileName;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+      continue;
+    bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    dirListPush(list, name, isDir);
+  } while (FindNextFileA(h, &findData));
+  FindClose(h);
 #else
-    DIR* dir = opendir(fullDir);
-    if (dir == nullptr) return;
-    struct dirent* ent;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        // d_type may be DT_UNKNOWN on some filesystems, so stat to be sure.
-        bool isDir = false;
-        size_t dirLen = strlen(fullDir);
-        size_t nameLen = strlen(ent->d_name);
-        char* full = (char *)safeMalloc(dirLen + nameLen + 2);
-        memcpy(full, fullDir, dirLen);
-        full[dirLen] = '/';
-        memcpy(full + dirLen + 1, ent->d_name, nameLen + 1);
-        struct stat st;
-        if (stat(full, &st) == 0) isDir = S_ISDIR(st.st_mode);
-        free(full);
-        dirListPush(list, ent->d_name, isDir);
-    }
-    closedir(dir);
+  DIR *dir = opendir(fullDir);
+  if (dir == nullptr)
+    return;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != nullptr) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+      continue;
+    // d_type may be DT_UNKNOWN on some filesystems, so stat to be sure.
+    bool isDir = false;
+    size_t dirLen = strlen(fullDir);
+    size_t nameLen = strlen(ent->d_name);
+    char *full = (char *)safeMalloc(dirLen + nameLen + 2);
+    memcpy(full, fullDir, dirLen);
+    full[dirLen] = '/';
+    memcpy(full + dirLen + 1, ent->d_name, nameLen + 1);
+    struct stat st;
+    if (stat(full, &st) == 0)
+      isDir = S_ISDIR(st.st_mode);
+    free(full);
+    dirListPush(list, ent->d_name, isDir);
+  }
+  closedir(dir);
 #endif
 }
 
-static FileSystemDirEntry* overlayListDirectory(FileSystem* fs, const char* relativeDirPath) {
-    OverlayFileSystem* ofs = (OverlayFileSystem*) fs;
-    char* normalized = normalizePath(relativeDirPath);
-    FileSystemDirEntry* list = nullptr;
-    if (isAbsolute(normalized)) {
-        listSingleDir(&list, normalized);
-    } else {
-        // Save area first so it wins on dedupe, matching the read overlay (save shadows bundle).
-        char* saveFull = joinPath(ofs->savePath, normalized);
-        listSingleDir(&list, saveFull);
-        free(saveFull);
-        if (!ofs->hermeticSaveReads) {
-            char* bundleFull = joinPath(ofs->bundlePath, normalized);
-            listSingleDir(&list, bundleFull);
-            free(bundleFull);
-        } else {
-            // Hermetic save-area reads: the bundle contributes only declared Included
-            // Files whose parent directory is exactly the directory being listed.
-            // Loose bundle entries stay invisible so mutable-state contaminants
-            // cannot be observed through enumeration either.
-            size_t dirLen = strlen(normalized);
-            while (dirLen > 0 && normalized[dirLen - 1] == '/') dirLen--;
-            repeat(shlen(ofs->bundleIncludeFiles), includeIndex) {
-                const char* includePath = ofs->bundleIncludeFiles[includeIndex].key;
-                const char* lastSlash = strrchr(includePath, '/');
-                size_t includeDirLen = lastSlash != nullptr ? (size_t)(lastSlash - includePath) : 0;
-                if (includeDirLen != dirLen) continue;
-                if (dirLen > 0 && strncmp(includePath, normalized, dirLen) != 0) continue;
-                const char* entryName = lastSlash != nullptr ? lastSlash + 1 : includePath;
-                if (*entryName == '\0') continue;
-                char* entryFull = joinPath(ofs->bundlePath, includePath);
-                struct stat st;
-                bool exists = stat(entryFull, &st) == 0;
-                free(entryFull);
-                if (exists) dirListPush(&list, entryName, S_ISDIR(st.st_mode));
-            }
-        }
-    }
-    free(normalized);
+static FileSystemDirEntry *overlayListDirectory(FileSystem *fs,
+                                                const char *relativeDirPath) {
+  OverlayFileSystem *ofs = (OverlayFileSystem *)fs;
+  char *normalizedInput = normalizePath(relativeDirPath);
+  FileSystemDirEntry *list = nullptr;
+  if (isAbsolute(normalizedInput)) {
+    listSingleDir(&list, normalizedInput);
+    free(normalizedInput);
     return list;
+  }
+  // Canonicalize lexically: an escaping traversal (listDirectory("..") and
+  // friends) yields the empty list rather than enumerating a parent root.
+  char *normalized = canonicalizeRelativePath(normalizedInput);
+  free(normalizedInput);
+  if (normalized == nullptr)
+    return nullptr;
+  {
+    // Save area first so it wins on dedupe, matching the read overlay (save
+    // shadows bundle). A symlinked save-side directory is an escape attempt
+    // and contributes nothing.
+    char *saveFull = joinPath(ofs->savePath, normalized);
+    if (!saveSideSymlinkEscape(ofs->savePath, saveFull))
+      listSingleDir(&list, saveFull);
+    free(saveFull);
+    if (!ofs->hermeticSaveReads) {
+      char *bundleFull = joinPath(ofs->bundlePath, normalized);
+      listSingleDir(&list, bundleFull);
+      free(bundleFull);
+    } else {
+      // Hermetic save-area reads: the bundle contributes only declared Included
+      // Files whose parent directory is exactly the directory being listed.
+      // Loose bundle entries stay invisible so mutable-state contaminants
+      // cannot be observed through enumeration either.
+      size_t dirLen = strlen(normalized);
+      while (dirLen > 0 && normalized[dirLen - 1] == '/')
+        dirLen--;
+      repeat(shlen(ofs->bundleIncludeFiles), includeIndex) {
+        const char *includePath = ofs->bundleIncludeFiles[includeIndex].key;
+        const char *lastSlash = strrchr(includePath, '/');
+        size_t includeDirLen =
+            lastSlash != nullptr ? (size_t)(lastSlash - includePath) : 0;
+        if (includeDirLen != dirLen)
+          continue;
+        if (dirLen > 0 && strncmp(includePath, normalized, dirLen) != 0)
+          continue;
+        const char *entryName =
+            lastSlash != nullptr ? lastSlash + 1 : includePath;
+        if (*entryName == '\0')
+          continue;
+        char *entryFull = joinPath(ofs->bundlePath, includePath);
+        struct stat st;
+        bool exists = stat(entryFull, &st) == 0;
+        free(entryFull);
+        if (exists)
+          dirListPush(&list, entryName, S_ISDIR(st.st_mode));
+      }
+    }
+  }
+  free(normalized);
+  return list;
 }
 
 // ===[ Vtable ]===
@@ -473,83 +776,115 @@ static FileSystemVtable overlayFileSystemVtable;
 
 // ===[ Lifecycle ]===
 
-// Returns a heap-allocated copy of `path` guaranteed to end with '/'. Empty input becomes "./".
-static char* withTrailingSlash(const char* path) {
-    if (path == nullptr || path[0] == '\0') return safeStrdup("./");
-    size_t len = strlen(path);
-    char last = path[len - 1];
-    if (last == '/' || last == '\\') {
-        char* out = safeStrdup(path);
-        if (last == '\\') out[len - 1] = '/';
-        return out;
-    }
-    char* out = (char *)safeMalloc(len + 2);
-    memcpy(out, path, len);
-    out[len] = '/';
-    out[len + 1] = '\0';
+// Returns a heap-allocated copy of `path` guaranteed to end with '/'. Empty
+// input becomes "./".
+static char *withTrailingSlash(const char *path) {
+  if (path == nullptr || path[0] == '\0')
+    return safeStrdup("./");
+  size_t len = strlen(path);
+  char last = path[len - 1];
+  if (last == '/' || last == '\\') {
+    char *out = safeStrdup(path);
+    if (last == '\\')
+      out[len - 1] = '/';
     return out;
+  }
+  char *out = (char *)safeMalloc(len + 2);
+  memcpy(out, path, len);
+  out[len] = '/';
+  out[len + 1] = '\0';
+  return out;
 }
 
-OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath) {
-    OverlayFileSystem* fs = (OverlayFileSystem *)safeCalloc(1, sizeof(OverlayFileSystem));
-    fs->base.vtable = &overlayFileSystemVtable;
-    overlayFileSystemVtable.resolvePath = overlayResolvePath;
-    overlayFileSystemVtable.fileExists = overlayFileExists;
-    overlayFileSystemVtable.readFileText = overlayReadFileText;
-    overlayFileSystemVtable.writeFileText = overlayWriteFileText;
-    overlayFileSystemVtable.deleteFile = overlayDeleteFile;
-    overlayFileSystemVtable.renameFile = overlayRenameFile;
-    overlayFileSystemVtable.readFileBinary = overlayReadFileBinary;
-    overlayFileSystemVtable.writeFileBinary = overlayWriteFileBinary;
-    overlayFileSystemVtable.binaryOpen = overlayBinaryOpen;
-    overlayFileSystemVtable.binaryClose = overlayBinaryClose;
-    overlayFileSystemVtable.binaryRead = overlayBinaryRead;
-    overlayFileSystemVtable.binaryWrite = overlayBinaryWrite;
-    overlayFileSystemVtable.binaryTell = overlayBinaryTell;
-    overlayFileSystemVtable.binarySeek = overlayBinarySeek;
-    overlayFileSystemVtable.binarySize = overlayBinarySize;
-    overlayFileSystemVtable.binaryRewrite = overlayBinaryRewrite;
-    overlayFileSystemVtable.directoryExists = overlayDirectoryExists;
-    overlayFileSystemVtable.createDirectory = overlayCreateDirectory;
-    overlayFileSystemVtable.deleteDirectory = overlayDeleteDirectory;
-    overlayFileSystemVtable.listDirectory = overlayListDirectory;
-    fs->bundlePath = withTrailingSlash(bundlePath);
-    fs->savePath = withTrailingSlash(savePath);
-    // stb_ds shput does not copy string keys; only strdup-mode tables do.
-    // Both hermetic tables are keyed by short-lived normalized path buffers,
-    // so they must own their keys. strdup-mode tables free their keys in
-    // shfree, keeping OverlayFileSystem_destroy sufficient.
-    sh_new_strdup(fs->bundleIncludeFiles);
-    sh_new_strdup(fs->hermeticWarnedPaths);
-    return fs;
+OverlayFileSystem *OverlayFileSystem_create(const char *bundlePath,
+                                            const char *savePath) {
+  OverlayFileSystem *fs =
+      (OverlayFileSystem *)safeCalloc(1, sizeof(OverlayFileSystem));
+  fs->base.vtable = &overlayFileSystemVtable;
+  overlayFileSystemVtable.resolvePath = overlayResolvePath;
+  overlayFileSystemVtable.fileExists = overlayFileExists;
+  overlayFileSystemVtable.readFileText = overlayReadFileText;
+  overlayFileSystemVtable.writeFileText = overlayWriteFileText;
+  overlayFileSystemVtable.deleteFile = overlayDeleteFile;
+  overlayFileSystemVtable.renameFile = overlayRenameFile;
+  overlayFileSystemVtable.readFileBinary = overlayReadFileBinary;
+  overlayFileSystemVtable.writeFileBinary = overlayWriteFileBinary;
+  overlayFileSystemVtable.binaryOpen = overlayBinaryOpen;
+  overlayFileSystemVtable.binaryClose = overlayBinaryClose;
+  overlayFileSystemVtable.binaryRead = overlayBinaryRead;
+  overlayFileSystemVtable.binaryWrite = overlayBinaryWrite;
+  overlayFileSystemVtable.binaryTell = overlayBinaryTell;
+  overlayFileSystemVtable.binarySeek = overlayBinarySeek;
+  overlayFileSystemVtable.binarySize = overlayBinarySize;
+  overlayFileSystemVtable.binaryRewrite = overlayBinaryRewrite;
+  overlayFileSystemVtable.directoryExists = overlayDirectoryExists;
+  overlayFileSystemVtable.createDirectory = overlayCreateDirectory;
+  overlayFileSystemVtable.deleteDirectory = overlayDeleteDirectory;
+  overlayFileSystemVtable.listDirectory = overlayListDirectory;
+  fs->bundlePath = withTrailingSlash(bundlePath);
+  fs->savePath = withTrailingSlash(savePath);
+  // stb_ds shput does not copy string keys; only strdup-mode tables do.
+  // Both hermetic tables are keyed by short-lived normalized path buffers,
+  // so they must own their keys. strdup-mode tables free their keys in
+  // shfree, keeping OverlayFileSystem_destroy sufficient.
+  sh_new_strdup(fs->bundleIncludeFiles);
+  sh_new_strdup(fs->hermeticWarnedPaths);
+  return fs;
 }
 
-void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem* fs, char** includeFiles,
+void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
+                                                  char **includeFiles,
                                                   int includeFileCount) {
-    if (fs == nullptr) return;
-    fs->hermeticSaveReads = true;
-    repeat(includeFileCount, includeIndex) {
-        const char* raw = includeFiles[includeIndex];
-        if (raw == nullptr || *raw == '\0') continue;
-        char* normalized = normalizePath(raw);
-        // Absolute paths bypass the overlay entirely, so declaring one would be
-        // dead configuration; skip it loudly rather than misreading intent.
-        if (isAbsolute(normalized)) {
-            logWarn("--bundle-include-file entry '%s' is absolute and can never be a "
-                    "bundle-relative read; ignoring it\n", raw);
-            free(normalized);
-            continue;
-        }
-        if (shgeti(fs->bundleIncludeFiles, normalized) < 0) shput(fs->bundleIncludeFiles, normalized, true);
-        free(normalized);
+  if (fs == nullptr)
+    return;
+  fs->hermeticSaveReads = true;
+  repeat(includeFileCount, includeIndex) {
+    const char *raw = includeFiles[includeIndex];
+    if (raw == nullptr || *raw == '\0')
+      continue;
+    char *normalized = normalizePath(raw);
+    // Absolute paths bypass the overlay entirely, so declaring one would be
+    // dead configuration; skip it loudly rather than misreading intent.
+    if (isAbsolute(normalized)) {
+      logWarn("--bundle-include-file entry '%s' is absolute and can never be a "
+              "bundle-relative read; ignoring it\n",
+              raw);
+      free(normalized);
+      continue;
     }
+    // Declarations share the read-side canonical form: nested subpaths are a
+    // deliberate, legitimate part of the include grammar (GameMaker Included
+    // Files can carry directory structure), but a declaration that escapes
+    // its root through traversal can never name bundle content and is
+    // rejected loudly rather than smuggling containment violations into the
+    // positive list.
+    char *canonical = canonicalizeRelativePath(normalized);
+    free(normalized);
+    if (canonical == nullptr) {
+      logWarn("--bundle-include-file entry '%s' escapes the bundle root "
+              "through traversal; refusing the declaration\n",
+              raw);
+      continue;
+    }
+    if (*canonical == '\0') {
+      logWarn("--bundle-include-file entry '%s' canonicalizes to the bundle "
+              "root itself; refusing the declaration\n",
+              raw);
+      free(canonical);
+      continue;
+    }
+    if (shgeti(fs->bundleIncludeFiles, canonical) < 0)
+      shput(fs->bundleIncludeFiles, canonical, true);
+    free(canonical);
+  }
 }
 
-void OverlayFileSystem_destroy(OverlayFileSystem* fs) {
-    if (fs == nullptr) return;
-    shfree(fs->bundleIncludeFiles);
-    shfree(fs->hermeticWarnedPaths);
-    free(fs->bundlePath);
-    free(fs->savePath);
-    free(fs);
+void OverlayFileSystem_destroy(OverlayFileSystem *fs) {
+  if (fs == nullptr)
+    return;
+  shfree(fs->bundleIncludeFiles);
+  shfree(fs->hermeticWarnedPaths);
+  free(fs->bundlePath);
+  free(fs->savePath);
+  free(fs);
 }

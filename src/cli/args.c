@@ -799,14 +799,50 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     case 1037:
       args->testEnableAutosaveTrigger = true;
       break;
-    case 1039:
+    case 1039: {
       if (optarg[0] == '\0') {
         logError("--bundle-include-file requires a nonempty bundle-relative "
                  "path\n");
         exit(1);
       }
+      // Validate the declaration lexically at the command line: it must be a
+      // bundle-RELATIVE path whose traversal never escapes the bundle root.
+      // Both '/' and '\\' are separators (the overlay canonicalizes
+      // backslashes). An escaping or absolute declaration is harness-author
+      // error - it can never name bundle content - so fail fast rather than
+      // letting the overlay quietly drop it at configure time.
+      bool invalid = optarg[0] == '/';
+      int depth = 0;
+      const char *cursor = optarg;
+      while (!invalid && *cursor != '\0') {
+        while (*cursor == '/' || *cursor == '\\')
+          cursor++;
+        if (*cursor == '\0')
+          break;
+        const char *start = cursor;
+        while (*cursor != '\0' && *cursor != '/' && *cursor != '\\')
+          cursor++;
+        size_t len = (size_t)(cursor - start);
+        if (len == 1 && start[0] == '.')
+          continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+          depth--;
+          if (depth < 0)
+            invalid = true;
+          continue;
+        }
+        depth++;
+      }
+      if (invalid) {
+        logError("--bundle-include-file entry '%s' is not a bundle-relative "
+                 "path contained inside the bundle root (absolute or escaping "
+                 "traversal can never name bundle content)\n",
+                 optarg);
+        exit(1);
+      }
       arrput(args->bundleIncludeFiles, safeStrdup(optarg));
       break;
+    }
 #if ENABLE_P1B_SPIKES
     case 1022:
       args->spikeGraphDumpPath = optarg;

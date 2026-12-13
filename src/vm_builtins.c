@@ -24034,6 +24034,15 @@ static RValue builtin_video_open(VMContext* ctx, RValue* args, MAYBE_UNUSED int3
 
     char* filePath = RValue_toString(args[0], ctx->dataWin);
     char* url = fs->vtable->resolvePath(fs, filePath);
+    if (url == nullptr) {
+        // Resolution refused the path outright (containment violation); fail
+        // the open cleanly exactly like an unreadable video rather than
+        // feeding nullptr to the decoder.
+        free(filePath);
+        videoEnqueueAsyncEvent("video_start");
+        videoEnqueueAsyncEvent("video_end");
+        return RValue_makeUndefined();
+    }
     if (videoDecoder == nullptr) {
         videoDecoder = VideoDecoder_createBackend();
         if (videoDecoder != nullptr) videoDecoder->vtable->init();

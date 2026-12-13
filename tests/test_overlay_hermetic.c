@@ -320,6 +320,145 @@ static bool test_hermetic_writes_and_absolute(void) {
   return true;
 }
 
+// Traversal and symlink containment probes. Every probe here is a regression
+// pin for the F1 review findings: before canonicalization/containment, each
+// of these escaped one of the two roots or followed a symlink out.
+static bool test_traversal_and_symlink_containment(void) {
+  OverlayFixture fixture;
+  CHECK(make_fixture(&fixture), "fixture setup failed");
+
+  // outside/ sits beside bundle/ and save/ so ../ probes target real content.
+  char outside[4096];
+  join(outside, sizeof(outside), fixture.root, "outside");
+  CHECK(make_dir(outside), "failed to create outside dir");
+  char path[4096];
+  join(path, sizeof(path), outside, "escape.txt");
+  CHECK(write_file(path, "escaped-outside"),
+        "failed to seed outside escape file");
+  join(path, sizeof(path), outside, "delete.txt");
+  CHECK(write_file(path, "delete-me-not"),
+        "failed to seed outside delete file");
+  join(path, sizeof(path), fixture.bundle, "loose.txt");
+  CHECK(write_file(path, "bundle-loose"), "failed to seed bundle loose file");
+
+  // An escaping declaration is refused loudly and never takes effect.
+  reset_captured_warnings();
+  char *includes[] = {"../outside/escape.txt", "voidstranger_data.csv"};
+  OverlayFileSystem *overlay =
+      OverlayFileSystem_create(fixture.bundle, fixture.save);
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 2);
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+  CHECK(count_warnings_containing("escapes the bundle root") == 1,
+        "escaping declaration did not produce exactly one refusal warning");
+
+  // Reads: escaping traversal never reaches outside content, whether it was
+  // declared or not, and undeclared traversal into the bundle itself stays
+  // hidden (the pre-fix save/../bundle join leaked it before filtering).
+  CHECK(!vt->fileExists(fs, "../outside/escape.txt"),
+        "declared-but-rejected traversal read still resolves");
+  char *contents = vt->readFileText(fs, "../outside/escape.txt");
+  CHECK(contents == NULL, "escaping traversal read returned outside content");
+  free(contents);
+  CHECK(!vt->fileExists(fs, "../bundle/loose.txt"),
+        "traversal into the bundle root resolves through the save join");
+  contents = vt->readFileText(fs, "../bundle/loose.txt");
+  CHECK(contents == NULL, "traversal into bundle returned loose content");
+  free(contents);
+  // Interior traversal that does NOT escape canonicalizes normally.
+  join(path, sizeof(path), fixture.save, "canon.txt");
+  CHECK(write_file(path, "canonical-target"),
+        "failed to seed canonical target");
+  contents = vt->readFileText(fs, "sub/../canon.txt");
+  CHECK(contents != NULL && strcmp(contents, "canonical-target") == 0,
+        "interior a/../b traversal failed to canonicalize to b");
+  free(contents);
+
+  // Writes and deletes through traversal fail and do not touch outside bytes.
+  CHECK(!vt->writeFileText(fs, "../outside/write.txt", "x"),
+        "traversal write reported success");
+  join(path, sizeof(path), outside, "write.txt");
+  FILE *probe = fopen(path, "rb");
+  CHECK(probe == NULL, "traversal write created a file outside both roots");
+  if (probe != NULL)
+    fclose(probe);
+  CHECK(!vt->deleteFile(fs, "../outside/delete.txt"),
+        "traversal delete reported success");
+  join(path, sizeof(path), outside, "delete.txt");
+  probe = fopen(path, "rb");
+  CHECK(probe != NULL, "traversal delete removed a file outside both roots");
+  if (probe != NULL)
+    fclose(probe);
+  join(path, sizeof(path), fixture.save, "write.txt");
+  probe = fopen(path, "rb");
+  CHECK(probe == NULL,
+        "traversal write leaked into the save root under a mangled name");
+  if (probe != NULL)
+    fclose(probe);
+
+  // Enumeration containment: listDirectory("..") must not enumerate the
+  // parent root, and trailing interior traversal stays inside the save root.
+  FileSystemDirEntry *listing = vt->listDirectory(fs, "..");
+  CHECK(arrlen(listing) == 0, "listDirectory('..') enumerated outside content");
+  free_listing(listing);
+  listing = vt->listDirectory(fs, "../outside");
+  CHECK(arrlen(listing) == 0,
+        "listDirectory('../outside') enumerated outside content");
+  free_listing(listing);
+
+#ifndef _WIN32
+  // Save-side symlinks are containment escapes: the save area never
+  // legitimately contains symlinks. A symlinked save file is invisible to
+  // reads even when the target exists, and writes through a symlinked save
+  // subdirectory fail rather than following the link outside.
+  char secret[4096];
+  join(secret, sizeof(secret), outside, "secret.txt");
+  CHECK(write_file(secret, "absolute-secret"), "failed to seed secret");
+  join(path, sizeof(path), fixture.save, "link.txt");
+  CHECK(symlink(secret, path) == 0, "failed to plant save-side file symlink");
+  contents = vt->readFileText(fs, "link.txt");
+  CHECK(contents == NULL || strcmp(contents, "absolute-secret") != 0,
+        "save-side symlinked file read followed the link outside");
+  free(contents);
+
+  char linkdir[4096];
+  join(linkdir, sizeof(linkdir), fixture.save, "linkdir");
+  CHECK(symlink(outside, linkdir) == 0,
+        "failed to plant save-side dir symlink");
+  CHECK(!vt->writeFileText(fs, "linkdir/evil.txt", "x"),
+        "write through symlinked save subdirectory reported success");
+  join(path, sizeof(path), outside, "evil.txt");
+  probe = fopen(path, "rb");
+  CHECK(probe == NULL, "write through symlinked save subdirectory escaped");
+  if (probe != NULL)
+    fclose(probe);
+
+  // Bundle-side symlinks are deliberately followed for declared includes:
+  // verified-donor staging symlinks the pinned payload into per-run dirs, so
+  // refusing them would break every harness lane.
+  join(path, sizeof(path), outside, "payload.txt");
+  CHECK(write_file(path, "staged-payload"), "failed to seed staged payload");
+  char linkpath[4096];
+  join(linkpath, sizeof(linkpath), fixture.bundle, "staged_link.txt");
+  CHECK(symlink(path, linkpath) == 0, "failed to plant bundle payload symlink");
+  char *linkIncludes[] = {"staged_link.txt"};
+  OverlayFileSystem *linkOverlay =
+      OverlayFileSystem_create(fixture.bundle, fixture.save);
+  OverlayFileSystem_configureHermeticSaveReads(linkOverlay, linkIncludes, 1);
+  FileSystem *linkFs = (FileSystem *)linkOverlay;
+  char *stagedContents =
+      linkFs->vtable->readFileText(linkFs, "staged_link.txt");
+  CHECK(stagedContents != NULL && strcmp(stagedContents, "staged-payload") == 0,
+        "declared bundle include symlink must stay readable (donor staging "
+        "requirement)");
+  free(stagedContents);
+  OverlayFileSystem_destroy(linkOverlay);
+#endif
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+  return true;
+}
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -327,6 +466,7 @@ int main(void) {
   ok = test_hermetic_backslash_normalization() && ok;
   ok = test_hermetic_listing_filtered() && ok;
   ok = test_hermetic_writes_and_absolute() && ok;
+  ok = test_traversal_and_symlink_containment() && ok;
 
   if (!ok)
     return 1;
