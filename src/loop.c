@@ -2752,6 +2752,15 @@ int loop(CommandLineArgs args, const char *argv0) {
         bsGetDirname(dataWinDir);
         const char* savePath = args.saveFolder != nullptr ? args.saveFolder : dataWinDir;
         OverlayFileSystem* overlayFs = OverlayFileSystem_create(dataWinDir, savePath);
+        if (args.saveFolder != nullptr) {
+            // An explicit --save-folder makes mutable save/settings reads hermetic:
+            // loose save-state files in the bundle directory (the P1a oracle
+            // contamination class) can never leak into the observed initial state.
+            // Only declared read-only Included Files keep the GameMaker bundle
+            // fallback. Legacy bundle-derived save folders are untouched.
+            OverlayFileSystem_configureHermeticSaveReads(overlayFs, args.bundleIncludeFiles,
+                                                         (int)arrlen(args.bundleIncludeFiles));
+        }
         free(dataWinDir);
 
         gfx = args.renderer;
@@ -4284,6 +4293,8 @@ void freeCommandLineArgs(CommandLineArgs* args) {
     shfree(args->disassemble);
     repeat(arrlen(args->testSaveStateControlRequests), i) free(args->testSaveStateControlRequests[i]);
     arrfree(args->testSaveStateControlRequests);
+    repeat(arrlen(args->bundleIncludeFiles), i) free(args->bundleIncludeFiles[i]);
+    arrfree(args->bundleIncludeFiles);
     repeat(arrlen(args->gameArgs), i) free(args->gameArgs[i]);
     arrfree(args->gameArgs);
 }

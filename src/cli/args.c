@@ -159,6 +159,10 @@ static void printUsage(const char *argv0) {
       "the heaviest in terms of time and executed instructions\n"
       "    --save-folder <directory>              - Set the directory will "
       "save files will be stored\n"
+      "    --bundle-include-file <path>           - Declare a bundle-relative "
+      "read-only Included File (repeatable). With --save-folder, only these "
+      "paths may still be read from the bundle directory; every other "
+      "relative read resolves inside the save folder exclusively\n"
       "    --game-args <args>                     - Arguments to pass to the "
       "game\n"
       "    --lazy-textures                        - Load textures into VRAM on "
@@ -267,6 +271,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"semantic-seed-time-log", required_argument, nullptr, 1036},
       {"test-enable-autosave-trigger", no_argument, nullptr, 1037},
       {"semantic-cold-start-ready-file", required_argument, nullptr, 1038},
+      {"bundle-include-file", required_argument, nullptr, 1039},
 #if ENABLE_P1B_SPIKES
       {"spike-graph-dump", required_argument, nullptr, 1022},
       {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -794,6 +799,14 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     case 1037:
       args->testEnableAutosaveTrigger = true;
       break;
+    case 1039:
+      if (optarg[0] == '\0') {
+        logError("--bundle-include-file requires a nonempty bundle-relative "
+                 "path\n");
+        exit(1);
+      }
+      arrput(args->bundleIncludeFiles, safeStrdup(optarg));
+      break;
 #if ENABLE_P1B_SPIKES
     case 1022:
       args->spikeGraphDumpPath = optarg;
@@ -1135,6 +1148,12 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
                "slots have replayable tails\n");
       exit(1);
     }
+  }
+  if (arrlen(args->bundleIncludeFiles) > 0 && args->saveFolder == nullptr) {
+    logError("--bundle-include-file requires --save-folder (without an "
+             "explicit save folder the save area IS the bundle directory, so "
+             "every bundle file is already readable)\n");
+    exit(1);
   }
   repeat(arrlen(args->testSaveStateControlRequests), requestIndex) {
     const char *request = args->testSaveStateControlRequests[requestIndex];

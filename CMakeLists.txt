@@ -1376,6 +1376,17 @@ if(PLATFORM STREQUAL "cli")
     )
     add_test(NAME paths_refer_to_same_file COMMAND test_paths_refer_to_same_file)
 
+    add_executable(test_overlay_hermetic
+        tests/test_overlay_hermetic.c
+        src/overlay_file_system.c
+        src/log.c
+    )
+    target_include_directories(test_overlay_hermetic PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    add_test(NAME overlay_hermetic COMMAND test_overlay_hermetic)
+
     # rr2-C-P1-10: compile every install/teardown workload translation unit
     # directly into this target. Linking the precompiled snapshot/model static
     # libraries would leave their malloc/calloc/realloc/free/strdup calls

@@ -76,6 +76,16 @@ typedef struct {
   const char *dataWinPath;
   const char
       *saveFolder; // null = default to the directory containing dataWinPath
+  // stb_ds array of owned strings naming bundle-relative paths that remain
+  // readable from the bundle directory when --save-folder is given. With an
+  // explicit save folder the engine reads mutable state hermetically: every
+  // relative read resolves inside the save area exclusively, except these
+  // declared read-only Included Files (for example the game's shipped csv or
+  // data tables), which keep the GameMaker save-first/bundle-fallback
+  // resolution. Empty means total hermeticity; meaningless without
+  // --save-folder because legacy runs derive the save area from the bundle
+  // directory itself.
+  char **bundleIncludeFiles;
 #ifdef ENABLE_SCREENSHOTS
   const char *screenshotPattern;
   FrameSetEntry *screenshotFrames;

@@ -35,6 +35,13 @@ static inline char* normalizePath(const char* path) {
             normalized[i] = '/';
         }
     }
+    // Canonicalize redundant leading "./" segments away (a lone "." becomes the empty root).
+    // Include-file declarations and game-supplied paths must agree on one canonical
+    // relative form or hermetic parent-directory matching misfires.
+    while (normalized[0] == '.' && (normalized[1] == '/' || normalized[1] == '\0')) {
+        size_t skip = normalized[1] == '/' ? 2 : 1;
+        memmove(normalized, normalized + skip, strlen(normalized) - skip + 1);
+    }
     return normalized;
 }
 
@@ -63,6 +70,13 @@ static bool pathExists(const char* fullPath) {
     return stat(fullPath, &st) == 0;
 }
 
+// Returns true when the normalized relative path may fall back to the bundle copy on reads.
+// In legacy mode every relative path may; in hermetic mode only declared Included Files may.
+static bool overlayBundleFallbackAllowed(OverlayFileSystem* ofs, const char* normalized) {
+    if (!ofs->hermeticSaveReads) return true;
+    return shgeti(ofs->bundleIncludeFiles, (char*) normalized) >= 0;
+}
+
 // Returns a heap-allocated full path for reads. Absolute inputs pass through as-is.
 // For relative inputs, savePath wins if the file exists there, else bundlePath.
 static char* resolveForRead(OverlayFileSystem* ofs, const char* relativePath) {
@@ -78,6 +92,26 @@ static char* resolveForRead(OverlayFileSystem* ofs, const char* relativePath) {
         free(normalized);
         return saveFull;
     }
+
+    if (!overlayBundleFallbackAllowed(ofs, normalized)) {
+        // The bundle copy, when one exists, is being actively hidden. That is either
+        // a loose mutable-state contaminant (the P1a incident class) or a legitimate
+        // shipped file the launcher failed to declare with --bundle-include-file.
+        // Warn once per path so both classes are observable without spamming
+        // per-frame probes.
+        char* bundleProbe = joinPath(ofs->bundlePath, normalized);
+        bool bundleHasCopy = pathExists(bundleProbe);
+        free(bundleProbe);
+        if (bundleHasCopy && shgeti(ofs->hermeticWarnedPaths, (char*) normalized) < 0) {
+            logWarn("hermetic save-area reads: hiding bundle file '%s' (not declared via "
+                    "--bundle-include-file; the save folder is the exclusive read area)\n",
+                    normalized);
+            shput(ofs->hermeticWarnedPaths, normalized, true);
+        }
+        free(normalized);
+        return saveFull;
+    }
+
     free(saveFull);
     char* bundleFull = joinPath(ofs->bundlePath, normalized);
     free(normalized);
@@ -402,9 +436,32 @@ static FileSystemDirEntry* overlayListDirectory(FileSystem* fs, const char* rela
         char* saveFull = joinPath(ofs->savePath, normalized);
         listSingleDir(&list, saveFull);
         free(saveFull);
-        char* bundleFull = joinPath(ofs->bundlePath, normalized);
-        listSingleDir(&list, bundleFull);
-        free(bundleFull);
+        if (!ofs->hermeticSaveReads) {
+            char* bundleFull = joinPath(ofs->bundlePath, normalized);
+            listSingleDir(&list, bundleFull);
+            free(bundleFull);
+        } else {
+            // Hermetic save-area reads: the bundle contributes only declared Included
+            // Files whose parent directory is exactly the directory being listed.
+            // Loose bundle entries stay invisible so mutable-state contaminants
+            // cannot be observed through enumeration either.
+            size_t dirLen = strlen(normalized);
+            while (dirLen > 0 && normalized[dirLen - 1] == '/') dirLen--;
+            repeat(shlen(ofs->bundleIncludeFiles), includeIndex) {
+                const char* includePath = ofs->bundleIncludeFiles[includeIndex].key;
+                const char* lastSlash = strrchr(includePath, '/');
+                size_t includeDirLen = lastSlash != nullptr ? (size_t)(lastSlash - includePath) : 0;
+                if (includeDirLen != dirLen) continue;
+                if (dirLen > 0 && strncmp(includePath, normalized, dirLen) != 0) continue;
+                const char* entryName = lastSlash != nullptr ? lastSlash + 1 : includePath;
+                if (*entryName == '\0') continue;
+                char* entryFull = joinPath(ofs->bundlePath, includePath);
+                struct stat st;
+                bool exists = stat(entryFull, &st) == 0;
+                free(entryFull);
+                if (exists) dirListPush(&list, entryName, S_ISDIR(st.st_mode));
+            }
+        }
     }
     free(normalized);
     return list;
@@ -458,11 +515,40 @@ OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* 
     overlayFileSystemVtable.listDirectory = overlayListDirectory;
     fs->bundlePath = withTrailingSlash(bundlePath);
     fs->savePath = withTrailingSlash(savePath);
+    // stb_ds shput does not copy string keys; only strdup-mode tables do.
+    // Both hermetic tables are keyed by short-lived normalized path buffers,
+    // so they must own their keys. strdup-mode tables free their keys in
+    // shfree, keeping OverlayFileSystem_destroy sufficient.
+    sh_new_strdup(fs->bundleIncludeFiles);
+    sh_new_strdup(fs->hermeticWarnedPaths);
     return fs;
+}
+
+void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem* fs, char** includeFiles,
+                                                  int includeFileCount) {
+    if (fs == nullptr) return;
+    fs->hermeticSaveReads = true;
+    repeat(includeFileCount, includeIndex) {
+        const char* raw = includeFiles[includeIndex];
+        if (raw == nullptr || *raw == '\0') continue;
+        char* normalized = normalizePath(raw);
+        // Absolute paths bypass the overlay entirely, so declaring one would be
+        // dead configuration; skip it loudly rather than misreading intent.
+        if (isAbsolute(normalized)) {
+            logWarn("--bundle-include-file entry '%s' is absolute and can never be a "
+                    "bundle-relative read; ignoring it\n", raw);
+            free(normalized);
+            continue;
+        }
+        if (shgeti(fs->bundleIncludeFiles, normalized) < 0) shput(fs->bundleIncludeFiles, normalized, true);
+        free(normalized);
+    }
 }
 
 void OverlayFileSystem_destroy(OverlayFileSystem* fs) {
     if (fs == nullptr) return;
+    shfree(fs->bundleIncludeFiles);
+    shfree(fs->hermeticWarnedPaths);
     free(fs->bundlePath);
     free(fs->savePath);
     free(fs);

@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "file_system.h"
+#include "utils.h"
 
 // OverlayFileSystem implements GameMaker's two-area sandboxed file system on top of plain stdio.
 // It holds two base paths:
@@ -12,14 +13,39 @@
 // Read operations check savePath first and fall back to bundlePath.
 // Writes always target savePath. delete only acts on savePath (it will not touch a same-named file in the bundle).
 //
+// HERMETIC SAVE-AREA READS: when hermeticSaveReads is set (the cli wires it exactly when
+// --save-folder is passed explicitly), the bundle fallback is restricted to relative paths
+// declared as shipped read-only Included Files through --bundle-include-file. Every other
+// relative read resolves inside the save area exclusively: loose mutable-state files
+// (save/settings/backup payloads) that a stray write landed in the bundle directory can
+// never leak into the game's observed initial state. This closes the P1a oracle-gate
+// contamination vector without touching the GameMaker fallback semantics of legacy
+// bundle==save runs.
+//
 // https://manual.gamemaker.io/lts/en/Additional_Information/The_File_System.htm
 typedef struct {
     FileSystem base;
     char* bundlePath; // includes trailing '/'
     char* savePath; // includes trailing '/'
+    bool hermeticSaveReads;
+    // stb_ds string-keyed set of normalized relative paths allowed to fall back to the
+    // bundle in hermetic mode. Only consulted when hermeticSaveReads is set; keys are
+    // owned by the table.
+    StringBooleanEntry* bundleIncludeFiles;
+    // stb_ds string-keyed set of relative paths whose bundle copy has already been
+    // reported as hidden by hermetic reads (once-per-path warnings).
+    StringBooleanEntry* hermeticWarnedPaths;
 } OverlayFileSystem;
 
 OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath);
+// Enables hermetic save-area reads on an existing overlay. includeFiles is a plain C array
+// of includeFileCount strings (borrowed, not consumed; may be null when count is zero)
+// naming the relative paths that remain readable from the bundle; every other relative
+// read resolves inside the save area exclusively. Paths are normalized with the same
+// backslash-to-slash rule as game-supplied paths. Pass a zero count for total hermeticity.
+// Idempotent.
+void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem* fs, char** includeFiles,
+                                                  int includeFileCount);
 void OverlayFileSystem_destroy(OverlayFileSystem* fs);
 
 #endif /* _BS_OVERLAY_FILE_SYSTEM_H_ */
