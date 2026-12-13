@@ -848,6 +848,20 @@ static bool saveStateMkdirs(const char* path) {
     return stat(path, &statResult) == 0 && (statResult.st_mode & S_IFMT) == S_IFDIR;
 }
 
+// Create every parent directory of one artifact file path without turning
+// the leaf filename itself into a directory.
+static bool saveStateMkdirsForFile(const char* path) {
+    char copy[1024];
+    size_t length = strlen(path);
+    if (length == 0 || length >= sizeof(copy)) return false;
+    memcpy(copy, path, length + 1);
+    char* slash = strrchr(copy, '/');
+    if (slash == nullptr) return true;
+    *slash = '\0';
+    if (copy[0] == '\0') return true;
+    return saveStateMkdirs(copy);
+}
+
 // Write one small engine-produced v2 control-plane file atomically
 // (temp+rename), correlated by request id and operation.
 static bool saveStateWriteV2ControlFile(const char* controlDir, const char* leaf,
@@ -1085,7 +1099,7 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         return false;
     }
 
-    saveStateMkdirs(digsPath);
+    saveStateMkdirsForFile(digsPath);
     FILE* digsFile = fopen(digsPath, "wb");
     if (digsFile == nullptr) {
         logError("Could not write post-frame DIGS sidecar '%s'\n", digsPath);
@@ -1129,7 +1143,7 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         memcpy(surfacePath, digsPath, digsLength);
         strcpy(surfacePath + digsLength, ".surf.json");
     }
-    saveStateMkdirs(surfacePath);
+    saveStateMkdirsForFile(surfacePath);
     FILE* surfaceFile = fopen(surfacePath, "wb");
     if (surfaceFile == nullptr) {
         logError("Could not write post-frame surface sidecar '%s'\n", surfacePath);
@@ -1171,7 +1185,7 @@ static void saveStateWritePostFrameArtifacts(Runner* runner, const CommandLineAr
         exit(1);
     }
     if (hasStatePath) {
-        saveStateMkdirs(statePath);
+        saveStateMkdirsForFile(statePath);
         FILE* stateFile = fopen(statePath, "wb");
         if (stateFile == nullptr || fwrite(json, 1, strlen(json), stateFile) != strlen(json)) {
             logError("Could not write post-frame state dump '%s'\n", statePath);
