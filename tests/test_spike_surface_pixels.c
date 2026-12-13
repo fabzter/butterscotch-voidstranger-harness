@@ -237,6 +237,78 @@ static void checkAsymmetricPattern(const uint8_t* pixels) {
         "top and bottom rows are vertically asymmetric");
 }
 
+
+// ---------------------------------------------------------------------------
+// Mid-build surface-install fault-injection hooks (T4 fix round 1, P1).
+//
+// GLCommon_installSurfaceTable takes its depth renderbuffer hooks as
+// parameters; production passes glModernCreateSurfaceDepth through
+// glInstallSurfaceTable. These wrappers replicate that hook's exact GL call
+// sequence and add a call-indexed failure plus spies, so the failure happens
+// genuinely mid-build inside the real builder while it holds real temporary
+// FBO/texture/depth objects.
+// ---------------------------------------------------------------------------
+
+enum { DEPTH_SPY_MAX = 8 };
+
+static int depthCreateCalls = 0;
+static int depthDeleteCalls = 0;
+static int failAtCreateCall = -1; // 1-based createDepth call index to fail; -1 = never
+static GLuint spyFramebufferAtCreate[DEPTH_SPY_MAX];
+static GLuint spyTextureAtCreate[DEPTH_SPY_MAX];
+static GLuint depthCreatedIds[DEPTH_SPY_MAX];
+static int depthCreatedCount = 0;
+static GLuint depthDeletedIds[DEPTH_SPY_MAX];
+static int depthDeletedCount = 0;
+
+static void resetDepthFaultHooks(int failAtCall) {
+    depthCreateCalls = 0;
+    depthDeleteCalls = 0;
+    failAtCreateCall = failAtCall;
+    depthCreatedCount = 0;
+    depthDeletedCount = 0;
+    memset(spyFramebufferAtCreate, 0, sizeof(spyFramebufferAtCreate));
+    memset(spyTextureAtCreate, 0, sizeof(spyTextureAtCreate));
+    memset(depthCreatedIds, 0, sizeof(depthCreatedIds));
+    memset(depthDeletedIds, 0, sizeof(depthDeletedIds));
+}
+
+static bool testCreateSurfaceDepth(int32_t width, int32_t height, GLuint* outDepth, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (depthCreateCalls < DEPTH_SPY_MAX) {
+        GLint boundFramebuffer = 0;
+        GLint boundTexture = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
+        spyFramebufferAtCreate[depthCreateCalls] = (GLuint) boundFramebuffer;
+        spyTextureAtCreate[depthCreateCalls] = (GLuint) boundTexture;
+    }
+    depthCreateCalls++;
+    if (depthCreateCalls == failAtCreateCall) {
+        if (outError != nullptr) *outError = "injected mid-build depth failure";
+        return false;
+    }
+    // The exact GL sequence of production glModernCreateSurfaceDepth.
+    GLuint depth = 0;
+    glGenRenderbuffers(1, &depth);
+    if (depth == 0) {
+        if (outError != nullptr) *outError = "gl surface install depth renderbuffer creation failed";
+        return false;
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    *outDepth = depth;
+    if (depthCreatedCount < DEPTH_SPY_MAX) depthCreatedIds[depthCreatedCount++] = depth;
+    return true;
+}
+
+static void testDeleteSurfaceDepth(GLuint depth) {
+    depthDeleteCalls++;
+    if (depthDeletedCount < DEPTH_SPY_MAX) depthDeletedIds[depthDeletedCount++] = depth;
+    if (depth != 0) glDeleteRenderbuffers(1, &depth);
+}
+
 static bool slotInRange(const GLRenderer* gl, int32_t id);
 static void writeAsymmetricPatternDirectGL(Renderer* renderer, int32_t surfaceId) {
     // Seed the texture through GL directly, not through either production upload
@@ -450,6 +522,162 @@ int main(void) {
         printf("pixel round-trip: memcmp=0 top=(%u,%u,%u,%u) bottom=(%u,%u,%u,%u)\n",
             top[0], top[1], top[2], top[3], bottom[0], bottom[1], bottom[2], bottom[3]);
         printf("spike_surface_pixels: PASS\n");
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Mid-build surface-install fault proof (T4 fix round 1, contrarian P1).
+    //
+    // The pre-callback surface-alloc fault stage in install.c never enters the
+    // builder, so no engine test ever proves what happens when installation
+    // fails after one or more slots have been partially constructed. Here the
+    // failure is injected inside the real GLCommon_installSurfaceTable through
+    // its own depth-hook seam: the second present slot's depth creation fails
+    // after slot 0 was fully built (FBO + color texture + depth renderbuffer)
+    // and after slot 2's FBO and texture already exist. The builder must
+    // delete exactly those temporaries, leave the live table byte-identical,
+    // restore the caller's bindings, and fail closed with the injected error.
+    // -----------------------------------------------------------------------
+    {
+        // Snapshot the live table: array pointer identity, count, ids and dims.
+        GLuint* preSurfacesArray = gl->surfaces;
+        GLuint* preTextureArray = gl->surfaceTexture;
+        int32_t* preWidthArray = gl->surfaceWidth;
+        int32_t* preHeightArray = gl->surfaceHeight;
+        GLuint* preDepthArray = modernGl->surfaceDepth;
+        uint32_t preCount = gl->surfaceCount;
+        GLuint preSurfaces[8] = { 0 };
+        GLuint preTextures[8] = { 0 };
+        GLuint preDepths[8] = { 0 };
+        int32_t preWidths[8] = { 0 };
+        int32_t preHeights[8] = { 0 };
+        CHECK_TRUE(preCount <= 8, "live table fits the proof snapshot");
+        for (uint32_t i = 0; i < preCount && i < 8; i++) {
+            preSurfaces[i] = gl->surfaces[i];
+            preTextures[i] = gl->surfaceTexture[i];
+            preWidths[i] = gl->surfaceWidth[i];
+            preHeights[i] = gl->surfaceHeight[i];
+            preDepths[i] = modernGl->surfaceDepth != nullptr ? modernGl->surfaceDepth[i] : 0;
+        }
+
+        GLint preBoundFramebuffer = -1;
+        GLint preBoundTexture = -1;
+        GLint preBoundRenderbuffer = -1;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &preBoundFramebuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &preBoundTexture);
+#ifdef GL_RENDERBUFFER_BINDING
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &preBoundRenderbuffer);
+#endif
+
+        // Four install slots: live, tombstone, live, live. The fault fires at
+        // the second present slot's depth creation, so the third present slot
+        // must never even begin construction.
+        RendererSurfaceInstallSlot faultSlots[4] = {
+            { true, APP_W, APP_H },
+            { false, 0, 0 },
+            { true, SURF_W, SURF_H },
+            { true, 16, 16 },
+        };
+        resetDepthFaultHooks(2);
+        const char* installError = nullptr;
+        bool installOk = GLCommon_installSurfaceTable(
+            gl, faultSlots, 4, appSurfaceId,
+            &modernGl->surfaceDepth,
+            testCreateSurfaceDepth, testDeleteSurfaceDepth,
+            &installError);
+
+        CHECK_TRUE(!installOk, "mid-build depth failure fails the install closed");
+        CHECK_TRUE(installError != nullptr && strcmp(installError, "injected mid-build depth failure") == 0,
+            "install error is exactly the injected mid-build depth failure");
+
+        // The build really stopped mid-table: exactly two depth calls (slot 0
+        // built, slot 2 faulted) and the fourth slot never began.
+        CHECK_I64(depthCreateCalls, 2, "build stopped at the faulted second present slot");
+        CHECK_I64(depthCreatedCount, 1, "exactly one temporary depth renderbuffer was fully created");
+
+        // The spied bindings prove real temporaries existed mid-build: slot 0's
+        // FBO/texture at the first depth call, slot 2's at the faulted call.
+        CHECK_TRUE(spyFramebufferAtCreate[0] != 0 && spyTextureAtCreate[0] != 0,
+            "slot 0 temporary FBO/texture were bound mid-build");
+        CHECK_TRUE(spyFramebufferAtCreate[1] != 0 && spyTextureAtCreate[1] != 0,
+            "slot 2 temporary FBO/texture existed when the fault fired");
+        CHECK_TRUE(spyFramebufferAtCreate[1] != spyFramebufferAtCreate[0],
+            "each slot builds its own temporary framebuffer");
+
+        // Temporaries are deleted, not leaked: every spied temporary object and
+        // the one fully created depth renderbuffer are dead now.
+        for (int i = 0; i < 2; i++) {
+            CHECK_TRUE(!glIsFramebuffer(spyFramebufferAtCreate[i]), "temporary framebuffer deleted after mid-build failure");
+            CHECK_TRUE(!glIsTexture(spyTextureAtCreate[i]), "temporary color texture deleted after mid-build failure");
+        }
+        CHECK_I64(depthDeleteCalls, 1, "exactly the one created temporary depth was deleted");
+        CHECK_TRUE(depthDeletedCount == 1 && depthDeletedIds[0] == depthCreatedIds[0],
+            "the deleted temporary depth is the one the build created");
+        CHECK_TRUE(!glIsRenderbuffer(depthCreatedIds[0]), "temporary depth renderbuffer deleted after mid-build failure");
+
+        // The live table is untouched: same array pointers, same count, and
+        // per-slot ids/dimensions byte-identical to before the call.
+        CHECK_TRUE(gl->surfaces == preSurfacesArray, "live surfaces array never swapped on failure");
+        CHECK_TRUE(gl->surfaceTexture == preTextureArray, "live texture array never swapped on failure");
+        CHECK_TRUE(gl->surfaceWidth == preWidthArray, "live width array never swapped on failure");
+        CHECK_TRUE(gl->surfaceHeight == preHeightArray, "live height array never swapped on failure");
+        CHECK_TRUE(modernGl->surfaceDepth == preDepthArray, "live depth array never swapped on failure");
+        CHECK_I64(gl->surfaceCount, preCount, "live surface count unchanged after failed install");
+        for (uint32_t i = 0; i < preCount && i < 8; i++) {
+            CHECK_I64(gl->surfaces[i], preSurfaces[i], "live framebuffer id unchanged");
+            CHECK_I64(gl->surfaceTexture[i], preTextures[i], "live texture id unchanged");
+            CHECK_I64(gl->surfaceWidth[i], preWidths[i], "live width unchanged");
+            CHECK_I64(gl->surfaceHeight[i], preHeights[i], "live height unchanged");
+            if (modernGl->surfaceDepth != nullptr) {
+                CHECK_I64(modernGl->surfaceDepth[i], preDepths[i], "live depth id unchanged");
+            }
+        }
+        // And the live objects are still live, not casualties of the cleanup.
+        for (uint32_t i = 0; i < preCount && i < 8; i++) {
+            if (preSurfaces[i] != 0) {
+                CHECK_TRUE(glIsFramebuffer(preSurfaces[i]), "live framebuffer survives failed install");
+            }
+            if (preTextures[i] != 0) {
+                CHECK_TRUE(glIsTexture(preTextures[i]), "live texture survives failed install");
+            }
+        }
+
+        // The caller's GL bindings are restored exactly.
+        GLint postBoundFramebuffer = -1;
+        GLint postBoundTexture = -1;
+        GLint postBoundRenderbuffer = -1;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &postBoundFramebuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &postBoundTexture);
+#ifdef GL_RENDERBUFFER_BINDING
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &postBoundRenderbuffer);
+#endif
+        CHECK_I64(postBoundFramebuffer, preBoundFramebuffer, "framebuffer binding restored after failure");
+        CHECK_I64(postBoundTexture, preBoundTexture, "texture binding restored after failure");
+        CHECK_I64(postBoundRenderbuffer, preBoundRenderbuffer, "renderbuffer binding restored after failure");
+
+        // Success control through the same direct-call seam: unfaulted, the
+        // same install swaps the table into exactly the requested shape. This
+        // is what makes the failure case discriminating rather than vacuous.
+        resetDepthFaultHooks(-1);
+        int32_t preSuccessWidths[8] = { 0 };
+        for (uint32_t i = 0; i < preCount && i < 8; i++) preSuccessWidths[i] = gl->surfaceWidth[i];
+        const char* successError = nullptr;
+        bool successOk = GLCommon_installSurfaceTable(
+            gl, faultSlots, 4, appSurfaceId,
+            &modernGl->surfaceDepth,
+            testCreateSurfaceDepth, testDeleteSurfaceDepth,
+            &successError);
+        CHECK_TRUE(successOk, "unfaulted install through the same seam succeeds");
+        CHECK_I64(gl->surfaceCount, 4, "success control installs the four-slot table");
+        CHECK_I64(depthCreateCalls, 3, "success control builds all three present slots");
+        checkLiveSlot(gl, modernGl, 0, APP_W, APP_H, "success control slot 0");
+        checkTombstoneSlot(gl, modernGl, 1, "success control slot 1 tombstone");
+        checkLiveSlot(gl, modernGl, 2, SURF_W, SURF_H, "success control slot 2");
+        checkLiveSlot(gl, modernGl, 3, 16, 16, "success control slot 3");
+
+        if (failures == 0) {
+            printf("mid-build fault proof: install failed closed at depth call 2, temporaries reaped, live table byte-identical\n");
+        }
     }
 
 cleanup:
