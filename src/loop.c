@@ -1169,6 +1169,65 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
     return true;
 }
 
+// ====[ Oracle dump canonical self-variable layout ]====
+// Runner_dumpStateJson iterates instance/global selfVars hashmaps in capacity
+// order, so its text bytes depend on the open-addressing layout, which in turn
+// depends on the full insertion history. The semantic capture sorts keys
+// ascending into the wire and the decoder reinserts them in that ascending
+// order into a naturally-grown table; a post-restore generation therefore
+// carries a different layout than the uninterrupted generation whose tables
+// grew in gameplay insertion order. The oracle comparison contract requires
+// raw byte equality across generations, so the emission helper rebuilds every
+// dumped table in-place by reinserting its entries in ascending key order
+// into a naturally-grown table first. That replicates the decode-time
+// insertion sequence exactly, making the dump bytes canonical in both
+// generations. The rebuild is semantically transparent: the hashmap contract
+// is key-to-value lookup only, entry values are moved (never freed or
+// duplicated), and both generations receive the identical treatment.
+static int saveStateCompareSelfVarKeysAscending(const void* lhs, const void* rhs) {
+    int32_t a = ((const IntRValueEntry*) lhs)->key;
+    int32_t b = ((const IntRValueEntry*) rhs)->key;
+    return (a > b) - (a < b);
+}
+
+static void saveStateCanonicalizeSelfVarLayout(IntRValueHashMap* map) {
+    if (map->entries == nullptr || map->count == 0) return;
+    uint32_t count = map->count;
+    IntRValueEntry* extracted = (IntRValueEntry*) safeMalloc(count * sizeof(IntRValueEntry));
+    uint32_t outIndex = 0;
+    for (uint32_t slot = 0; slot < map->capacity; slot++) {
+        if (map->entries[slot].key != INT_RVALUE_HASHMAP_EMPTY_KEY) {
+            extracted[outIndex++] = map->entries[slot];
+        }
+    }
+    requireMessage(outIndex == count, "saveStateCanonicalizeSelfVarLayout: entry count mismatch during extraction");
+    qsort(extracted, count, sizeof(IntRValueEntry), saveStateCompareSelfVarKeysAscending);
+    // Reset to the zero-capacity fresh-table state without freeing the values;
+    // ownership of each RValue moved into `extracted` with the struct copy.
+    free(map->entries);
+    map->entries = nullptr;
+    map->capacity = 0;
+    map->mask = 0;
+    map->count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        RValue* valueSlot = IntRValueHashMap_getOrInsertUndefined(map, extracted[i].key);
+        *valueSlot = extracted[i].value;
+    }
+    free(extracted);
+}
+
+static void saveStateCanonicalizeDumpTables(Runner* runner) {
+    if (runner->vmContext != nullptr && runner->vmContext->globalScopeInstance != nullptr) {
+        saveStateCanonicalizeSelfVarLayout(&runner->vmContext->globalScopeInstance->selfVars);
+    }
+    repeat(arrlen(runner->instances), i) {
+        Instance* inst = runner->instances[i];
+        if (inst != nullptr) {
+            saveStateCanonicalizeSelfVarLayout(&inst->selfVars);
+        }
+    }
+}
+
 static void saveStateWritePostFrameArtifacts(Runner* runner, const CommandLineArgs* args, int32_t generation) {
     FrameSetEntry* postFramesProbe = (FrameSetEntry*) (void*) args->dumpPostFrameJsonFrames;
     if (!hmget(postFramesProbe, runner->frameCount)) return;
@@ -1179,6 +1238,7 @@ static void saveStateWritePostFrameArtifacts(Runner* runner, const CommandLineAr
         logError("Post-frame state path is too long for pattern '%s'\n", args->dumpPostFrameJsonFilePattern);
         exit(1);
     }
+    saveStateCanonicalizeDumpTables(runner);
     char* json = Runner_dumpStateJson(runner);
     if (json == nullptr) {
         logError("Post-frame state dump failed at frame %d\n", runner->frameCount);
