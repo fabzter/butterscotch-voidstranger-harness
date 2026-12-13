@@ -801,6 +801,294 @@ int main(void) {
     expectInvalidTimeRecording("time log rejects v1 as superseded incompatible format",
         "{\"version\":1,\"frames\":{\"0\":{\"deltaTime_us\":16,\"os_time_ms\":10,\"audio_track_positions\":[]}}}\n");
 
+
+    // ===[ Checkpoint time-log reload (R7) ]===
+    // Branch-A checkpoint artifact: init frame with entropy event 555 plus
+    // boot RNG provenance, then 100 dense frames whose per-frame identity
+    // marker is deltaTimeUs = 16000 + 100*i. Frame zero carries entropy 444.
+    const char* reloadTimeCheckpointPath = "test_time_reload_checkpoint.json";
+    const char* reloadTimeLivePath = "test_time_reload_live.json";
+    static const double reloadInitDelta = 777.5;
+    static const double reloadInitOs = 1764480001000.25;
+    static const uint32_t reloadBootSeed = 989898u;
+    Runner cpTimeSource;
+    initTimeSourceRunner(&cpTimeSource, &audio);
+    cpTimeSource.initialRandomSeed = reloadBootSeed;
+    cpTimeSource.random = Random_create(reloadBootSeed);
+    TimeRecording* cpTimeRecorder = TimeRecording_createRecorder(reloadTimeCheckpointPath);
+    fakeAudioFrame = 0;
+    cpTimeSource.deltaTime = (GMLReal) reloadInitDelta;
+    cpTimeSource.virtualOsTimeMs = reloadInitOs;
+    cpTimeSource.virtualSessionNanos = 0.0;
+    TimeRecording_prepareInit(cpTimeRecorder, &cpTimeSource);
+    Runner_noteRandomizeSeed(&cpTimeSource, 555);
+    TimeRecording_finishInit(cpTimeRecorder, &cpTimeSource);
+    for (int i = 0; i < 100; i++) {
+        fakeAudioFrame = i % 3;
+        cpTimeSource.deltaTime = (GMLReal) (16000.0 + 100.0 * i);
+        cpTimeSource.virtualOsTimeMs = reloadInitOs + 16.0 * (i + 1);
+        cpTimeSource.virtualSessionNanos = (double) (16000000ull * (uint64_t) (i + 1));
+        TimeRecording_processFrame(cpTimeRecorder, &cpTimeSource, i);
+        if (i == 0) Runner_noteRandomizeSeed(&cpTimeSource, 444);
+        TimeRecording_finishFrame(cpTimeRecorder, &cpTimeSource);
+    }
+    CHECK_TRUE(TimeRecording_save(cpTimeRecorder), "reload checkpoint time artifact saves");
+    TimeRecording_free(cpTimeRecorder);
+    Runner_clearVirtualTimeState(&cpTimeSource);
+
+    // save@100 / load@50 shape at the API level: the live object first holds
+    // 120 branch-B frames (delta 99999). The reload must replace them with
+    // exactly the checkpoint file's 0..49 prefix: never truncation that keeps
+    // branch-B frames inside the buffer, never a splice of the two lineages.
+    Runner branchBTime;
+    initTimeSourceRunner(&branchBTime, &audio);
+    TimeRecording* liveTime = TimeRecording_createRecorder(reloadTimeLivePath);
+    for (int i = 0; i < 120; i++) {
+        branchBTime.deltaTime = (GMLReal) 99999.0;
+        branchBTime.virtualOsTimeMs = 8888.0;
+        branchBTime.virtualSessionNanos = 7777.0;
+        TimeRecording_captureFrame(liveTime, &branchBTime);
+        TimeRecording_finishFrame(liveTime, &branchBTime);
+    }
+    CHECK_TRUE(arrlen(liveTime->recordedFrames) == 120, "branch-B time buffer is full before reload");
+
+    CHECK_TRUE(TimeRecording_reloadFromCheckpoint(liveTime, reloadTimeCheckpointPath, reloadTimeLivePath, 50, false),
+        "interactive time reload succeeds");
+    CHECK_TRUE(liveTime->isRecording && liveTime->recordFilePath == reloadTimeLivePath,
+        "reloaded time recording stays in live-record mode on the caller's output path");
+    CHECK_TRUE(!liveTime->isPlayback, "interactive time reload disengages playback");
+    CHECK_TRUE(!liveTime->playbackEnded, "interactive time reload leaves no ended playback state");
+    CHECK_TRUE(!liveTime->deterministicContinuation, "interactive time reload leaves continuation disarmed");
+    CHECK_TRUE(arrlen(liveTime->recordedFrames) == 50, "time reload keeps exactly the checkpoint 0..N-1 prefix");
+    if (arrlen(liveTime->recordedFrames) == 50) {
+        bool timePrefixOk = true;
+        bool timePrefixNotBranchB = true;
+        for (int i = 0; i < 50; i++) {
+            if (liveTime->recordedFrames[i].deltaTimeUs != 16000.0 + 100.0 * i) timePrefixOk = false;
+            if (liveTime->recordedFrames[i].deltaTimeUs == 99999.0) timePrefixNotBranchB = false;
+        }
+        CHECK_TRUE(timePrefixOk, "time reload reproduces checkpoint frames 0..N-1 exactly");
+        CHECK_TRUE(timePrefixNotBranchB, "time reload never splices branch-B content");
+        CHECK_TRUE(arrlen(liveTime->recordedFrames[0].randomizeSeeds) == 1
+            && liveTime->recordedFrames[0].randomizeSeeds[0] == 444,
+            "time reload preserves frame entropy events");
+        CHECK_TRUE(arrlen(liveTime->recordedFrames[0].audioTrackPositions) == 2,
+            "time reload deep-copies frame audio positions");
+    }
+    CHECK_TRUE(liveTime->hasRecordedInitFrame, "time reload restores hasRecordedInitFrame");
+    CHECK_DOUBLE(reloadInitDelta, liveTime->recordedInitFrame.deltaTimeUs, "time reload restores the init TimeFrame delta");
+    CHECK_DOUBLE(reloadInitOs, liveTime->recordedInitFrame.osTimeMs, "time reload restores the init TimeFrame os time");
+    CHECK_INT64(0, (int64_t) liveTime->recordedInitFrame.sessionTimeNs, "time reload restores the init TimeFrame session time");
+    CHECK_TRUE(arrlen(liveTime->recordedInitFrame.randomizeSeeds) == 1
+        && liveTime->recordedInitFrame.randomizeSeeds[0] == 555,
+        "time reload restores init-frame entropy events");
+    CHECK_TRUE(arrlen(liveTime->recordedInitFrame.audioTrackPositions) == 2,
+        "time reload deep-copies init audio positions");
+    CHECK_TRUE(liveTime->hasInitialRandomSeed && liveTime->initialRandomSeed == reloadBootSeed,
+        "time reload carries boot RNG provenance");
+
+    // Future live capture appends after the prefix; the save then writes the
+    // init frame the cold-start/restore lanes depend on (TimeRecording_save
+    // refuses artifacts without one) plus a dense continuation.
+    for (int i = 0; i < 10; i++) {
+        branchBTime.deltaTime = (GMLReal) (31000.0 + i);
+        branchBTime.virtualOsTimeMs = 9999.0 + i;
+        branchBTime.virtualSessionNanos = 8888.0 + i;
+        TimeRecording_captureFrame(liveTime, &branchBTime);
+        TimeRecording_finishFrame(liveTime, &branchBTime);
+    }
+    CHECK_TRUE(arrlen(liveTime->recordedFrames) == 60, "live time capture appends densely after the reloaded prefix");
+    CHECK_TRUE(TimeRecording_save(liveTime), "reloaded time recording saves with the init frame present");
+
+    TimeRecording* timeVerify = TimeRecording_tryCreatePlayer(reloadTimeLivePath, nullptr);
+    CHECK_TRUE(timeVerify != nullptr && timeVerify->playbackFrameCount == 60,
+        "saved time continuation log parses at exactly 60 dense frames");
+    if (timeVerify != nullptr && timeVerify->playbackFrameCount == 60) {
+        bool denseTimeLineage = true;
+        for (int i = 0; i < 60; i++) {
+            double expected = i < 50 ? 16000.0 + 100.0 * i : 31000.0 + (i - 50);
+            if (timeVerify->playbackFrames[i].deltaTimeUs != expected) denseTimeLineage = false;
+        }
+        CHECK_TRUE(denseTimeLineage, "saved time log is checkpoint prefix then live frames with no splice");
+        CHECK_DOUBLE(reloadInitDelta, timeVerify->playbackInitFrame.deltaTimeUs,
+            "saved time log preserves the reloaded init frame");
+    }
+    if (timeVerify != nullptr) TimeRecording_free(timeVerify);
+
+    uint32_t reloadCopiedSeed = 0;
+    CHECK_TRUE(TimeRecording_tryReadInitialRandomSeed(reloadTimeLivePath, &reloadCopiedSeed),
+        "reloaded branch time log preserves boot RNG provenance");
+    CHECK_INT64((int64_t) reloadBootSeed, (int64_t) reloadCopiedSeed,
+        "reloaded branch time log preserves the exact initial random seed");
+    TimeRecording_free(liveTime);
+
+    // Deterministic-continuation oracle mode: the reloaded object keeps
+    // isPlayback=true + playbackEnded=true + deterministicContinuation=true
+    // with playback frames dense/terminal-valid through N-1, matching the
+    // uninterrupted oracle lane's naturally exhausted recording shape.
+    TimeRecording* oracleTime = TimeRecording_createRecorder(reloadTimeLivePath);
+    CHECK_TRUE(TimeRecording_reloadFromCheckpoint(oracleTime, reloadTimeCheckpointPath, reloadTimeLivePath, 50, true),
+        "oracle time reload succeeds");
+    CHECK_TRUE(oracleTime->isRecording, "oracle time reload stays in live-record mode");
+    CHECK_TRUE(oracleTime->isPlayback, "oracle time reload keeps playback engaged");
+    CHECK_TRUE(oracleTime->playbackEnded, "oracle time reload pins playback already-ended");
+    CHECK_TRUE(oracleTime->deterministicContinuation, "oracle time reload arms deterministic continuation");
+    CHECK_TRUE(oracleTime->playbackFrameCount == 50, "oracle time playback frames dense through N-1");
+    CHECK_TRUE(oracleTime->playbackFrames != nullptr, "oracle time playback frame storage exists");
+    if (oracleTime->playbackFrames != nullptr && oracleTime->playbackFrameCount == 50) {
+        CHECK_DOUBLE(16000.0 + 100.0 * 49, oracleTime->playbackFrames[49].deltaTimeUs,
+            "oracle terminal playback frame is checkpoint frame N-1");
+        CHECK_DOUBLE(16000.0, oracleTime->playbackFrames[0].deltaTimeUs,
+            "oracle first playback frame is checkpoint frame zero");
+    }
+    CHECK_TRUE(oracleTime->hasPlaybackInitFrame, "oracle time reload restores the playback init frame");
+    CHECK_DOUBLE(reloadInitDelta, oracleTime->playbackInitFrame.deltaTimeUs,
+        "oracle playback init frame matches the checkpoint init");
+    CHECK_TRUE(arrlen(oracleTime->recordedFrames) == 50, "oracle time recorded prefix matches checkpoint length");
+
+    // Ownership: recorded/playback/init copies never alias one another.
+    CHECK_TRUE(arrlen(oracleTime->recordedFrames[0].audioTrackPositions) == 2
+        && arrlen(oracleTime->playbackFrames[0].audioTrackPositions) == 2
+        && oracleTime->recordedFrames[0].audioTrackPositions != oracleTime->playbackFrames[0].audioTrackPositions,
+        "recorded and playback audio arrays never alias");
+    CHECK_TRUE(arrlen(oracleTime->recordedFrames[0].randomizeSeeds) == 1
+        && arrlen(oracleTime->playbackFrames[0].randomizeSeeds) == 1
+        && oracleTime->recordedFrames[0].randomizeSeeds != oracleTime->playbackFrames[0].randomizeSeeds,
+        "recorded and playback randomize arrays never alias");
+    CHECK_TRUE(arrlen(oracleTime->recordedInitFrame.audioTrackPositions) == 2
+        && arrlen(oracleTime->playbackInitFrame.audioTrackPositions) == 2
+        && oracleTime->recordedInitFrame.audioTrackPositions != oracleTime->playbackInitFrame.audioTrackPositions,
+        "recorded and playback init audio arrays never alias");
+    CHECK_TRUE(arrlen(oracleTime->recordedInitFrame.randomizeSeeds) == 1
+        && arrlen(oracleTime->playbackInitFrame.randomizeSeeds) == 1
+        && oracleTime->recordedInitFrame.randomizeSeeds != oracleTime->playbackInitFrame.randomizeSeeds,
+        "recorded and playback init randomize arrays never alias");
+    if (arrlen(oracleTime->playbackFrames[0].randomizeSeeds) == 1) {
+        oracleTime->recordedFrames[0].randomizeSeeds[0] = 999;
+        CHECK_TRUE(oracleTime->playbackFrames[0].randomizeSeeds[0] == 444,
+            "mutating the recorded time copy never leaks into the playback copy");
+        oracleTime->recordedFrames[0].randomizeSeeds[0] = 444;
+    }
+
+    // Deterministic continuation runs off the reloaded terminal frame: applying
+    // frames at and beyond N synthesizes forward instead of free-running, and
+    // the already-ended state never logs or re-fires an end transition.
+    Runner reloadContinuation;
+    memset(&reloadContinuation, 0, sizeof(reloadContinuation));
+    reloadContinuation.audioSystem = &audio;
+    TimeRecording_applyPlaybackFrame(oracleTime, &reloadContinuation, 50);
+    CHECK_DOUBLE(16000.0 + 100.0 * 49, (double) reloadContinuation.deltaTime,
+        "oracle continuation synthesizes from the reloaded terminal frame delta");
+    double firstReloadContinuationOs = Runner_osTimeMs(&reloadContinuation);
+    CHECK_TRUE(firstReloadContinuationOs > reloadInitOs,
+        "oracle continuation time builds on the checkpoint time base");
+    TimeRecording_applyPlaybackFrame(oracleTime, &reloadContinuation, 51);
+    CHECK_TRUE(Runner_osTimeMs(&reloadContinuation) > firstReloadContinuationOs,
+        "oracle continuation advances the virtual os clock deterministically");
+    TimeRecording_free(oracleTime);
+    Runner_clearVirtualTimeState(&reloadContinuation);
+    Runner_clearVirtualTimeState(&branchBTime);
+
+    // Validation failures must reject cleanly without mutating the live object.
+    TimeRecording* guardedTime = TimeRecording_createPlayer(reloadTimeCheckpointPath, reloadTimeLivePath);
+    CHECK_TRUE(guardedTime != nullptr, "guarded time playback+record object opens");
+    if (guardedTime != nullptr) {
+        for (int i = 0; i < 7; i++) {
+            branchBTime.deltaTime = (GMLReal) (77000.0 + i);
+            branchBTime.virtualOsTimeMs = 6666.0;
+            branchBTime.virtualSessionNanos = 5555.0;
+            TimeRecording_captureFrame(guardedTime, &branchBTime);
+            TimeRecording_finishFrame(guardedTime, &branchBTime);
+        }
+
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, "test_time_reload_missing.json", reloadTimeLivePath, 4, false),
+            "time reload rejects a missing checkpoint file");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadTimeCheckpointPath, reloadTimeLivePath, 101, false),
+            "time reload rejects a frame count beyond the checkpoint artifact length");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadTimeCheckpointPath, reloadTimeLivePath, -1, false),
+            "time reload rejects a negative frame count");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadTimeCheckpointPath, reloadTimeCheckpointPath, 50, false),
+            "time reload rejects redirecting the live output onto the checkpoint artifact");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(nullptr, reloadTimeCheckpointPath, reloadTimeLivePath, 50, false),
+            "time reload rejects a null recording");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, nullptr, reloadTimeLivePath, 50, false),
+            "time reload rejects a null checkpoint path");
+        CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadTimeCheckpointPath, nullptr, 50, false),
+            "time reload rejects a null live output path");
+
+        char* validTimeCheckpointText = readTextFile(reloadTimeCheckpointPath);
+        CHECK_TRUE(validTimeCheckpointText != nullptr, "time reload checkpoint artifact reads back");
+        if (validTimeCheckpointText != nullptr) {
+            const char* reloadInvalidTimePath = "test_time_reload_invalid.json";
+            char* sparseTime = nullptr;
+            {
+                const char* needle = "\"frames\":{\"0\"";
+                const char* found = strstr(validTimeCheckpointText, needle);
+                CHECK_TRUE(found != nullptr, "sparse time reload fixture needle exists");
+                if (found != nullptr) {
+                    size_t prefixLen = (size_t) (found - validTimeCheckpointText);
+                    size_t textLen = strlen(validTimeCheckpointText);
+                    sparseTime = (char*) malloc(textLen + 5);
+                    memcpy(sparseTime, validTimeCheckpointText, prefixLen);
+                    strcpy(sparseTime + prefixLen, "\"frames\":{\"99999\"");
+                    strcat(sparseTime + prefixLen, validTimeCheckpointText + prefixLen + strlen(needle));
+                }
+            }
+            if (sparseTime != nullptr) {
+                CHECK_TRUE(writeTextFile(reloadInvalidTimePath, sparseTime), "sparse time reload fixture write succeeds");
+                CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadInvalidTimePath, reloadTimeLivePath, 50, false),
+                    "time reload rejects sparse non-dense checkpoint artifacts");
+                free(sparseTime);
+            }
+            char* fractionalSession = nullptr;
+            {
+                const char* needle = "\"session_time_ns\":16000000";
+                const char* found = strstr(validTimeCheckpointText, needle);
+                CHECK_TRUE(found != nullptr, "fractional session reload fixture needle exists");
+                if (found != nullptr) {
+                    size_t prefixLen = (size_t) (found - validTimeCheckpointText);
+                    size_t textLen = strlen(validTimeCheckpointText);
+                    fractionalSession = (char*) malloc(textLen + 3);
+                    memcpy(fractionalSession, validTimeCheckpointText, prefixLen);
+                    strcpy(fractionalSession + prefixLen, "\"session_time_ns\":16000000.5");
+                    strcat(fractionalSession + prefixLen, validTimeCheckpointText + prefixLen + strlen(needle));
+                }
+            }
+            if (fractionalSession != nullptr) {
+                CHECK_TRUE(writeTextFile(reloadInvalidTimePath, fractionalSession), "fractional time reload fixture write succeeds");
+                CHECK_TRUE(!TimeRecording_reloadFromCheckpoint(guardedTime, reloadInvalidTimePath, reloadTimeLivePath, 50, false),
+                    "time reload rejects schema-invalid checkpoint artifacts");
+                free(fractionalSession);
+            }
+            remove(reloadInvalidTimePath);
+            free(validTimeCheckpointText);
+        }
+
+        CHECK_TRUE(guardedTime->isPlayback && !guardedTime->playbackEnded,
+            "failed time reloads leave playback engagement untouched");
+        CHECK_TRUE(guardedTime->playbackFrameCount == 100,
+            "failed time reloads leave the playback frame count untouched");
+        CHECK_DOUBLE(16000.0, guardedTime->playbackFrames[0].deltaTimeUs,
+            "failed time reloads leave playback frame content untouched");
+        CHECK_TRUE(arrlen(guardedTime->recordedFrames) == 7,
+            "failed time reloads leave the recorded buffer untouched");
+        if (arrlen(guardedTime->recordedFrames) == 7) {
+            bool timeUntouched = true;
+            for (int i = 0; i < 7; i++) {
+                if (guardedTime->recordedFrames[i].deltaTimeUs != 77000.0 + i) timeUntouched = false;
+            }
+            CHECK_TRUE(timeUntouched, "failed time reloads leave recorded frame content untouched");
+        }
+        CHECK_TRUE(guardedTime->recordFilePath == reloadTimeLivePath,
+            "failed time reloads leave the live output path untouched");
+        CHECK_TRUE(!guardedTime->hasRecordedInitFrame,
+            "failed time reloads leave the recorded init state untouched");
+        TimeRecording_free(guardedTime);
+    }
+
+    remove(reloadTimeCheckpointPath);
+    remove(reloadTimeLivePath);
+
     remove(timePath);
     Runner_clearVirtualTimeState(&source);
 

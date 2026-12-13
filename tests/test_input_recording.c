@@ -581,6 +581,275 @@ int main(void) {
     CHECK_FLOAT(0.0f, shielded.gamepads->slots[0].axisValue[0], "input shield erases live gamepad axis");
     freeRunner(&shielded);
 
+    // ===[ Checkpoint recording reload (R7) ]===
+    // Branch-A checkpoint artifact: 100 dense frames whose per-frame identity
+    // marker is mouseScreenX = 1000 + i. Frame zero presses 'Z' once and a
+    // gamepad stays connected from the start, so connection-scoped metadata
+    // must deep-copy across the reload.
+    const char* reloadCheckpointPath = "test_input_reload_checkpoint.json";
+    const char* reloadLivePath = "test_input_reload_live.json";
+    Runner reloadSource;
+    initRunner(&reloadSource);
+    reloadSource.gamepads->slots[0].connected = true;
+    reloadSource.gamepads->connectedCount = 1;
+    snprintf(reloadSource.gamepads->slots[0].description, sizeof(reloadSource.gamepads->slots[0].description), "%s", "ReloadPad");
+    snprintf(reloadSource.gamepads->slots[0].guid, sizeof(reloadSource.gamepads->slots[0].guid), "%s", "reload-pad-guid");
+    RunnerKeyboard_onKeyDown(reloadSource.keyboard, 'Z');
+    InputRecording* checkpointRecorder = InputRecording_createRecorder(reloadCheckpointPath);
+    for (int i = 0; i < 100; i++) {
+        reloadSource.mouse->screenX = 1000.0 + i;
+        reloadSource.mouse->screenY = 2000.0 + 0.5 * i;
+        InputRecording_captureFrame(checkpointRecorder, &reloadSource);
+        if (i == 0) RunnerKeyboard_beginFrame(reloadSource.keyboard);
+    }
+    CHECK_TRUE(InputRecording_save(checkpointRecorder), "reload checkpoint input artifact saves");
+    InputRecording_free(checkpointRecorder);
+    freeRunner(&reloadSource);
+
+    Runner reloadLive;
+    initRunner(&reloadLive);
+
+    // save@100 / load@50 shape at the API level: the live buffer holds 120
+    // branch-B frames (mouseScreenX 9000+i). Rewinding to frame 50 must
+    // replace it with exactly the checkpoint's 0..49 prefix loaded from the
+    // checkpoint file: never truncation that strands branch-B frames inside
+    // the prefix, never a splice of branch-B provenance onto branch-A.
+    InputRecording* liveRecording = InputRecording_createRecorder(reloadLivePath);
+    for (int i = 0; i < 120; i++) {
+        reloadLive.mouse->screenX = 9000.0 + i;
+        InputRecording_captureFrame(liveRecording, &reloadLive);
+    }
+    CHECK_TRUE(arrlen(liveRecording->recordedFrames) == 120, "branch-B live buffer is full before reload");
+
+    CHECK_TRUE(InputRecording_reloadFromCheckpoint(liveRecording, reloadCheckpointPath, reloadLivePath, 50, false),
+        "interactive checkpoint reload succeeds");
+    CHECK_TRUE(liveRecording->isRecording, "reloaded recording stays in live-record mode");
+    CHECK_TRUE(liveRecording->recordFilePath == reloadLivePath,
+        "reloaded record path remains the caller's live output path");
+    CHECK_TRUE(!liveRecording->isPlayback, "interactive reload disengages playback");
+    CHECK_TRUE(!liveRecording->playbackEnded, "interactive reload leaves no ended playback state");
+    CHECK_TRUE(liveRecording->lastAppliedPlaybackFrame == -1, "interactive reload resets lastAppliedPlaybackFrame");
+    CHECK_TRUE(arrlen(liveRecording->recordedFrames) == 50, "reload keeps exactly the checkpoint 0..N-1 prefix");
+    if (arrlen(liveRecording->recordedFrames) == 50) {
+        bool prefixMatchesCheckpoint = true;
+        bool prefixIsNotBranchB = true;
+        for (int i = 0; i < 50; i++) {
+            if (liveRecording->recordedFrames[i].mouseScreenX != 1000.0 + i) prefixMatchesCheckpoint = false;
+            if (liveRecording->recordedFrames[i].mouseScreenX == 9000.0 + i) prefixIsNotBranchB = false;
+        }
+        CHECK_TRUE(prefixMatchesCheckpoint, "reloaded prefix reproduces checkpoint frames 0..N-1 exactly");
+        CHECK_TRUE(prefixIsNotBranchB, "reloaded prefix is never spliced branch-B content");
+        CHECK_TRUE(arrlen(liveRecording->recordedFrames[0].gamepadMetadata) == 1,
+            "checkpoint gamepad metadata deep-copies into the reloaded prefix");
+        if (arrlen(liveRecording->recordedFrames[0].gamepadMetadata) == 1) {
+            CHECK_TRUE(strcmp(liveRecording->recordedFrames[0].gamepadMetadata[0].description, "ReloadPad") == 0,
+                "reloaded gamepad metadata description round-trips");
+            CHECK_TRUE(strcmp(liveRecording->recordedFrames[0].gamepadMetadata[0].guid, "reload-pad-guid") == 0,
+                "reloaded gamepad metadata guid round-trips");
+        }
+    }
+
+    // Future live capture appends after the prefix, so the next save is dense
+    // with no truncation and no splice.
+    for (int i = 0; i < 10; i++) {
+        reloadLive.mouse->screenX = 5000.0 + i;
+        InputRecording_captureFrame(liveRecording, &reloadLive);
+    }
+    CHECK_TRUE(arrlen(liveRecording->recordedFrames) == 60, "live capture appends densely after the reloaded prefix");
+    CHECK_TRUE(InputRecording_save(liveRecording), "reloaded recording saves a dense continuation log");
+    InputRecording* continuationVerify = InputRecording_tryCreatePlayer(reloadLivePath, nullptr);
+    CHECK_TRUE(continuationVerify != nullptr && continuationVerify->playbackFrameCount == 60,
+        "saved continuation log parses at exactly 60 dense frames");
+    if (continuationVerify != nullptr && continuationVerify->playbackFrameCount == 60) {
+        bool denseLineage = true;
+        for (int i = 0; i < 60; i++) {
+            double expected = i < 50 ? 1000.0 + i : 5000.0 + (i - 50);
+            if (continuationVerify->playbackFrames[i].mouseScreenX != expected) denseLineage = false;
+        }
+        CHECK_TRUE(denseLineage, "saved continuation log is checkpoint prefix then live frames with no splice");
+    }
+    if (continuationVerify != nullptr) InputRecording_free(continuationVerify);
+
+    // The loop's just-ended detector (wasEnded -> apply -> justEnded) can
+    // never fire after an interactive reload because playback is disengaged.
+    Runner interactiveDest;
+    initRunner(&interactiveDest);
+    bool wasEndedInteractive = liveRecording->playbackEnded;
+    InputRecording_applyPlaybackFrame(liveRecording, &interactiveDest, 50);
+    bool justEndedInteractive = liveRecording->isPlayback && !wasEndedInteractive && liveRecording->playbackEnded;
+    CHECK_TRUE(!justEndedInteractive, "interactive reload never raises inputPlaybackJustEnded");
+    CHECK_DOUBLE(0.0, interactiveDest.mouse->screenX, "interactive reload never reapplies recorded input");
+    InputRecording_free(liveRecording);
+    freeRunner(&interactiveDest);
+
+    // Deterministic-continuation oracle mode. InputRecording has no
+    // deterministicContinuation channel, so the pinned oracle state is
+    // isPlayback=true + playbackEnded=true: bitwise the same shape as the
+    // uninterrupted oracle lane's naturally exhausted recording, dense
+    // playback frames through N-1, and no fresh just-ended transition because
+    // the ended state is never newly observed.
+    InputRecording* oracleRecording = InputRecording_createRecorder(reloadLivePath);
+    for (int i = 0; i < 120; i++) {
+        reloadLive.mouse->screenX = 9000.0 + i;
+        InputRecording_captureFrame(oracleRecording, &reloadLive);
+    }
+    CHECK_TRUE(InputRecording_reloadFromCheckpoint(oracleRecording, reloadCheckpointPath, reloadLivePath, 50, true),
+        "oracle checkpoint reload succeeds");
+    CHECK_TRUE(oracleRecording->isRecording, "oracle reload stays in live-record mode");
+    CHECK_TRUE(oracleRecording->recordFilePath == reloadLivePath,
+        "oracle reload record path remains the caller's live output path");
+    CHECK_TRUE(oracleRecording->isPlayback, "oracle reload keeps input playback engaged");
+    CHECK_TRUE(oracleRecording->playbackEnded, "oracle reload pins input playback already-ended");
+    CHECK_TRUE(oracleRecording->playbackFrameCount == 50, "oracle playback frames are dense exactly through N-1");
+    CHECK_TRUE(oracleRecording->playbackFrames != nullptr, "oracle playback frame storage exists");
+    if (oracleRecording->playbackFrames != nullptr && oracleRecording->playbackFrameCount == 50) {
+        CHECK_DOUBLE(1000.0 + 49, oracleRecording->playbackFrames[49].mouseScreenX,
+            "oracle terminal playback frame is checkpoint frame N-1");
+        CHECK_DOUBLE(1000.0, oracleRecording->playbackFrames[0].mouseScreenX,
+            "oracle first playback frame is checkpoint frame zero");
+    }
+    CHECK_TRUE(oracleRecording->playbackHasMouse, "oracle reload preserves the mouse channel flag");
+    CHECK_TRUE(oracleRecording->playbackHasGamepads, "oracle reload preserves the gamepad channel flag");
+    CHECK_TRUE(oracleRecording->lastAppliedPlaybackFrame == -1, "oracle reload resets lastAppliedPlaybackFrame");
+    CHECK_TRUE(arrlen(oracleRecording->recordedFrames) == 50, "oracle recorded prefix matches checkpoint length");
+
+    // Ownership: recorded and playback copies of the same checkpoint frame
+    // must be independent deep copies, never aliased stb_ds arrays.
+    CHECK_TRUE(arrlen(oracleRecording->recordedFrames[0].keysPressed) == 1
+        && arrlen(oracleRecording->playbackFrames[0].keysPressed) == 1,
+        "oracle reload deep-copies key arrays into both channels");
+    if (arrlen(oracleRecording->recordedFrames[0].keysPressed) == 1
+        && arrlen(oracleRecording->playbackFrames[0].keysPressed) == 1) {
+        CHECK_TRUE(oracleRecording->recordedFrames[0].keysPressed != oracleRecording->playbackFrames[0].keysPressed,
+            "recorded and playback key arrays never alias");
+        CHECK_TRUE(oracleRecording->playbackFrames[0].keysPressed[0] == 'Z',
+            "playback key copy holds the checkpoint press");
+        oracleRecording->recordedFrames[0].keysPressed[0] = 'Q';
+        CHECK_TRUE(oracleRecording->playbackFrames[0].keysPressed[0] == 'Z',
+            "mutating the recorded copy never leaks into the playback copy");
+        oracleRecording->recordedFrames[0].keysPressed[0] = 'Z';
+    }
+    CHECK_TRUE(arrlen(oracleRecording->recordedFrames[0].gamepadMetadata) == 1
+        && arrlen(oracleRecording->playbackFrames[0].gamepadMetadata) == 1,
+        "oracle reload deep-copies metadata into both channels");
+    if (arrlen(oracleRecording->recordedFrames[0].gamepadMetadata) == 1
+        && arrlen(oracleRecording->playbackFrames[0].gamepadMetadata) == 1) {
+        CHECK_TRUE(oracleRecording->recordedFrames[0].gamepadMetadata != oracleRecording->playbackFrames[0].gamepadMetadata,
+            "recorded and playback metadata arrays never alias");
+    }
+
+    // Post-restore frame numbers are all >= N == playbackFrameCount, so no
+    // recorded frame can ever apply and the already-ended state never raises
+    // a fresh transition on the rewind.
+    Runner oracleDest;
+    initRunner(&oracleDest);
+    for (int frameNumber = 50; frameNumber < 53; frameNumber++) {
+        bool wasEnded = oracleRecording->playbackEnded;
+        InputRecording_applyPlaybackFrame(oracleRecording, &oracleDest, frameNumber);
+        bool justEnded = oracleRecording->isPlayback && !wasEnded && oracleRecording->playbackEnded;
+        CHECK_TRUE(!justEnded, "oracle reload never raises a spurious inputPlaybackJustEnded transition");
+    }
+    CHECK_DOUBLE(0.0, oracleDest.mouse->screenX, "oracle playback never applies frames beyond the dense prefix");
+    CHECK_TRUE(!oracleDest.keyboard->keyDown['Z'], "oracle continuation input stays neutral");
+    InputRecording_free(oracleRecording);
+    freeRunner(&oracleDest);
+
+    // Boundary shapes: N covering the whole artifact is legal, and a frame-zero
+    // restore reloads an empty prefix.
+    InputRecording* fullReload = InputRecording_createRecorder(reloadLivePath);
+    CHECK_TRUE(InputRecording_reloadFromCheckpoint(fullReload, reloadCheckpointPath, reloadLivePath, 100, false),
+        "reload accepts a frame count covering the full artifact");
+    CHECK_TRUE(arrlen(fullReload->recordedFrames) == 100, "full-length reload keeps all 100 frames");
+    InputRecording_free(fullReload);
+
+    InputRecording* zeroReload = InputRecording_createRecorder(reloadLivePath);
+    CHECK_TRUE(InputRecording_reloadFromCheckpoint(zeroReload, reloadCheckpointPath, reloadLivePath, 0, false),
+        "reload accepts a zero frame count for a frame-zero restore");
+    CHECK_TRUE(arrlen(zeroReload->recordedFrames) == 0, "zero-length reload leaves an empty recorded prefix");
+    InputRecording_free(zeroReload);
+
+    // Validation failures must reject cleanly without mutating the live
+    // object: no truncation, no partial prefix installation, no flag drift.
+    InputRecording* guarded = InputRecording_createPlayer(reloadCheckpointPath, reloadLivePath);
+    CHECK_TRUE(guarded != nullptr, "guarded playback+record object opens");
+    if (guarded != nullptr) {
+        for (int i = 0; i < 7; i++) {
+            reloadLive.mouse->screenX = 7000.0 + i;
+            InputRecording_captureFrame(guarded, &reloadLive);
+        }
+
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, "test_input_reload_missing.json", reloadLivePath, 4, false),
+            "reload rejects a missing checkpoint file");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadCheckpointPath, reloadLivePath, 101, false),
+            "reload rejects a frame count beyond the checkpoint artifact length");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadCheckpointPath, reloadLivePath, -1, false),
+            "reload rejects a negative frame count");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadCheckpointPath, reloadCheckpointPath, 50, false),
+            "reload rejects redirecting the live output onto the checkpoint artifact");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(nullptr, reloadCheckpointPath, reloadLivePath, 50, false),
+            "reload rejects a null recording");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, nullptr, reloadLivePath, 50, false),
+            "reload rejects a null checkpoint path");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadCheckpointPath, nullptr, 50, false),
+            "reload rejects a null live output path");
+
+        // Legacy v1 artifacts are not dense canonical logs and must be
+        // rejected as checkpoint provenance even when they parse.
+        const char* reloadV1Path = "test_input_reload_v1.json";
+        CHECK_TRUE(writeTextFile(reloadV1Path, "{\"0\":{\"keysPressed\":[90],\"keysReleased\":[]}}\n"),
+            "v1 reload fixture write succeeds");
+        CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadV1Path, reloadLivePath, 1, false),
+            "reload rejects non-canonical v1 checkpoint artifacts");
+        remove(reloadV1Path);
+
+        // Sparse/corrupt v2 artifacts are rejected by the strict container
+        // validation underneath the reload.
+        char* validCheckpointText = readTextFile(reloadCheckpointPath);
+        CHECK_TRUE(validCheckpointText != nullptr, "reload checkpoint artifact reads back");
+        if (validCheckpointText != nullptr) {
+            const char* reloadInvalidPath = "test_input_reload_invalid.json";
+            char* sparse = replaceOnce(validCheckpointText, "\"frames\":{\"0\"", "\"frames\":{\"99999\"");
+            CHECK_TRUE(sparse != nullptr, "sparse reload fixture mutation succeeds");
+            if (sparse != nullptr) {
+                CHECK_TRUE(writeTextFile(reloadInvalidPath, sparse), "sparse reload fixture write succeeds");
+                CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadInvalidPath, reloadLivePath, 50, false),
+                    "reload rejects sparse non-dense checkpoint artifacts");
+                free(sparse);
+            }
+            char* wrongType = replaceOnce(validCheckpointText, "\"connectedMask\":1", "\"connectedMask\":true");
+            CHECK_TRUE(wrongType != nullptr, "wrong-type reload fixture mutation succeeds");
+            if (wrongType != nullptr) {
+                CHECK_TRUE(writeTextFile(reloadInvalidPath, wrongType), "wrong-type reload fixture write succeeds");
+                CHECK_TRUE(!InputRecording_reloadFromCheckpoint(guarded, reloadInvalidPath, reloadLivePath, 50, false),
+                    "reload rejects schema-invalid checkpoint artifacts");
+                free(wrongType);
+            }
+            remove(reloadInvalidPath);
+            free(validCheckpointText);
+        }
+
+        CHECK_TRUE(guarded->isPlayback && !guarded->playbackEnded,
+            "failed reloads leave playback engagement untouched");
+        CHECK_TRUE(guarded->playbackFrameCount == 100, "failed reloads leave the playback frame count untouched");
+        CHECK_TRUE(guarded->playbackFrames[0].mouseScreenX == 1000.0,
+            "failed reloads leave playback frame content untouched");
+        CHECK_TRUE(arrlen(guarded->recordedFrames) == 7, "failed reloads leave the recorded buffer untouched");
+        if (arrlen(guarded->recordedFrames) == 7) {
+            bool untouched = true;
+            for (int i = 0; i < 7; i++) {
+                if (guarded->recordedFrames[i].mouseScreenX != 7000.0 + i) untouched = false;
+            }
+            CHECK_TRUE(untouched, "failed reloads leave recorded frame content untouched");
+        }
+        CHECK_TRUE(guarded->recordFilePath == reloadLivePath, "failed reloads leave the live output path untouched");
+        CHECK_TRUE(guarded->isRecording, "failed reloads leave live-record mode untouched");
+        InputRecording_free(guarded);
+    }
+
+    freeRunner(&reloadLive);
+    remove(reloadCheckpointPath);
+    remove(reloadLivePath);
+
     freeRunner(&source);
     freeRunner(&dest);
 

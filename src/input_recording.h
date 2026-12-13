@@ -218,4 +218,70 @@ AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording
 bool TimeRecording_writeFrame(FILE* file, const Runner* runner);
 bool TimeRecording_readFrame(FILE* file, Runner* runner);
 
+// ===[ Checkpoint recording reload (R7) ]===
+//
+// A semantic restore rewinds the simulation to a checkpoint captured at frame
+// N. The live recording objects can hold arbitrarily long foreign branch
+// content at that point, so they must be reseeded from the checkpoint's own
+// recording artifacts: the branch artifact written from then on is exactly
+// the checkpoint lineage plus the new live continuation. These APIs reload
+// the checkpoint prefix into the EXISTING object (callers hold the pointer)
+// in live-record mode.
+//
+// Shared guarantees:
+// - The recorded prefix is exactly the checkpoint file's frames 0..N-1,
+//   deep-copied out of the checkpoint artifact. This is never a truncation of
+//   the live in-process buffer (which would keep foreign branch frames) and
+//   never a splice of checkpoint and live content; future live capture
+//   appends after the prefix, so the next save stays dense.
+// - Every array channel (key lists, gamepad metadata, audio track positions,
+//   randomize seeds) is deep-copied; recorded and playback copies never alias
+//   each other or the parsed artifact.
+// - Validation is total before mutation: the artifact must parse as a dense
+//   canonical log under the same strict schema as playback loading (input
+//   artifacts must additionally be format v2; legacy v1 logs are not valid
+//   checkpoint provenance), restoredFrameCount must be non-negative and no
+//   larger than the artifact's frame count, and recordFilePath must be
+//   non-null and different from the checkpoint artifact path (a caller mixup
+//   would otherwise overwrite checkpoint provenance on the next save). On any
+//   failure the function returns false and the live object is completely
+//   unmodified.
+// - recordFilePath is the caller's live output path: ordinarily the same path
+//   the recording was created with, so the live output artifact remains
+//   stable across the reload.
+//
+// Playback-state contract:
+// - Normal interactive restores (deterministicContinuation=false) disengage
+//   playback entirely: isPlayback=false, playbackEnded=false, and no playback
+//   frames are retained, so no inputPlaybackJustEnded transition can ever
+//   fire on the rewind.
+// - Deterministic-continuation oracle restores (deterministicContinuation=true,
+//   mirroring globalTimeRecording->deterministicContinuation at the call site)
+//   KEEP a pinned already-exhausted playback shape that matches the
+//   uninterrupted oracle lane's naturally exhausted recording:
+//   isPlayback=true, playbackEnded=true, playbackFrames dense exactly through
+//   frame N-1 (terminal frame valid), playbackFrameCount=N, and
+//   lastAppliedPlaybackFrame=-1 for input. Every post-restore frame number is
+//   >= N == playbackFrameCount, so no recorded frame can ever apply, and
+//   because playbackEnded is never newly observed, the loop's just-ended
+//   detector can never fire a spurious transition. InputRecording has no
+//   deterministicContinuation channel, so isPlayback=true + playbackEnded=true
+//   is the pinned input oracle state. TimeRecording additionally sets
+//   deterministicContinuation=true, and because isPlayback stays true its
+//   applyPlaybackFrame reaches the continuation branch, synthesizing virtual
+//   time off the reloaded terminal frame N-1.
+// - TimeRecording reload also restores the checkpoint's init TimeFrame into
+//   recordedInitFrame and sets hasRecordedInitFrame=true (without it the next
+//   TimeRecording_save would refuse the artifact), deep-copying the init
+//   audio/randomize arrays, and carries the artifact's boot RNG provenance
+//   (initialRandomSeed/hasInitialRandomSeed) forward as recording provenance.
+//   Oracle mode deep-copies playbackInitFrame as well; in interactive mode
+//   the playback side is empty.
+//
+// Edge shapes: restoredFrameCount==0 reloads an empty prefix for a frame-zero
+// restore (oracle continuation then has no terminal frame and degenerates to
+// a no-op); restoredFrameCount equal to the artifact's frame count is legal.
+bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* checkpointInputPath, const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation);
+bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* checkpointTimePath, const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation);
+
 #endif /* _BS_INPUT_RECORDING_H_ */

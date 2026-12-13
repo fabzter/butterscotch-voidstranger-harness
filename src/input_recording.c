@@ -2001,6 +2001,234 @@ bool TimeRecording_save(TimeRecording* recording) {
     return true;
 }
 
+// ===[ Checkpoint recording reload (R7) ]===
+
+// Deep-copy one input frame: scalar channels by value, every stb_ds array
+// reallocated so the copy never aliases the source or any sibling copy.
+static InputFrame InputFrame_copy(const InputFrame* source) {
+    InputFrame copy = {0};
+    if (source == nullptr) return copy;
+    copy = *source;
+    copy.keysPressed = nullptr;
+    copy.keysReleased = nullptr;
+    copy.gamepadMetadata = nullptr;
+    repeat(arrlen(source->keysPressed), i) arrput(copy.keysPressed, source->keysPressed[i]);
+    repeat(arrlen(source->keysReleased), i) arrput(copy.keysReleased, source->keysReleased[i]);
+    repeat(arrlen(source->gamepadMetadata), i) arrput(copy.gamepadMetadata, source->gamepadMetadata[i]);
+    return copy;
+}
+
+bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* checkpointInputPath, const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation) {
+    if (recording == nullptr || checkpointInputPath == nullptr || recordFilePath == nullptr) {
+        logError("InputRecording_reloadFromCheckpoint: null argument\n");
+        return false;
+    }
+    if (restoredFrameCount < 0) {
+        logError("InputRecording_reloadFromCheckpoint: negative frame count %d\n", (int) restoredFrameCount);
+        return false;
+    }
+    if (strcmp(recordFilePath, checkpointInputPath) == 0) {
+        logError("InputRecording_reloadFromCheckpoint: live output path '%s' must differ from the checkpoint artifact path\n", recordFilePath);
+        return false;
+    }
+
+    // Parse with the full strict container validation. Nothing about the live
+    // object changes unless every check below succeeds.
+    InputRecording* parsed = InputRecording_tryCreatePlayer(checkpointInputPath, nullptr);
+    if (parsed == nullptr) return false;
+
+    // Checkpoint provenance is always a dense canonical v2 log. Legacy v1
+    // artifacts are sparse-tolerant transition-only keyboard logs and cannot
+    // seed a faithful branch prefix.
+    if (parsed->playbackFormatVersion != INPUT_RECORDING_FORMAT_V2) {
+        logError("InputRecording_reloadFromCheckpoint: checkpoint artifact '%s' is not a dense canonical v2 input log\n", checkpointInputPath);
+        InputRecording_free(parsed);
+        return false;
+    }
+    if (parsed->playbackFrameCount < restoredFrameCount) {
+        logError("InputRecording_reloadFromCheckpoint: checkpoint artifact '%s' holds %d frames, fewer than the requested %d frame prefix\n",
+            checkpointInputPath, (int) parsed->playbackFrameCount, (int) restoredFrameCount);
+        InputRecording_free(parsed);
+        return false;
+    }
+
+    // Deep-copy the checkpoint prefix before touching the live object. The
+    // recorded channel and the oracle playback channel each own independent
+    // arrays, so post-reload mutation of one never leaks into the other.
+    InputFrame* recordedCopy = nullptr;
+    repeat(restoredFrameCount, frameIndex) {
+        InputFrame frameCopy = InputFrame_copy(&parsed->playbackFrames[frameIndex]);
+        arrput(recordedCopy, frameCopy);
+    }
+
+    InputFrame* playbackCopy = nullptr;
+    bool playbackHasMouse = false;
+    bool playbackHasGamepads = false;
+    if (deterministicContinuation && restoredFrameCount > 0) {
+        playbackCopy = (InputFrame*) safeCalloc((size_t) restoredFrameCount, sizeof(InputFrame));
+        repeat(restoredFrameCount, frameIndex) {
+            playbackCopy[frameIndex] = InputFrame_copy(&parsed->playbackFrames[frameIndex]);
+            if (parsed->playbackFrames[frameIndex].hasMouse) playbackHasMouse = true;
+            if (parsed->playbackFrames[frameIndex].hasGamepads) playbackHasGamepads = true;
+        }
+    }
+
+    // Commit: destroy the old live content (any foreign branch lineage dies
+    // here) and install the checkpoint lineage in one uninterrupted sequence.
+    if (recording->recordedFrames != nullptr) {
+        repeat(arrlen(recording->recordedFrames), i) {
+            InputFrame_destroy(&recording->recordedFrames[i]);
+        }
+        arrfree(recording->recordedFrames);
+    }
+    if (recording->playbackFrames != nullptr) {
+        repeat(recording->playbackFrameCount, i) {
+            InputFrame_destroy(&recording->playbackFrames[i]);
+        }
+        free(recording->playbackFrames);
+    }
+
+    recording->recordedFrames = recordedCopy;
+    recording->isRecording = true;
+    recording->recordFilePath = recordFilePath;
+    recording->lastAppliedPlaybackFrame = -1;
+
+    if (deterministicContinuation) {
+        // Oracle lanes pin the shape of the uninterrupted lane's naturally
+        // exhausted recording: playback stays engaged but already ended, so
+        // frames at or beyond N never apply and the just-ended transition
+        // never refires. InputRecording has no deterministicContinuation
+        // channel; isPlayback=true + playbackEnded=true is the pinned state.
+        recording->isPlayback = true;
+        recording->playbackEnded = true;
+        recording->playbackFrames = playbackCopy;
+        recording->playbackFrameCount = restoredFrameCount;
+        recording->playbackHasMouse = playbackHasMouse;
+        recording->playbackHasGamepads = playbackHasGamepads;
+        recording->playbackFormatVersion = INPUT_RECORDING_FORMAT_V2;
+    } else {
+        recording->isPlayback = false;
+        recording->playbackEnded = false;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = 0;
+        recording->playbackHasMouse = false;
+        recording->playbackHasGamepads = false;
+        recording->playbackFormatVersion = 0;
+    }
+
+    InputRecording_free(parsed);
+    logInfo("InputRecording: Reloaded %d checkpoint frames from '%s' into live-record mode%s\n",
+        (int) restoredFrameCount, checkpointInputPath, deterministicContinuation ? " (oracle continuation)" : "");
+    return true;
+}
+
+bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* checkpointTimePath, const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation) {
+    if (recording == nullptr || checkpointTimePath == nullptr || recordFilePath == nullptr) {
+        logError("TimeRecording_reloadFromCheckpoint: null argument\n");
+        return false;
+    }
+    if (restoredFrameCount < 0) {
+        logError("TimeRecording_reloadFromCheckpoint: negative frame count %d\n", (int) restoredFrameCount);
+        return false;
+    }
+    if (strcmp(recordFilePath, checkpointTimePath) == 0) {
+        logError("TimeRecording_reloadFromCheckpoint: live output path '%s' must differ from the checkpoint artifact path\n", recordFilePath);
+        return false;
+    }
+
+    // Parse with the full strict container validation. Nothing about the live
+    // object changes unless every check below succeeds.
+    TimeRecording* parsed = TimeRecording_tryCreatePlayer(checkpointTimePath, nullptr);
+    if (parsed == nullptr) return false;
+
+    if (parsed->playbackFrameCount < restoredFrameCount) {
+        logError("TimeRecording_reloadFromCheckpoint: checkpoint artifact '%s' holds %d frames, fewer than the requested %d frame prefix\n",
+            checkpointTimePath, (int) parsed->playbackFrameCount, (int) restoredFrameCount);
+        TimeRecording_free(parsed);
+        return false;
+    }
+
+    // Deep-copy the checkpoint prefix, the init frame, and boot provenance
+    // before touching the live object.
+    TimeFrame* recordedCopy = nullptr;
+    repeat(restoredFrameCount, frameIndex) {
+        TimeFrame frameCopy = TimeFrame_copy(&parsed->playbackFrames[frameIndex]);
+        arrput(recordedCopy, frameCopy);
+    }
+    TimeFrame recordedInitCopy = TimeFrame_copy(&parsed->playbackInitFrame);
+
+    TimeFrame* playbackCopy = nullptr;
+    TimeFrame playbackInitCopy = {0};
+    if (deterministicContinuation) {
+        if (restoredFrameCount > 0) {
+            playbackCopy = (TimeFrame*) safeCalloc((size_t) restoredFrameCount, sizeof(TimeFrame));
+            repeat(restoredFrameCount, frameIndex) {
+                playbackCopy[frameIndex] = TimeFrame_copy(&parsed->playbackFrames[frameIndex]);
+            }
+        }
+        playbackInitCopy = TimeFrame_copy(&parsed->playbackInitFrame);
+    }
+    uint32_t initialRandomSeed = parsed->initialRandomSeed;
+    bool hasInitialRandomSeed = parsed->hasInitialRandomSeed;
+
+    // Commit: destroy the old live content and install the checkpoint
+    // lineage in one uninterrupted sequence.
+    if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
+    memset(&recording->recordedInitFrame, 0, sizeof(TimeFrame));
+    recording->hasRecordedInitFrame = false;
+    if (recording->hasPlaybackInitFrame) TimeFrame_destroy(&recording->playbackInitFrame);
+    memset(&recording->playbackInitFrame, 0, sizeof(TimeFrame));
+    recording->hasPlaybackInitFrame = false;
+    if (recording->recordedFrames != nullptr) {
+        repeat(arrlen(recording->recordedFrames), i) {
+            TimeFrame_destroy(&recording->recordedFrames[i]);
+        }
+        arrfree(recording->recordedFrames);
+    }
+    if (recording->playbackFrames != nullptr) {
+        repeat(recording->playbackFrameCount, i) {
+            TimeFrame_destroy(&recording->playbackFrames[i]);
+        }
+        free(recording->playbackFrames);
+    }
+
+    recording->recordedFrames = recordedCopy;
+    recording->recordedInitFrame = recordedInitCopy;
+    recording->hasRecordedInitFrame = true;
+    recording->initialRandomSeed = initialRandomSeed;
+    recording->hasInitialRandomSeed = hasInitialRandomSeed;
+    recording->frameEntropyPendingFinalize = false;
+    recording->isRecording = true;
+    recording->recordFilePath = recordFilePath;
+
+    if (deterministicContinuation) {
+        // Time playback must stay engaged: applyPlaybackFrame early-returns on
+        // !isPlayback before the deterministic-continuation branch, so oracle
+        // lanes pin isPlayback=true + playbackEnded=true with continuation
+        // armed. The dense playback array ends exactly at terminal frame N-1,
+        // the base the continuation synthesizes every post-restore frame from.
+        recording->isPlayback = true;
+        recording->playbackEnded = true;
+        recording->deterministicContinuation = true;
+        recording->playbackFrames = playbackCopy;
+        recording->playbackFrameCount = restoredFrameCount;
+        recording->playbackInitFrame = playbackInitCopy;
+        recording->hasPlaybackInitFrame = true;
+    } else {
+        recording->isPlayback = false;
+        recording->playbackEnded = false;
+        recording->deterministicContinuation = false;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = 0;
+        recording->hasPlaybackInitFrame = false;
+    }
+
+    TimeRecording_free(parsed);
+    logInfo("TimeRecording: Reloaded init + %d checkpoint frames from '%s' into live-record mode%s\n",
+        (int) restoredFrameCount, checkpointTimePath, deterministicContinuation ? " (oracle continuation)" : "");
+    return true;
+}
+
 bool TimeRecording_isPlaybackActive(TimeRecording* recording) {
     return recording != nullptr && recording->isPlayback && !recording->playbackEnded;
 }
