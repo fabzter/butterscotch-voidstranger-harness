@@ -238,6 +238,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"capture-semantic-frame", required_argument, nullptr, 1027},
       {"save-state-protocol", required_argument, nullptr, 1028},
       {"test-fail-semantic-install-stage", required_argument, nullptr, 1029},
+      {"test-fail-save-state-flush-operation", required_argument, nullptr, 1030},
 #if ENABLE_P1B_SPIKES
       {"spike-graph-dump", required_argument, nullptr, 1022},
       {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -274,6 +275,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
   args->exitAtFrame = -1;
   args->captureSemanticFrame = -1;
   args->saveStateProtocolVersion = 1;
+  args->testFailSaveStateFlushOperation = nullptr;
 #if ENABLE_P1B_SPIKES
   args->spikeGraphDumpFrame = -1;
 #endif
@@ -715,6 +717,16 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       }
       args->testFailSemanticInstallStage = optarg;
       break;
+    case 1030:
+      if (strcmp(optarg, "snapshot") != 0 && strcmp(optarg, "load") != 0 &&
+          strcmp(optarg, "autosave") != 0) {
+        logError("Invalid --test-fail-save-state-flush-operation value '%s' "
+                 "(expected snapshot|load|autosave)\n",
+                 optarg);
+        exit(1);
+      }
+      args->testFailSaveStateFlushOperation = optarg;
+      break;
 #if ENABLE_P1B_SPIKES
     case 1022:
       args->spikeGraphDumpPath = optarg;
@@ -1029,6 +1041,11 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
 
   if (args->testFailSemanticInstallStage != nullptr && args->saveStateDir == nullptr) {
     logError("--test-fail-semantic-install-stage requires --save-state-dir\n");
+    exit(1);
+  }
+
+  if (args->testFailSaveStateFlushOperation != nullptr && args->saveStateDir == nullptr) {
+    logError("--test-fail-save-state-flush-operation requires --save-state-dir\n");
     exit(1);
   }
 

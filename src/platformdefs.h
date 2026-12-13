@@ -184,6 +184,11 @@ typedef struct {
   // fails Runner_commitSemanticInstall at entry, immediately after teardown.
   // Null means off. Meaningful only with --save-state-protocol v2.
   const char *testFailSemanticInstallStage;
+  // Test-only pre-publication flush fault. One of "snapshot", "load", or
+  // "autosave"; the matching v2 operation behaves exactly as if its local
+  // input/time recording flush failed before request.json exists. Null means
+  // off. Meaningful only with --save-state-protocol v2.
+  const char *testFailSaveStateFlushOperation;
 #if ENABLE_P1B_SPIKES
   // P1b Phase 0 spike: donor-slice graph dump writer. When both are set, the
   // post-full-frame boundary at the matching frameCount walks the live

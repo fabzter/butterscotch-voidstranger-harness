@@ -1089,9 +1089,16 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     bool isLoad = operation == SAVE_STATE_OPERATION_LOAD;
 
     uint64_t waitStart = nowNanos();
-    if (!isSelect && !saveStateFlushRecordings()) {
-        logError("SaveState: v2 %s operation aborted before request publication because the recording flush failed\n",
-            operationName);
+    bool injectedFlushFailure = args->testFailSaveStateFlushOperation != nullptr &&
+        strcmp(args->testFailSaveStateFlushOperation, operationName) == 0;
+    if (!isSelect && (injectedFlushFailure || !saveStateFlushRecordings())) {
+        if (injectedFlushFailure) {
+            logError("SaveState: v2 %s operation aborted before request publication by injected recording-flush fault\n",
+                operationName);
+        } else {
+            logError("SaveState: v2 %s operation aborted before request publication because the recording flush failed\n",
+                operationName);
+        }
         return SAVE_STATE_V2_NOT_STARTED;
     }
 
@@ -3370,11 +3377,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                 bool isTestControlOp = op->testControlIndex >= 0;
                 bool isCaptureOp = op->operation == SAVE_STATE_OPERATION_SNAPSHOT ||
                     op->operation == SAVE_STATE_OPERATION_AUTOSAVE;
-                // Non-capture control ops keep their one-attempt-permanent
-                // semantics. Capture ops are different: their one-shot flag is
-                // burned only when the controller accepts the staged artifact;
-                // a pre-publication failure or response.error merely blocks
-                // retries while the timeline remains frozen at this boundary.
+                // Control ops burn their one-shot once the operation genuinely
+                // starts. Capture ops are stricter still: their flag is burned
+                // only when the controller accepts the staged artifact. Any
+                // pre-publication NOT_STARTED outcome is not an operation at
+                // all, so consumption is deferred and retries are merely blocked
+                // while the timeline remains frozen at this boundary.
                 if (isTestControlOp && !isCaptureOp) {
                     testControlConsumed[op->testControlIndex] = true;
                     testControlRetryBlocked[op->testControlIndex] = false;
@@ -3396,7 +3404,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                         &lastFrameStartTime, &lastFrameTime);
                     keepRunning = outcome != SAVE_STATE_V2_CLOSED && outcome != SAVE_STATE_V2_COMMITTED_CLOSED;
                     committed = outcome == SAVE_STATE_V2_COMMITTED || outcome == SAVE_STATE_V2_COMMITTED_CLOSED;
-                    if (isTestControlOp && isCaptureOp) {
+                    if (isTestControlOp && outcome == SAVE_STATE_V2_NOT_STARTED) {
+                        testControlConsumed[op->testControlIndex] = false;
+                        testControlRetryBlocked[op->testControlIndex] = true;
+                        logInfo("SaveState: test-control op %d never started at input frame %d; one-shot consumption deferred\n",
+                            (int) op->testControlIndex, inputFrameCount);
+                    } else if (isTestControlOp && isCaptureOp) {
                         if (outcome == SAVE_STATE_V2_ACCEPTED) {
                             testControlConsumed[op->testControlIndex] = true;
                             testControlRetryBlocked[op->testControlIndex] = false;
