@@ -1387,6 +1387,48 @@ if(PLATFORM STREQUAL "cli")
     )
     add_test(NAME overlay_hermetic COMMAND test_overlay_hermetic)
 
+    # Natural surface-install failure proof: drives the production chain
+    # install_surfaces_meta -> vtable installSurfaceTable ->
+    # GLCommon_installSurfaceTable in a hidden GL window with a serialized
+    # slot whose driver-illegal dimensions (positive, wire-valid, below
+    # INT32_MAX, above GL_MAX_TEXTURE_SIZE) make the driver itself refuse
+    # construction mid-build. No fault hooks anywhere in the chain; asserts
+    # verbatim diagnostic propagation and byte-identical live-table
+    # fail-close. Same hidden-window GL harness shape as the spike pixel
+    # proof, so it is sdl2-backend only.
+    if(BACKEND STREQUAL "sdl2")
+        add_executable(test_install_surface_natural_failure
+            tests/test_install_surface_natural_failure.c
+            src/gl/gl_renderer.c
+            src/gl_common/gl_common.c
+            src/snapshot/capture_surfaces_meta.c
+            src/snapshot/vssnap.c
+            src/snapshot/vssnap_chunks.c
+            src/snapshot/sha256.c
+            src/backends/sdl2.c
+            src/default_font/default_font.c
+            src/default_font/jetbrains_mono_extrabold_font.c
+            src/log.c
+            src/gettime.c
+        )
+        target_include_directories(test_install_surface_natural_failure PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gl
+            ${CMAKE_SOURCE_DIR}/src/gl_common
+            ${CMAKE_SOURCE_DIR}/src/image
+            ${CMAKE_SOURCE_DIR}/vendor/glad/include
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/image
+            ${SDL2_INCLUDE_DIRS}
+        )
+        target_link_directories(test_install_surface_natural_failure PRIVATE ${SDL2_LIBRARY_DIRS})
+        target_link_libraries(test_install_surface_natural_failure PRIVATE glad butterscotch_miniz ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(NOT MSVC)
+            target_link_libraries(test_install_surface_natural_failure PRIVATE m)
+        endif()
+        add_test(NAME install_surface_natural_failure COMMAND test_install_surface_natural_failure)
+    endif()
+
     # rr2-C-P1-10: compile every install/teardown workload translation unit
     # directly into this target. Linking the precompiled snapshot/model static
     # libraries would leave their malloc/calloc/realloc/free/strdup calls
