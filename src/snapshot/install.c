@@ -1829,6 +1829,60 @@ install_verify_graph_object_coverage(PreparedSemanticSnapshot *prepared,
   return true;
 }
 
+static bool install_validate_surface_metadata(const SemanticSnapshot *snapshot,
+                                              CaptureInstancesError *error) {
+  const bool featureBit = (snapshot->meta.semanticFeatureFlags &
+                           VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA) != 0;
+  const bool hasSurf = snapshot->surfBytes != nullptr ||
+                       snapshot->surfLen != 0 || snapshot->surf != nullptr;
+  if (featureBit != hasSurf) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_WIRE,
+        "semanticFeatureFlags bit0/SURF coherence violation: bit %s but SURF "
+        "is %s",
+        featureBit ? "set" : "clear", hasSurf ? "present" : "absent");
+  }
+  if (!hasSurf)
+    return true;
+  if (snapshot->surfBytes == nullptr || snapshot->surfLen == 0 ||
+      snapshot->surf == nullptr) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_WIRE,
+        "SURF byte/object coherence violation: canonical bytes and decoded "
+        "object must both be present");
+  }
+  const char *invalid = vssnap_surf_validate_wire_shape(snapshot->surf);
+  if (invalid != nullptr) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "SURF wire shape invalid: %s", invalid);
+  }
+  if (snapshot->surf->applicationSurfaceId !=
+      snapshot->inst->applicationSurfaceId) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "SURF applicationSurfaceId %d does not match INST "
+                         "applicationSurfaceId %d",
+                         snapshot->surf->applicationSurfaceId,
+                         snapshot->inst->applicationSurfaceId);
+  }
+
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  if (!vssnap_surf_encode_wire(snapshot->surf, &writer) || writer.error) {
+    vssnap_wire_writer_free(&writer);
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "SURF canonical re-encode failed");
+  }
+  const bool canonical =
+      writer.len == snapshot->surfLen &&
+      memcmp(writer.bytes, snapshot->surfBytes, snapshot->surfLen) == 0;
+  vssnap_wire_writer_free(&writer);
+  if (!canonical) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "SURF canonical bytes do not match decoded object");
+  }
+  return true;
+}
+
 static bool install_prepare_validate_inputs(Runner *runner,
                                             const SemanticSnapshot *snapshot,
                                             const InstallPlan *plan,
@@ -1851,6 +1905,7 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
         "semantic snapshot is missing a required decoded chunk");
   }
+  if (!install_validate_surface_metadata(snapshot, error)) return false;
   if (!runner->dataWin->hasSha256 ||
       memcmp(runner->dataWin->sha256, snapshot->meta.donorSha256, 32) != 0) {
     return install_error(
@@ -1863,6 +1918,13 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
         "render/audio install callbacks are not representable in Phase 2");
   }
+  if (snapshot->surf != nullptr &&
+      (plan == nullptr || plan->installSurfaces == nullptr)) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+        "snapshot contains SURF metadata but install plan lacks "
+        "installSurfaces callback");
+  }
   return true;
 }
 
@@ -1871,7 +1933,9 @@ static bool install_prepare_validate_inputs(Runner *runner,
  * boundary live in different translation units; production runs never set it.
  * "preflight" and "staging" fail the prepare pipeline at their stage
  * boundaries; "post-teardown" fails commit at entry, immediately after the
- * ordered teardown has already destroyed the live semantic world. */
+ * ordered teardown has already destroyed the live semantic world;
+ * "surface-alloc" fails after the ownership transfer immediately before the
+ * surface backend allocation hook. */
 static char installTestFaultStage[32] = "";
 
 void SemanticInstall_setTestFaultStage(const char *stage) {
@@ -2184,6 +2248,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
                           "runner vmContext is null");
   }
 
+  if (prepared->snapshot != nullptr && prepared->snapshot->surf != nullptr &&
+      (plan == nullptr || plan->installSurfaces == nullptr)) {
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "snapshot contains SURF metadata but install plan lacks "
+        "installSurfaces callback");
+  }
+
   if (install_test_fault_active("post-teardown")) {
     // The commit-stage stub: this fires after the ordered teardown destroyed
     // the live semantic world, so the runner is no longer resumable. The
@@ -2204,6 +2277,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
   install_free_input_states(&prepared->runner);
   const SemanticSnapshot *snapshot = prepared->snapshot;
 
+  if (install_test_fault_active("surface-alloc")) {
+    // This is the real post-transfer surface-allocation failure point. The
+    // semantic world has already been swapped in; only process-exit cleanup
+    // invariants remain meaningful after this failure.
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(INSTALL_RESULT_BACKEND_FAILURE,
+                          "injected semantic install fault at stage surface-alloc");
+  }
+
   if (plan != nullptr && plan->installSurfaces != nullptr) {
     CaptureInstancesError error;
     memset(&error, 0, sizeof(error));
@@ -2215,4 +2297,12 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
   }
   PreparedSemanticSnapshot_free(prepared);
   return install_result(INSTALL_RESULT_OK, "");
+}
+
+void SemanticInstall_rebaseVirtualTimeRelease(
+    Runner *runner, uint64_t realtimeAnchorNanos,
+    uint64_t monotonicAnchorNanos) {
+  if (runner == nullptr) return;
+  runner->virtualTimeReleaseRealtimeNanos = realtimeAnchorNanos;
+  runner->virtualTimeReleaseMonotonicNanos = monotonicAnchorNanos;
 }

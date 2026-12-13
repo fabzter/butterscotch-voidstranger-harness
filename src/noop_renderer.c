@@ -182,6 +182,69 @@ static bool noopSetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surface
 static int32_t noopEnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
     return APPLICATION_SURFACE_ID;
 }
+static uint32_t noopSurfaceSlotCount(Renderer *renderer) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    return noop == nullptr ? 0u : noop->surfaceCount;
+}
+static bool noopInstallSurfaceTable(Renderer *renderer, const RendererSurfaceInstallSlot *slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char **outError) {
+    if (outError != nullptr) *outError = nullptr;
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (noop == nullptr || (slots == nullptr && slotCount != 0u)) {
+        if (outError != nullptr) *outError = "noop surface install received invalid arguments";
+        return false;
+    }
+    for (uint32_t i = 0; i < slotCount; i++) {
+        if (!slots[i].present) {
+            if (slots[i].width != 0 || slots[i].height != 0) {
+                if (outError != nullptr) *outError = "noop surface install tombstone dimensions must be zero";
+                return false;
+            }
+        } else if (slots[i].width <= 0 || slots[i].height <= 0) {
+            if (outError != nullptr) *outError = "noop surface install live slot dimensions must be positive";
+            return false;
+        }
+    }
+    if (serializedApplicationSurfaceId != APPLICATION_SURFACE_ID) {
+        if (serializedApplicationSurfaceId < 0 || (uint32_t)serializedApplicationSurfaceId >= slotCount ||
+            !slots[serializedApplicationSurfaceId].present ||
+            slots[serializedApplicationSurfaceId].width <= 0 ||
+            slots[serializedApplicationSurfaceId].height <= 0) {
+            if (outError != nullptr) *outError = "noop surface install application surface id does not reference a live positive-dimension slot";
+            return false;
+        }
+    }
+
+    int32_t *widths = nullptr;
+    int32_t *heights = nullptr;
+    bool *exists = nullptr;
+    if (slotCount != 0u) {
+        widths = (int32_t *)calloc((size_t)slotCount, sizeof(int32_t));
+        heights = (int32_t *)calloc((size_t)slotCount, sizeof(int32_t));
+        exists = (bool *)calloc((size_t)slotCount, sizeof(bool));
+        if (widths == nullptr || heights == nullptr || exists == nullptr) {
+            free(widths);
+            free(heights);
+            free(exists);
+            if (outError != nullptr) *outError = "noop surface install allocation failed";
+            return false;
+        }
+        for (uint32_t i = 0; i < slotCount; i++) {
+            widths[i] = slots[i].present ? slots[i].width : 0;
+            heights[i] = slots[i].present ? slots[i].height : 0;
+            exists[i] = slots[i].present;
+        }
+    }
+
+    free(noop->surfaceWidths);
+    free(noop->surfaceHeights);
+    free(noop->surfaceExistsFlag);
+    noop->surfaceWidths = widths;
+    noop->surfaceHeights = heights;
+    noop->surfaceExistsFlag = exists;
+    noop->surfaceCount = slotCount;
+    noop->surfaceCapacity = slotCount;
+    return true;
+}
 static float noopGetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     if (surfaceID < 0 || (uint32_t)surfaceID >= noop->surfaceCount) return 0.0f;
@@ -314,6 +377,8 @@ Renderer* NoopRenderer_create(void) {
     noopVtable.surfaceExists = noopSurfaceExists;
     noopVtable.setRenderTarget = noopSetRenderTarget;
     noopVtable.ensureApplicationSurface = noopEnsureApplicationSurface;
+    noopVtable.surfaceSlotCount = noopSurfaceSlotCount;
+    noopVtable.installSurfaceTable = noopInstallSurfaceTable;
     noopVtable.getSurfaceWidth = noopGetSurfaceWidth;
     noopVtable.getSurfaceHeight = noopGetSurfaceHeight;
     noopVtable.drawSurface = noopDrawSurface;

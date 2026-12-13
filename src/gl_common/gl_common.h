@@ -55,6 +55,20 @@ void GLCommon_endLetterboxBlit(int32_t fboWidth, int32_t fboHeight, int32_t game
 
 uint32_t GLCommon_allocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceTexture, int32_t** surfaceWidth, int32_t** surfaceHeight, uint32_t* count);
 
+// Backend-specific depth renderbuffer hooks used by the atomic table builder.
+// createDepth is called with the slot's temporary FBO already bound and must
+// create/storage/attach a nonzero depth renderbuffer. deleteDepth destroys one
+// temporary or previously live depth handle.
+typedef bool (*GLCommonSurfaceDepthCreateFunc)(int32_t width, int32_t height, GLuint* outDepth, const char** outError);
+typedef void (*GLCommonSurfaceDepthDeleteFunc)(GLuint depth);
+
+// Atomically replaces the common append-only surface arrays. Every live slot
+// is first built into temporary parallel arrays and validated for nonzero
+// handles plus GL_FRAMEBUFFER_COMPLETE; any failure deletes only temporaries
+// and leaves the live table untouched. When surfaceDepthIo is non-null its
+// parallel array is kept synchronized through the depth callbacks.
+bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError);
+
 #if ENABLE_P1B_SPIKES
 // Spike-only save-state seam: deletes every surface FBO/color texture and resets the
 // common parallel surface arrays to empty. Backend-specific resources (for example

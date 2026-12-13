@@ -2,6 +2,7 @@
 #define BUTTERSCOTCH_SNAPSHOT_INSTALL_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "snapshot/capture_semantic.h"
 #include "snapshot/vssnap_wire.h"
@@ -55,10 +56,18 @@ Runner_commitSemanticInstall(struct Runner *runner,
 /* Failure-path release for a prepared object that was never committed. */
 void PreparedSemanticSnapshot_free(struct PreparedSemanticSnapshot *prepared);
 
+/* Writes explicit virtual-time release anchors for a semantic install. Unlike
+ * Runner_rebaseVirtualTimeRelease this intentionally accepts a still frame-
+ * locked runner: the restore controller chooses both anchors at the handback
+ * boundary, while the frame lock itself remains owned by the release path. */
+void SemanticInstall_rebaseVirtualTimeRelease(
+    struct Runner *runner, uint64_t realtimeAnchorNanos,
+    uint64_t monotonicAnchorNanos);
+
 /* Test-only fault injection selector for the handshake stage matrix. The
- * stage string is one of "preflight", "staging", "post-teardown" (the decode
- * stage is injected at the vssnap_read_semantic call site); nullptr clears.
- * Production runs never call this. */
+ * stage string is one of "preflight", "staging", "post-teardown", or
+ * "surface-alloc" (the decode stage is injected at the vssnap_read_semantic
+ * call site); nullptr clears. Production runs never call this. */
 void SemanticInstall_setTestFaultStage(const char *stage);
 
 #endif /* BUTTERSCOTCH_SNAPSHOT_INSTALL_H */

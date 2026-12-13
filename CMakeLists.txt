@@ -474,6 +474,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_input.c
     src/snapshot/capture_layers.c
     src/snapshot/capture_vspc.c
+    src/snapshot/capture_surfaces_meta.c
     src/snapshot/capture_semantic.c
     src/snapshot/install.c
     src/snapshot/teardown.c
@@ -1353,6 +1354,7 @@ if(PLATFORM STREQUAL "cli")
         src/snapshot/capture_input.c
         src/snapshot/capture_layers.c
         src/snapshot/capture_vspc.c
+        src/snapshot/capture_surfaces_meta.c
         src/snapshot/capture_semantic.c
         src/snapshot/install.c
         src/snapshot/teardown.c

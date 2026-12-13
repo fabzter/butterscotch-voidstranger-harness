@@ -68,6 +68,15 @@ typedef struct Renderer Renderer;
 typedef struct Runner Runner;
 #endif
 
+// Logical surface-table slot used by the optional atomic install hook.
+// present == false requires width == height == 0 and preserves an append-only
+// tombstone position; present == true requires positive dimensions.
+typedef struct {
+    bool present;
+    int32_t width;
+    int32_t height;
+} RendererSurfaceInstallSlot;
+
 typedef struct {
     int32_t src;
     int32_t dst;
@@ -199,6 +208,14 @@ typedef struct {
     // Resizes in place if the requested dimensions changed.
     // Returns the surface ID to use.
     int32_t (*ensureApplicationSurface)(Renderer* renderer, int32_t width, int32_t height);
+    // Optional semantic-snapshot surface hooks. surfaceSlotCount reports the
+    // append-only table length, including tombstones. installSurfaceTable
+    // atomically replaces the complete logical table after validating every
+    // requested live slot and the serialized application surface id. Either
+    // hook may be nullptr; capture/install must then fail closed rather than
+    // guessing backend-private state.
+    uint32_t (*surfaceSlotCount)(Renderer* renderer);
+    bool (*installSurfaceTable)(Renderer* renderer, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char** outError);
     float (*getSurfaceWidth)(Renderer* renderer, int32_t surfaceID);
     float (*getSurfaceHeight)(Renderer* renderer, int32_t surfaceID);
     void (*drawSurface)(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha);

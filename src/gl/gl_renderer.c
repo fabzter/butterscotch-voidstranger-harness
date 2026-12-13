@@ -2638,79 +2638,88 @@ static int32_t glCreateSurface(Renderer* renderer, int32_t width, int32_t height
     return (int32_t) surfaceIndex;
 }
 
+static uint32_t glSurfaceSlotCount(Renderer* renderer) {
+    if (renderer == nullptr) return 0;
+    GLRenderer* gl = (GLRenderer*) renderer;
+    return gl->surfaceCount;
+}
+
+static bool glModernCreateSurfaceDepth(int32_t width, int32_t height, GLuint* outDepth, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (outDepth == nullptr) {
+        if (outError != nullptr) *outError = "gl surface install depth output is missing";
+        return false;
+    }
+    *outDepth = 0;
+    GLuint depth = 0;
+    glGenRenderbuffers(1, &depth);
+    if (depth == 0) {
+        if (outError != nullptr) *outError = "gl surface install depth renderbuffer creation failed";
+        return false;
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    *outDepth = depth;
+    return true;
+}
+
+static void glModernDeleteSurfaceDepth(GLuint depth) {
+    if (depth != 0) glDeleteRenderbuffers(1, &depth);
+}
+
+static bool glInstallSurfaceTable(Renderer* renderer, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (renderer == nullptr) {
+        if (outError != nullptr) *outError = "gl surface install missing renderer";
+        return false;
+    }
+    GLRenderer* gl = (GLRenderer*) renderer;
+    if (gl->glMode != GL_MODE_MODERN) {
+        if (outError != nullptr) *outError = "gl surface install requires the modern GL renderer";
+        return false;
+    }
+    GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
+    flushBatch(gl);
+    return GLCommon_installSurfaceTable(gl, slots, slotCount, serializedApplicationSurfaceId, &modernGl->surfaceDepth, glModernCreateSurfaceDepth, glModernDeleteSurfaceDepth, outError);
+}
+
 #if ENABLE_P1B_SPIKES
 bool GLRenderer_spikeRestoreSurfaceTable(Renderer* renderer, const GLSpikeSurfaceRestoreSlot* slots, uint32_t count) {
     if (renderer == nullptr) return false;
     if (count > 0 && slots == nullptr) return false;
 
-    // A slot is either a tombstone (0x0) or a positive-size live surface. Anything
-    // in between is not representable in the append-only surface table.
+    RendererSurfaceInstallSlot* installSlots = nullptr;
+    if (count != 0) {
+        installSlots = (RendererSurfaceInstallSlot*)calloc((size_t)count, sizeof(RendererSurfaceInstallSlot));
+        if (installSlots == nullptr) return false;
+    }
+
     for (uint32_t i = 0; i < count; i++) {
         bool tombstone = slots[i].width == 0 && slots[i].height == 0;
         bool live = slots[i].width > 0 && slots[i].height > 0;
         if (!tombstone && !live) {
             logError("GL: Invalid spike surface slot %u size (%dx%d)\n", i, slots[i].width, slots[i].height);
+            free(installSlots);
             return false;
         }
+        installSlots[i].present = live;
+        installSlots[i].width = live ? slots[i].width : 0;
+        installSlots[i].height = live ? slots[i].height : 0;
     }
 
-    // applicationSurfaceId is a logical id owned by Runner. The helper never rewrites
-    // it, but refuses a shape that would leave an enabled application surface pointing
-    // outside the restored table or at a tombstone.
-    if (renderer->runner != nullptr) {
-        int32_t applicationSurfaceId = renderer->runner->applicationSurfaceId;
-        if (applicationSurfaceId >= 0) {
-            bool validApplicationSlot = (uint32_t) applicationSurfaceId < count &&
-                slots[applicationSurfaceId].width > 0 && slots[applicationSurfaceId].height > 0;
-            if (!validApplicationSlot) {
-                logError("GL: Spike surface restore has no live applicationSurfaceId slot %d\n", applicationSurfaceId);
-                return false;
-            }
-        }
-    }
-
-    GLRenderer* gl = (GLRenderer*) renderer;
-    GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
-    flushBatch(gl);
-
-    // Release backend-specific depth renderbuffers first; GLCommon only owns the
-    // FBO/color-texture half of the parallel table.
-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
-    if (modernGl->surfaceDepth != nullptr) {
-        for (uint32_t i = 0; i < gl->surfaceCount; i++) {
-            if (modernGl->surfaceDepth[i] != 0) glDeleteRenderbuffers(1, &modernGl->surfaceDepth[i]);
-        }
-    }
-    free(modernGl->surfaceDepth);
-    modernGl->surfaceDepth = nullptr;
-
-    GLCommon_spikeResetSurfaceTable(&gl->surfaces, &gl->surfaceTexture, &gl->surfaceWidth, &gl->surfaceHeight, &gl->surfaceCount);
-
-    // Recreate in ascending slot order. Live slots use the production creation path,
-    // while tombstones append zeroed slots through the same append-only allocator.
-    // Because no id is ever reused, the sequential index is the original logical id.
-    for (uint32_t i = 0; i < count; i++) {
-        if (slots[i].width == 0 && slots[i].height == 0) {
-            uint32_t slotIndex = GLCommon_allocateSurfaceSlot(&gl->surfaces, &gl->surfaceTexture, &gl->surfaceWidth, &gl->surfaceHeight, &gl->surfaceCount);
-            modernGl->surfaceDepth = (GLuint*) safeRealloc(modernGl->surfaceDepth, gl->surfaceCount * sizeof(GLuint));
-            modernGl->surfaceDepth[slotIndex] = 0;
-            if (slotIndex != i) {
-                logError("GL: Spike tombstone restore expected slot %u, got %u\n", i, slotIndex);
-                return false;
-            }
-        } else {
-            int32_t created = glCreateSurface(renderer, slots[i].width, slots[i].height);
-            if (created != (int32_t) i) {
-                logError("GL: Spike surface restore expected slot %u, got %d\n", i, created);
-                return false;
-            }
-        }
-    }
-
-    // Restore leaves no implicit render target installed. Normal frame/save-load
-    // orchestration rebinds application_surface or the requested target explicitly.
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    return true;
+    // The legacy spike API predates the explicit serialized id parameter. It is
+    // retained only as a compatibility wrapper, so it treats the ambient runner
+    // id as the serialized id; production restore passes the snapshot value
+    // directly through RendererVtable.installSurfaceTable.
+    int32_t applicationSurfaceId = renderer->runner != nullptr
+        ? renderer->runner->applicationSurfaceId
+        : APPLICATION_SURFACE_ID;
+    const char* error = nullptr;
+    bool ok = glInstallSurfaceTable(renderer, installSlots, count, applicationSurfaceId, &error);
+    if (!ok && error != nullptr) logError("GL: Spike surface restore failed: %s\n", error);
+    free(installSlots);
+    return ok;
 }
 #endif
 
@@ -3644,6 +3653,8 @@ Renderer* GLRenderer_create(void) {
     glVtable.surfaceExists = glSurfaceExists;
     glVtable.setRenderTarget = glSetRenderTarget;
     glVtable.ensureApplicationSurface = glEnsureApplicationSurface;
+    glVtable.surfaceSlotCount = glSurfaceSlotCount;
+    glVtable.installSurfaceTable = glInstallSurfaceTable;
     glVtable.surfaceCopy = glSurfaceCopy;
     glVtable.surfaceGetPixels = glSurfaceGetPixels;
     glVtable.surfaceSetPixels = GLCommon_surfaceSetPixels;

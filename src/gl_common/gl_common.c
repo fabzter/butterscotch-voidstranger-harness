@@ -335,6 +335,178 @@ uint32_t GLCommon_allocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceTexture
     return newIndex;
 }
 
+static bool glCommon_surfaceInstallError(const char** outError, const char* message) {
+    if (outError != nullptr) *outError = message;
+    return false;
+}
+
+static void glCommon_deleteSurfaceObjects(GLuint* surfaces, GLuint* surfaceTexture, GLuint* surfaceDepth, uint32_t count, GLCommonSurfaceDepthDeleteFunc deleteDepth) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (surfaceDepth != nullptr && surfaceDepth[i] != 0 && deleteDepth != nullptr) deleteDepth(surfaceDepth[i]);
+        if (surfaceTexture != nullptr && surfaceTexture[i] != 0) glDeleteTextures(1, &surfaceTexture[i]);
+        if (surfaces != nullptr && surfaces[i] != 0) glDeleteFramebuffers(1, &surfaces[i]);
+    }
+}
+
+static void glCommon_freeSurfaceArrays(GLuint* surfaces, GLuint* surfaceTexture, int32_t* surfaceWidth, int32_t* surfaceHeight, GLuint* surfaceDepth) {
+    free(surfaces);
+    free(surfaceTexture);
+    free(surfaceWidth);
+    free(surfaceHeight);
+    free(surfaceDepth);
+}
+
+bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (gl == nullptr || (slots == nullptr && slotCount != 0u))
+        return glCommon_surfaceInstallError(outError, "gl surface install received invalid arguments");
+    if (surfaceDepthIo != nullptr && (createDepth == nullptr || deleteDepth == nullptr))
+        return glCommon_surfaceInstallError(outError, "gl surface install requires depth renderbuffer hooks");
+
+    for (uint32_t i = 0; i < slotCount; i++) {
+        if (!slots[i].present) {
+            if (slots[i].width != 0 || slots[i].height != 0)
+                return glCommon_surfaceInstallError(outError, "gl surface install tombstone dimensions must be zero");
+        } else if (slots[i].width <= 0 || slots[i].height <= 0) {
+            return glCommon_surfaceInstallError(outError, "gl surface install live slot dimensions must be positive");
+        }
+    }
+    if (serializedApplicationSurfaceId != APPLICATION_SURFACE_ID) {
+        if (serializedApplicationSurfaceId < 0 || (uint32_t)serializedApplicationSurfaceId >= slotCount ||
+            !slots[serializedApplicationSurfaceId].present ||
+            slots[serializedApplicationSurfaceId].width <= 0 ||
+            slots[serializedApplicationSurfaceId].height <= 0)
+            return glCommon_surfaceInstallError(outError, "gl surface install application surface id does not reference a live positive-dimension slot");
+    }
+
+    GLint previousFramebufferBinding = 0;
+    GLint previousTextureBinding = 0;
+    GLint previousRenderbufferBinding = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebufferBinding);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTextureBinding);
+#ifdef GL_RENDERBUFFER_BINDING
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &previousRenderbufferBinding);
+#endif
+
+    GLuint* newSurfaces = nullptr;
+    GLuint* newSurfaceTexture = nullptr;
+    int32_t* newSurfaceWidth = nullptr;
+    int32_t* newSurfaceHeight = nullptr;
+    GLuint* newSurfaceDepth = nullptr;
+    if (slotCount != 0u) {
+        newSurfaces = (GLuint*)calloc((size_t)slotCount, sizeof(GLuint));
+        newSurfaceTexture = (GLuint*)calloc((size_t)slotCount, sizeof(GLuint));
+        newSurfaceWidth = (int32_t*)calloc((size_t)slotCount, sizeof(int32_t));
+        newSurfaceHeight = (int32_t*)calloc((size_t)slotCount, sizeof(int32_t));
+        if (surfaceDepthIo != nullptr) newSurfaceDepth = (GLuint*)calloc((size_t)slotCount, sizeof(GLuint));
+        if (newSurfaces == nullptr || newSurfaceTexture == nullptr || newSurfaceWidth == nullptr || newSurfaceHeight == nullptr ||
+            (surfaceDepthIo != nullptr && newSurfaceDepth == nullptr)) {
+            glCommon_freeSurfaceArrays(newSurfaces, newSurfaceTexture, newSurfaceWidth, newSurfaceHeight, newSurfaceDepth);
+            return glCommon_surfaceInstallError(outError, "gl surface install allocation failed");
+        }
+    }
+
+    const char* failureMessage = nullptr;
+    for (uint32_t i = 0; i < slotCount && failureMessage == nullptr; i++) {
+        if (!slots[i].present) continue;
+        int32_t width = slots[i].width;
+        int32_t height = slots[i].height;
+
+        glGenFramebuffers(1, &newSurfaces[i]);
+        if (newSurfaces[i] == 0) {
+            failureMessage = "gl surface install framebuffer creation failed";
+            break;
+        }
+        glGenTextures(1, &newSurfaceTexture[i]);
+        if (newSurfaceTexture[i] == 0) {
+            failureMessage = "gl surface install texture creation failed";
+            break;
+        }
+
+        glBindTexture(GL_TEXTURE_2D, newSurfaceTexture[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GLCommon_surfaceInternalFormat(gl), width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        bool isPOT = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
+        GLint wrapMode = isPOT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        GLCommon_applyTexFilter(gl->base.texFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, newSurfaces[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newSurfaceTexture[i], 0);
+
+        if (surfaceDepthIo != nullptr) {
+            const char* depthError = nullptr;
+            if (!createDepth(width, height, &newSurfaceDepth[i], &depthError)) {
+                failureMessage = depthError != nullptr ? depthError : "gl surface install depth renderbuffer creation failed";
+                break;
+            }
+            if (newSurfaceDepth[i] == 0) {
+                failureMessage = "gl surface install depth renderbuffer creation failed";
+                break;
+            }
+        }
+
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            failureMessage = "gl surface install framebuffer is incomplete";
+            break;
+        }
+        newSurfaceWidth[i] = width;
+        newSurfaceHeight[i] = height;
+    }
+
+    if (failureMessage != nullptr) {
+        glCommon_deleteSurfaceObjects(newSurfaces, newSurfaceTexture, newSurfaceDepth, slotCount, deleteDepth);
+        glCommon_freeSurfaceArrays(newSurfaces, newSurfaceTexture, newSurfaceWidth, newSurfaceHeight, newSurfaceDepth);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTextureBinding);
+#ifdef GL_RENDERBUFFER_BINDING
+        glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)previousRenderbufferBinding);
+#endif
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)previousFramebufferBinding);
+        return glCommon_surfaceInstallError(outError, failureMessage);
+    }
+
+    GLuint* oldSurfaceDepth = surfaceDepthIo != nullptr ? *surfaceDepthIo : nullptr;
+    int32_t previousFramebufferSlot = -1;
+    int32_t previousTextureSlot = -1;
+    int32_t previousRenderbufferSlot = -1;
+    for (uint32_t i = 0; i < gl->surfaceCount; i++) {
+        if (previousFramebufferBinding != 0 && gl->surfaces[i] == (GLuint)previousFramebufferBinding) previousFramebufferSlot = (int32_t)i;
+        if (previousTextureBinding != 0 && gl->surfaceTexture[i] == (GLuint)previousTextureBinding) previousTextureSlot = (int32_t)i;
+        if (oldSurfaceDepth != nullptr && previousRenderbufferBinding != 0 && oldSurfaceDepth[i] == (GLuint)previousRenderbufferBinding) previousRenderbufferSlot = (int32_t)i;
+    }
+
+    glCommon_deleteSurfaceObjects(gl->surfaces, gl->surfaceTexture, oldSurfaceDepth, gl->surfaceCount, deleteDepth);
+    free(gl->surfaces);
+    free(gl->surfaceTexture);
+    free(gl->surfaceWidth);
+    free(gl->surfaceHeight);
+    if (surfaceDepthIo != nullptr) free(oldSurfaceDepth);
+
+    gl->surfaces = newSurfaces;
+    gl->surfaceTexture = newSurfaceTexture;
+    gl->surfaceWidth = newSurfaceWidth;
+    gl->surfaceHeight = newSurfaceHeight;
+    gl->surfaceCount = slotCount;
+    if (surfaceDepthIo != nullptr) *surfaceDepthIo = newSurfaceDepth;
+
+    GLuint restoreFramebuffer = (GLuint)previousFramebufferBinding;
+    GLuint restoreTexture = (GLuint)previousTextureBinding;
+    GLuint restoreRenderbuffer = (GLuint)previousRenderbufferBinding;
+    if (previousFramebufferSlot >= 0)
+        restoreFramebuffer = (uint32_t)previousFramebufferSlot < slotCount && newSurfaces != nullptr ? newSurfaces[previousFramebufferSlot] : 0;
+    if (previousTextureSlot >= 0)
+        restoreTexture = (uint32_t)previousTextureSlot < slotCount && newSurfaceTexture != nullptr ? newSurfaceTexture[previousTextureSlot] : 0;
+    if (previousRenderbufferSlot >= 0)
+        restoreRenderbuffer = (uint32_t)previousRenderbufferSlot < slotCount && newSurfaceDepth != nullptr ? newSurfaceDepth[previousRenderbufferSlot] : 0;
+
+    glBindTexture(GL_TEXTURE_2D, restoreTexture);
+#ifdef GL_RENDERBUFFER_BINDING
+    glBindRenderbuffer(GL_RENDERBUFFER, restoreRenderbuffer);
+#endif
+    glBindFramebuffer(GL_FRAMEBUFFER, restoreFramebuffer);
+    return true;
+}
+
 #if ENABLE_P1B_SPIKES
 void GLCommon_spikeResetSurfaceTable(GLuint** surfaces, GLuint** surfaceTexture, int32_t** surfaceWidth, int32_t** surfaceHeight, uint32_t* count) {
     if (surfaces == nullptr || surfaceTexture == nullptr || surfaceWidth == nullptr || surfaceHeight == nullptr || count == nullptr) return;
