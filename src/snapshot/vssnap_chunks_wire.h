@@ -463,6 +463,36 @@ typedef struct {
     uint8_t sha256[32];
 } VssnapVspc;
 
+/* ===[ SURF logical wire schema (schema version 1) ]===
+ * SURF is the metadata-only surface slot table. The payload has no embedded
+ * wire-version field: the container directory schemaVersion is authoritative.
+ * Payload layout is little-endian u32 slotCount, i32 applicationSurfaceId,
+ * then slotCount fixed records in ascending slot-index order. Each record is
+ * u32 surfaceId, u32 width, u32 height, u64 pixelPayloadLength, u8 present,
+ * u8 hasPixels, u8 mode, followed by that slot's payload bytes. Phase 2 admits
+ * only metadata-only mode 0, so hasPixels and pixelPayloadLength are zero and
+ * no payload bytes occur in valid artifacts.
+ */
+#define VSSNAP_SURF_WIRE_VERSION 1u
+#define VSSNAP_SURF_MAX_SLOTS 65536u
+#define VSSNAP_SURF_MODE_METADATA_ONLY 0u
+
+typedef struct {
+    uint32_t surfaceId;
+    uint32_t width;
+    uint32_t height;
+    uint64_t pixelPayloadLength;
+    uint8_t present;
+    uint8_t hasPixels;
+    uint8_t mode;
+} VssnapSurfSlot;
+
+typedef struct {
+    uint32_t slotCount;
+    int32_t applicationSurfaceId;
+    VssnapSurfSlot* slots;
+} VssnapSurf;
+
 /* ===[ DIGS logical wire schema (schema version 1) ]===
  * DIGS is a fixed table of independently domain-separated SHA-256 channel
  * digests computed over canonical projections of the decoded wire structs.
@@ -550,6 +580,12 @@ bool vssnap_vspc_encode_wire(const VssnapVspc* vspc, VssnapWireWriter* writer);
 bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc);
 bool vssnap_vspc_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapVspc** outVspc, const char** outReason);
 void vssnap_vspc_free(VssnapVspc* vspc);
+
+const char* vssnap_surf_validate_wire_shape(const VssnapSurf* surf);
+bool vssnap_surf_encode_wire(const VssnapSurf* surf, VssnapWireWriter* writer);
+bool vssnap_surf_decode_wire(const uint8_t* bytes, size_t len, VssnapSurf** outSurf);
+bool vssnap_surf_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapSurf** outSurf, const char** outReason);
+void vssnap_surf_free(VssnapSurf* surf);
 
 const char* vssnap_digs_validate_wire_shape(const VssnapDigs* digs);
 bool vssnap_digs_encode_wire(const VssnapDigs* digs, VssnapWireWriter* writer);

@@ -2019,3 +2019,150 @@ bool vssnap_vspc_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapVspc** o
 bool vssnap_vspc_decode_wire(const uint8_t* bytes, size_t len, VssnapVspc** outVspc) {
     return vssnap_vspc_decode_wire_ex(bytes, len, outVspc, NULL);
 }
+/* ===[ SURF codec ]=== */
+
+const char* vssnap_surf_validate_wire_shape(const VssnapSurf* surf) {
+    if (surf == NULL) return "SURF object is null";
+    if (surf->slotCount > VSSNAP_SURF_MAX_SLOTS) return "SURF slotCount exceeds cap 65536";
+    if (surf->slotCount != 0 && surf->slots == NULL) return "SURF slot table pointer is null";
+    for (uint32_t i = 0; i < surf->slotCount; i++) {
+        const VssnapSurfSlot* slot = &surf->slots[i];
+        if (slot->surfaceId != i) return "SURF slot surfaceId does not equal slot index";
+        if (!chunk_bool(slot->present) || !chunk_bool(slot->hasPixels)) {
+            return "SURF slot present/hasPixels bool payload invalid";
+        }
+        if (slot->present == 0 &&
+            (slot->width != 0 || slot->height != 0 || slot->hasPixels != 0 || slot->pixelPayloadLength != 0)) {
+            return "SURF tombstone requires zero width/height/hasPixels/pixelPayloadLength";
+        }
+        if (slot->mode != VSSNAP_SURF_MODE_METADATA_ONLY) {
+            return "SURF slot mode is not metadata-only mode 0";
+        }
+        if (slot->hasPixels != 0 || slot->pixelPayloadLength != 0) {
+            return "SURF metadata-only mode requires hasPixels == 0 and pixelPayloadLength == 0";
+        }
+    }
+    if (surf->applicationSurfaceId < -1) {
+        return "SURF applicationSurfaceId is negative below -1";
+    }
+    if (surf->applicationSurfaceId >= 0) {
+        if ((uint64_t)(uint32_t)surf->applicationSurfaceId >= (uint64_t)surf->slotCount) {
+            return "SURF applicationSurfaceId is out of bounds";
+        }
+        const VssnapSurfSlot* target = &surf->slots[surf->applicationSurfaceId];
+        if (target->present != 1) {
+            return "SURF applicationSurfaceId does not target a present slot";
+        }
+        if (target->width == 0 || target->height == 0) {
+            return "SURF applicationSurfaceId target slot does not have positive dims";
+        }
+    }
+    return NULL;
+}
+
+bool vssnap_surf_encode_wire(const VssnapSurf* surf, VssnapWireWriter* writer) {
+    if (surf == NULL || writer == NULL || writer->error || vssnap_surf_validate_wire_shape(surf) != NULL) {
+        if (writer != NULL) writer->error = true;
+        return false;
+    }
+    if (!vssnap_wire_write_u32(writer, surf->slotCount) ||
+        !chunk_write_i32(writer, surf->applicationSurfaceId)) return false;
+    for (uint32_t i = 0; i < surf->slotCount; i++) {
+        const VssnapSurfSlot* slot = &surf->slots[i];
+        if (!vssnap_wire_write_u32(writer, slot->surfaceId) ||
+            !vssnap_wire_write_u32(writer, slot->width) ||
+            !vssnap_wire_write_u32(writer, slot->height) ||
+            !vssnap_wire_write_u64(writer, slot->pixelPayloadLength) ||
+            !vssnap_wire_write_u8(writer, slot->present) ||
+            !vssnap_wire_write_u8(writer, slot->hasPixels) ||
+            !vssnap_wire_write_u8(writer, slot->mode)) return false;
+        /* Phase 2 validation requires pixelPayloadLength == 0, so no payload
+         * bytes follow the fixed record in any encode that reaches this point. */
+    }
+    return !writer->error;
+}
+
+void vssnap_surf_free(VssnapSurf* surf) {
+    if (surf == NULL) return;
+    free(surf->slots);
+    free(surf);
+}
+
+bool vssnap_surf_decode_wire_ex(const uint8_t* bytes, size_t len, VssnapSurf** outSurf, const char** outReason) {
+    if (outReason != NULL) *outReason = NULL;
+    if (outSurf == NULL) {
+        if (outReason != NULL) *outReason = "SURF decode output argument is null";
+        return false;
+    }
+    *outSurf = NULL;
+    if (bytes == NULL && len != 0) {
+        if (outReason != NULL) *outReason = "SURF input bytes are null";
+        return false;
+    }
+    if (len < 8) {
+        if (outReason != NULL) *outReason = "SURF wire payload truncated or malformed";
+        return false;
+    }
+
+    VssnapWireReader reader;
+    vssnap_wire_reader_init(&reader, bytes, len);
+    uint32_t slotCount = 0;
+    uint32_t applicationSurfaceIdRaw = 0;
+    if (!vssnap_wire_read_u32(&reader, &slotCount) ||
+        !vssnap_wire_read_u32(&reader, &applicationSurfaceIdRaw)) {
+        if (outReason != NULL) *outReason = "SURF wire payload truncated or malformed";
+        return false;
+    }
+    if (slotCount > VSSNAP_SURF_MAX_SLOTS) {
+        if (outReason != NULL) *outReason = "SURF slotCount exceeds cap 65536";
+        return false;
+    }
+    const uint64_t minimumLen = UINT64_C(8) + (uint64_t)slotCount * UINT64_C(23);
+    if ((uint64_t)len < minimumLen) {
+        if (outReason != NULL) *outReason = "SURF wire payload truncated or malformed";
+        return false;
+    }
+
+    VssnapSurf* surf = (VssnapSurf*)calloc(1, sizeof(VssnapSurf));
+    if (surf == NULL) {
+        if (outReason != NULL) *outReason = "SURF decode allocation failed";
+        return false;
+    }
+    surf->slotCount = slotCount;
+    surf->applicationSurfaceId = (int32_t)applicationSurfaceIdRaw;
+    bool ok = true;
+    if (slotCount != 0) {
+        surf->slots = (VssnapSurfSlot*)calloc(slotCount, sizeof(VssnapSurfSlot));
+        ok = surf->slots != NULL;
+    }
+    for (uint32_t i = 0; ok && i < slotCount; i++) {
+        VssnapSurfSlot* slot = &surf->slots[i];
+        ok = vssnap_wire_read_u32(&reader, &slot->surfaceId) &&
+            vssnap_wire_read_u32(&reader, &slot->width) &&
+            vssnap_wire_read_u32(&reader, &slot->height) &&
+            vssnap_wire_read_u64(&reader, &slot->pixelPayloadLength) &&
+            vssnap_wire_read_u8(&reader, &slot->present) &&
+            vssnap_wire_read_u8(&reader, &slot->hasPixels) &&
+            vssnap_wire_read_u8(&reader, &slot->mode);
+    }
+
+    const char* shapeReason = vssnap_surf_validate_wire_shape(surf);
+    ok = ok && !reader.error && shapeReason == NULL && vssnap_wire_remaining(&reader) == 0;
+    if (!ok) {
+        const char* reason = NULL;
+        if (surf->slots == NULL && slotCount != 0) reason = "SURF decode allocation failed";
+        else if (reader.error) reason = "SURF wire payload truncated or malformed";
+        else if (shapeReason != NULL) reason = shapeReason;
+        else if (vssnap_wire_remaining(&reader) != 0) reason = "SURF trailing bytes";
+        else reason = "SURF decoded logical shape invalid";
+        if (outReason != NULL) *outReason = reason;
+        vssnap_surf_free(surf);
+        return false;
+    }
+    *outSurf = surf;
+    return true;
+}
+
+bool vssnap_surf_decode_wire(const uint8_t* bytes, size_t len, VssnapSurf** outSurf) {
+    return vssnap_surf_decode_wire_ex(bytes, len, outSurf, NULL);
+}

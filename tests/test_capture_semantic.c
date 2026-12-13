@@ -2,6 +2,7 @@
 #include "snapshot/capture_semantic.h"
 #include "snapshot/graph.h"
 #include "snapshot/vssnap.h"
+#include "snapshot/vssnap_json.h"
 
 #include "data_win.h"
 #include "gml_array.h"
@@ -240,7 +241,7 @@ static CaptureRequest make_request(CaptureInstancesError* error) {
     request.captureLane = "synthetic-test";
     request.artifactProvenance = "test_capture_semantic fixture";
     request.engineCommit = "test-engine-commit";
-    request.semanticFeatureFlags = UINT64_C(0x21);
+    request.semanticFeatureFlags = UINT64_C(0x20);
     request.error = error;
     return request;
 }
@@ -299,6 +300,12 @@ static bool check_snapshot_reencode(const SemanticSnapshot* snapshot) {
     CHECK(vssnap_vspc_encode_wire(snapshot->vspc, &writer), "VSPC re-encode failed");
     CHECK(writer_bytes_equal("VSPC", &writer, snapshot->vspcBytes, snapshot->vspcLen), "VSPC byte mismatch");
 
+    if (snapshot->surf != nullptr) {
+        vssnap_wire_writer_init(&writer);
+        CHECK(vssnap_surf_encode_wire(snapshot->surf, &writer), "SURF re-encode failed");
+        CHECK(writer_bytes_equal("SURF", &writer, snapshot->surfBytes, snapshot->surfLen), "SURF byte mismatch");
+    }
+
     vssnap_wire_writer_init(&writer);
     CHECK(vssnap_digs_encode_wire(snapshot->digs, &writer), "DIGS re-encode failed");
     CHECK(writer_bytes_equal("DIGS", &writer, snapshot->digsBytes, snapshot->digsLen), "DIGS byte mismatch");
@@ -327,24 +334,40 @@ static bool check_digs_recompute(const SemanticSnapshot* snapshot) {
     return true;
 }
 
-static bool check_chunk_order_and_presence(VssnapReader* reader) {
-    static const char expected[10][4] = {
+static bool check_chunk_order_and_presence_shape(VssnapReader* reader, bool expectSurf) {
+    static const char expected10[10][4] = {
         {'M','E','T','A'}, {'I','N','S','T'}, {'D','S','C','R'}, {'F','I','L','E'},
         {'T','I','M','E'}, {'I','N','P','T'}, {'R','O','O','M'}, {'V','S','P','C'},
         {'D','I','G','S'}, {'G','R','P','H'}
     };
-    CHECK(vssnap_reader_chunk_count(reader) == 10, "chunk count %u != 10", vssnap_reader_chunk_count(reader));
-    for (uint32_t i = 0; i < 10; i++) {
+    static const char expected11[11][4] = {
+        {'M','E','T','A'}, {'I','N','S','T'}, {'D','S','C','R'}, {'F','I','L','E'},
+        {'T','I','M','E'}, {'I','N','P','T'}, {'R','O','O','M'}, {'V','S','P','C'},
+        {'D','I','G','S'}, {'S','U','R','F'}, {'G','R','P','H'}
+    };
+    const char (*expected)[4] = expectSurf ? expected11 : expected10;
+    uint32_t expectedCount = expectSurf ? 11u : 10u;
+    CHECK(vssnap_reader_chunk_count(reader) == expectedCount,
+        "chunk count %u != %u", vssnap_reader_chunk_count(reader), expectedCount);
+    for (uint32_t i = 0; i < expectedCount; i++) {
         VssnapChunkInfo info;
         CHECK(vssnap_reader_chunk_info_at(reader, i, &info), "missing directory entry %u", i);
         CHECK(memcmp(info.fourcc, expected[i], 4) == 0,
             "directory[%u] fourcc %.4s != %.4s", i, info.fourcc, expected[i]);
         CHECK(info.schemaVersion == VSSNAP_CHUNK_SCHEMA_VERSION, "%.4s schema version mismatch", info.fourcc);
     }
-    VssnapChunkInfo grph;
-    CHECK(vssnap_reader_chunk_info(reader, "GRPH", &grph), "GRPH missing");
-    CHECK(memcmp(grph.fourcc, expected[9], 4) == 0, "GRPH is not the physical final chunk");
+    VssnapChunkInfo finalInfo;
+    CHECK(vssnap_reader_chunk_info_at(reader, expectedCount - 1, &finalInfo), "missing final directory entry");
+    CHECK(memcmp(finalInfo.fourcc, "GRPH", 4) == 0, "GRPH is not the physical final chunk");
     return true;
+}
+
+static bool check_chunk_order_and_presence(VssnapReader* reader) {
+    return check_chunk_order_and_presence_shape(reader, false);
+}
+
+static bool check_chunk_order_and_presence_surf(VssnapReader* reader) {
+    return check_chunk_order_and_presence_shape(reader, true);
 }
 
 static bool mutate_json_capture_frame(const char* sourcePath, const char* outPath) {
@@ -383,6 +406,565 @@ static bool mutate_json_capture_frame(const char* sourcePath, const char* outPat
     return true;
 }
 
+#define SURF_TEST_RECORD_WIRE_SIZE 23u
+#define SURF_TEST_WIRE_SIZE (8u + (3u * SURF_TEST_RECORD_WIRE_SIZE))
+
+typedef struct {
+    bool fail;
+    bool nullOnSuccess;
+    bool malformed;
+} SurfCallbackFixture;
+
+static void write_u32le_at(uint8_t* bytes, size_t offset, uint32_t value) {
+    bytes[offset + 0] = (uint8_t) value;
+    bytes[offset + 1] = (uint8_t) (value >> 8);
+    bytes[offset + 2] = (uint8_t) (value >> 16);
+    bytes[offset + 3] = (uint8_t) (value >> 24);
+}
+
+static void write_u64le_at(uint8_t* bytes, size_t offset, uint64_t value) {
+    for (unsigned i = 0; i < 8; i++) bytes[offset + i] = (uint8_t) (value >> (i * 8u));
+}
+
+static uint8_t* copy_test_bytes(const uint8_t* bytes, size_t len) {
+    uint8_t* copy = (uint8_t*) malloc(len == 0 ? 1 : len);
+    if (copy != nullptr && len != 0) memcpy(copy, bytes, len);
+    return copy;
+}
+
+static bool write_test_surf_slot_wire(VssnapWireWriter* writer, uint32_t surfaceId,
+                                      uint32_t width, uint32_t height, uint8_t present) {
+    return vssnap_wire_write_u32(writer, surfaceId) &&
+        vssnap_wire_write_u32(writer, width) &&
+        vssnap_wire_write_u32(writer, height) &&
+        vssnap_wire_write_u64(writer, 0) &&
+        vssnap_wire_write_u8(writer, present) &&
+        vssnap_wire_write_u8(writer, 0) &&
+        vssnap_wire_write_u8(writer, 0);
+}
+
+static bool build_test_surf_payload(uint8_t** outBytes, size_t* outLen) {
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    bool ok = vssnap_wire_write_u32(&writer, 3) &&
+        vssnap_wire_write_u32(&writer, (uint32_t) (int32_t) 2) &&
+        write_test_surf_slot_wire(&writer, 0, 640, 360, 1) &&
+        write_test_surf_slot_wire(&writer, 1, 0, 0, 0) &&
+        write_test_surf_slot_wire(&writer, 2, 320, 240, 1) &&
+        !writer.error;
+    if (!ok) {
+        vssnap_wire_writer_free(&writer);
+        return false;
+    }
+    *outBytes = writer.bytes;
+    *outLen = writer.len;
+    writer.bytes = nullptr;
+    vssnap_wire_writer_free(&writer);
+    return true;
+}
+
+static bool test_callback_error(CaptureInstancesError* error, const char* message) {
+    if (error != nullptr) {
+        error->code = CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE;
+        snprintf(error->message, sizeof(error->message), "%s", message);
+    }
+    return false;
+}
+
+static bool synthetic_surface_callback(Runner* runner, void* context,
+                                       uint8_t** outBytes, size_t* outLen,
+                                       CaptureInstancesError* error) {
+    (void) runner;
+    if (outBytes == nullptr || outLen == nullptr) {
+        return test_callback_error(error, "synthetic SURF callback output arguments are null");
+    }
+    *outBytes = nullptr;
+    *outLen = 0;
+    SurfCallbackFixture* fixture = (SurfCallbackFixture*) context;
+    if (fixture != nullptr && fixture->fail) {
+        return test_callback_error(error, "synthetic surface backend failure");
+    }
+    if (!build_test_surf_payload(outBytes, outLen)) {
+        return test_callback_error(error, "synthetic SURF payload encode failed");
+    }
+    if (fixture != nullptr && fixture->nullOnSuccess) {
+        free(*outBytes);
+        *outBytes = nullptr;
+        *outLen = 0;
+        return true;
+    }
+    if (fixture != nullptr && fixture->malformed) {
+        (*outBytes)[8] = 9; /* first slot surfaceId no longer equals slot index zero */
+    }
+    return true;
+}
+
+static bool synthetic_audio_callback(Runner* runner, void* context,
+                                     uint8_t** outBytes, size_t* outLen,
+                                     CaptureInstancesError* error) {
+    (void) runner;
+    (void) context;
+    if (outBytes != nullptr) *outBytes = nullptr;
+    if (outLen != nullptr) *outLen = 0;
+    return test_callback_error(error, "synthetic audio backend must not be representable in Phase 2");
+}
+
+static void init_test_surf(VssnapSurf* surf, VssnapSurfSlot slots[3]) {
+    memset(slots, 0, sizeof(VssnapSurfSlot) * 3);
+    slots[0].surfaceId = 0;
+    slots[0].width = 640;
+    slots[0].height = 360;
+    slots[0].present = 1;
+    slots[1].surfaceId = 1;
+    slots[2].surfaceId = 2;
+    slots[2].width = 320;
+    slots[2].height = 240;
+    slots[2].present = 1;
+    memset(surf, 0, sizeof(*surf));
+    surf->slotCount = 3;
+    surf->applicationSurfaceId = 2;
+    surf->slots = slots;
+}
+
+static bool encode_test_surf_payload(uint8_t** outBytes, size_t* outLen) {
+    VssnapSurfSlot slots[3];
+    VssnapSurf surf;
+    init_test_surf(&surf, slots);
+    VssnapWireWriter writer;
+    vssnap_wire_writer_init(&writer);
+    if (!vssnap_surf_encode_wire(&surf, &writer) || writer.error) {
+        vssnap_wire_writer_free(&writer);
+        return false;
+    }
+    *outBytes = writer.bytes;
+    *outLen = writer.len;
+    writer.bytes = nullptr;
+    vssnap_wire_writer_free(&writer);
+    return true;
+}
+
+static bool expect_surf_decode_reject(const uint8_t* bytes, size_t len, const char* needle) {
+    VssnapSurf* decoded = nullptr;
+    const char* reason = nullptr;
+    bool ok = vssnap_surf_decode_wire_ex(bytes, len, &decoded, &reason);
+    if (ok) vssnap_surf_free(decoded);
+    CHECK(!ok, "malformed SURF payload unexpectedly decoded (expected %s)", needle);
+    CHECK(decoded == nullptr, "failed SURF decode leaked an output object");
+    CHECK(reason != nullptr && strstr(reason, needle) != nullptr,
+        "SURF decode rejection reason %s does not contain %s",
+        reason != nullptr ? reason : "(null)", needle);
+    return true;
+}
+
+static bool test_surf_codec_roundtrip_and_malformed(void) {
+    VssnapSurfSlot slots[3];
+    VssnapSurf surf;
+    init_test_surf(&surf, slots);
+    CHECK(vssnap_surf_validate_wire_shape(&surf) == nullptr, "valid SURF shape rejected");
+
+    uint8_t* canonical = nullptr;
+    size_t canonicalLen = 0;
+    CHECK(encode_test_surf_payload(&canonical, &canonicalLen), "valid SURF encode failed");
+    CHECK(canonicalLen == SURF_TEST_WIRE_SIZE,
+        "SURF wire length %zu != fixed fixture length %u", canonicalLen, SURF_TEST_WIRE_SIZE);
+
+    VssnapSurf* decoded = nullptr;
+    const char* reason = nullptr;
+    CHECK(vssnap_surf_decode_wire_ex(canonical, canonicalLen, &decoded, &reason),
+        "valid SURF decode failed: %s", reason != nullptr ? reason : "(null)");
+    CHECK(decoded != nullptr && decoded->slotCount == 3 && decoded->applicationSurfaceId == 2,
+        "decoded SURF header mismatch");
+    CHECK(decoded->slots[0].surfaceId == 0 && decoded->slots[0].width == 640 &&
+        decoded->slots[0].height == 360 && decoded->slots[0].present == 1,
+        "decoded SURF slot zero mismatch");
+    CHECK(decoded->slots[1].surfaceId == 1 && decoded->slots[1].present == 0 &&
+        decoded->slots[1].width == 0 && decoded->slots[1].height == 0,
+        "decoded SURF tombstone mismatch");
+    CHECK(decoded->slots[2].surfaceId == 2 && decoded->slots[2].width == 320 &&
+        decoded->slots[2].height == 240 && decoded->slots[2].present == 1,
+        "decoded SURF slot two mismatch");
+
+    VssnapWireWriter reencoded;
+    vssnap_wire_writer_init(&reencoded);
+    CHECK(vssnap_surf_encode_wire(decoded, &reencoded), "decoded SURF re-encode failed");
+    CHECK(writer_bytes_equal("SURF", &reencoded, canonical, canonicalLen), "SURF re-encode byte mismatch");
+    vssnap_surf_free(decoded);
+
+    VssnapSurf empty;
+    memset(&empty, 0, sizeof(empty));
+    empty.applicationSurfaceId = -1;
+    CHECK(vssnap_surf_validate_wire_shape(&empty) == nullptr, "valid empty SURF table rejected");
+    VssnapWireWriter emptyWriter;
+    vssnap_wire_writer_init(&emptyWriter);
+    CHECK(vssnap_surf_encode_wire(&empty, &emptyWriter), "empty SURF encode failed");
+    VssnapSurf* emptyDecoded = nullptr;
+    CHECK(vssnap_surf_decode_wire(emptyWriter.bytes, emptyWriter.len, &emptyDecoded) &&
+        emptyDecoded != nullptr && emptyDecoded->slotCount == 0 && emptyDecoded->applicationSurfaceId == -1,
+        "empty SURF roundtrip mismatch");
+    vssnap_surf_free(emptyDecoded);
+    vssnap_wire_writer_free(&emptyWriter);
+
+    CHECK(expect_surf_decode_reject(canonical, canonicalLen - 1, "truncated"),
+        "truncated SURF rejection mismatch");
+
+    uint8_t* mutation = copy_test_bytes(canonical, canonicalLen + 1);
+    CHECK(mutation != nullptr, "trailing mutation allocation failed");
+    mutation[canonicalLen] = 0;
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen + 1, "trailing"),
+        "trailing-byte SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    mutation[8] = 1;
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "surfaceId"),
+        "surface-id-index SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    mutation[35] = 1; /* tombstone slot 1 width low byte */
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "tombstone"),
+        "tombstone-dimension SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    mutation[28] = 2; /* slot 0 present */
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "bool"),
+        "non-bool present SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    mutation[29] = 1; /* slot 0 hasPixels */
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "hasPixels"),
+        "hasPixels SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    mutation[30] = 1; /* slot 0 mode */
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "mode"),
+        "nonzero-mode SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    write_u64le_at(mutation, 20, 1); /* slot 0 pixelPayloadLength */
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "pixelPayloadLength"),
+        "pixel-payload SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    write_u32le_at(mutation, 4, 3);
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "applicationSurfaceId"),
+        "out-of-bounds applicationSurfaceId SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    write_u32le_at(mutation, 4, (uint32_t) -2);
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "applicationSurfaceId"),
+        "negative applicationSurfaceId SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    write_u32le_at(mutation, 4, 1);
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "applicationSurfaceId"),
+        "tombstone applicationSurfaceId SURF rejection mismatch");
+    free(mutation);
+
+    mutation = copy_test_bytes(canonical, canonicalLen);
+    write_u32le_at(mutation, 4, 0);
+    write_u32le_at(mutation, 12, 0);
+    write_u32le_at(mutation, 16, 0);
+    CHECK(expect_surf_decode_reject(mutation, canonicalLen, "positive dims"),
+        "zero-dims applicationSurfaceId SURF rejection mismatch");
+    free(mutation);
+
+    uint8_t overCap[8] = {0};
+    write_u32le_at(overCap, 0, 65537);
+    write_u32le_at(overCap, 4, (uint32_t) -1);
+    CHECK(expect_surf_decode_reject(overCap, sizeof(overCap), "cap"),
+        "over-cap slotCount SURF rejection mismatch");
+
+    free(canonical);
+    return true;
+}
+
+static bool add_variant_chunk(VssnapWriter* writer, const char fourcc[4], const uint8_t* bytes, size_t len) {
+    return vssnap_writer_add_chunk(writer, fourcc, VSSNAP_CHUNK_SCHEMA_VERSION, bytes, len) == VSSNAP_OK;
+}
+
+static bool write_semantic_variant_artifact(const char* path, const SemanticSnapshot* snapshot,
+                                            uint64_t featureFlags, bool includeSurf,
+                                            bool mutateSurfApplicationId, bool includeAudi) {
+    VssnapMeta meta = snapshot->meta;
+    meta.semanticFeatureFlags = featureFlags;
+    VssnapWriter* writer = vssnap_writer_create(path, &meta);
+    if (writer == nullptr) return false;
+    uint8_t* surfCopy = nullptr;
+    const uint8_t* surfBytes = snapshot->surfBytes;
+    size_t surfLen = snapshot->surfLen;
+    if (includeSurf && mutateSurfApplicationId) {
+        surfCopy = copy_test_bytes(snapshot->surfBytes, snapshot->surfLen);
+        if (surfCopy == nullptr || snapshot->surfLen < 8) {
+            free(surfCopy);
+            vssnap_writer_free(writer);
+            return false;
+        }
+        write_u32le_at(surfCopy, 4, 0);
+        surfBytes = surfCopy;
+    }
+    bool ok = add_variant_chunk(writer, "INST", snapshot->instBytes, snapshot->instLen) &&
+        add_variant_chunk(writer, "DSCR", snapshot->dscrBytes, snapshot->dscrLen) &&
+        add_variant_chunk(writer, "FILE", snapshot->fileBytes, snapshot->fileLen) &&
+        add_variant_chunk(writer, "TIME", snapshot->timeBytes, snapshot->timeLen) &&
+        add_variant_chunk(writer, "INPT", snapshot->inptBytes, snapshot->inptLen) &&
+        add_variant_chunk(writer, "ROOM", snapshot->roomBytes, snapshot->roomLen) &&
+        add_variant_chunk(writer, "VSPC", snapshot->vspcBytes, snapshot->vspcLen) &&
+        add_variant_chunk(writer, "DIGS", snapshot->digsBytes, snapshot->digsLen);
+    if (ok && includeSurf) ok = add_variant_chunk(writer, "SURF", surfBytes, surfLen);
+    if (ok && includeAudi) ok = add_variant_chunk(writer, "AUDI", nullptr, 0);
+    if (ok) ok = add_variant_chunk(writer, "GRPH", snapshot->grphBytes, snapshot->grphLen);
+    VssnapError commitError = VSSNAP_OK;
+    if (ok) commitError = vssnap_writer_commit(writer);
+    free(surfCopy);
+    vssnap_writer_free(writer);
+    return ok && commitError == VSSNAP_OK;
+}
+
+static bool expect_semantic_read_reject(const char* path, const DataWin* donor, const char* needle) {
+    SemanticSnapshot* decoded = vssnap_read_semantic(path, donor);
+    if (decoded != nullptr) SemanticSnapshot_free(decoded);
+    CHECK(decoded == nullptr, "incoherent semantic artifact unexpectedly read (expected %s)", needle);
+    CHECK(strstr(capture_semantic_last_error(), needle) != nullptr,
+        "semantic read rejection %s does not contain %s", capture_semantic_last_error(), needle);
+    return true;
+}
+
+static bool check_snapdump_surf_render(const char* artifactPath) {
+    FILE* out = tmpfile();
+    CHECK(out != nullptr, "tmpfile for snapdump SURF render failed");
+    char error[512];
+    error[0] = '\0';
+    CHECK(vssnap_json_dump_container(artifactPath, "SURF", out, error, sizeof(error)),
+        "snapdump SURF render failed: %s", error);
+    CHECK(fseek(out, 0, SEEK_END) == 0, "snapdump output seek end failed");
+    long size = ftell(out);
+    CHECK(size > 0, "snapdump SURF output is empty");
+    CHECK(fseek(out, 0, SEEK_SET) == 0, "snapdump output rewind failed");
+    char* json = (char*) calloc((size_t) size + 1u, 1);
+    CHECK(json != nullptr, "snapdump output allocation failed");
+    CHECK(fread(json, 1, (size_t) size, out) == (size_t) size, "snapdump output read failed");
+    fclose(out);
+    CHECK(strstr(json, "\"status\":\"ok\"") != nullptr, "snapdump SURF decode status is not ok: %s", json);
+    CHECK(strstr(json, "no layer-1 decoder") == nullptr, "snapdump still lacks a SURF decoder");
+    CHECK(strstr(json, "\"slot_count\":3") != nullptr, "snapdump SURF slot_count missing: %s", json);
+    CHECK(strstr(json, "\"application_surface_id\":2") != nullptr,
+        "snapdump SURF application_surface_id missing: %s", json);
+    CHECK(strstr(json, "\"surface_id\":1") != nullptr && strstr(json, "\"present\":false") != nullptr,
+        "snapdump SURF tombstone slot missing: %s", json);
+    CHECK(strstr(json, "\"pixel_payload_length\":0") != nullptr,
+        "snapdump SURF pixel payload length missing: %s", json);
+    free(json);
+    return true;
+}
+
+static SemanticSnapshot* capture_test_surf_snapshot(SemanticFixture* fixture, CaptureInstancesError* error) {
+    fixture->runner.applicationSurfaceId = 2;
+    CaptureRequest request = make_request(error);
+    request.semanticFeatureFlags = UINT64_C(0x20) | VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    SurfCallbackFixture surface;
+    memset(&surface, 0, sizeof(surface));
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    return Runner_captureSemantic(&fixture->runner, &request);
+}
+
+static bool test_surf_capture_roundtrip(void) {
+    SemanticFixture fixture;
+    CHECK(fixture_init(&fixture), "fixture initialization failed");
+    CaptureInstancesError error = {0};
+    SemanticSnapshot* snapshot = capture_test_surf_snapshot(&fixture, &error);
+    CHECK(snapshot != nullptr, "SURF semantic capture failed: %s", error.message);
+    CHECK((snapshot->meta.semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA) != 0,
+        "SURF capture feature bit missing");
+    CHECK(snapshot->surf != nullptr && snapshot->surfBytes != nullptr,
+        "SURF capture did not retain decoded and canonical payloads");
+    CHECK(snapshot->surfLen == SURF_TEST_WIRE_SIZE,
+        "captured SURF length %zu != %u", snapshot->surfLen, SURF_TEST_WIRE_SIZE);
+    CHECK(snapshot->surf->slotCount == 3 && snapshot->surf->applicationSurfaceId == 2,
+        "captured SURF header mismatch");
+    CHECK(snapshot->surf->applicationSurfaceId == snapshot->inst->applicationSurfaceId,
+        "captured SURF/INST applicationSurfaceId mismatch");
+
+    char pathTemplate[] = "/tmp/capture-semantic-surf-XXXXXX";
+    char* dir = mkdtemp(pathTemplate);
+    CHECK(dir != nullptr, "mkdtemp SURF failed");
+    char artifactPath[4096];
+    snprintf(artifactPath, sizeof(artifactPath), "%s/surf.vssnap", dir);
+    CHECK(vssnap_write_semantic(artifactPath, snapshot),
+        "SURF vssnap_write_semantic failed: %s", capture_semantic_last_error());
+
+    VssnapReader* reader = vssnap_reader_open(artifactPath);
+    CHECK(reader != nullptr, "SURF container failed reader validation: %s", vssnap_last_diagnostic());
+    CHECK(check_chunk_order_and_presence_surf(reader), "SURF chunk order/presence validation failed");
+    uint8_t* surfPayload = nullptr;
+    size_t surfPayloadLen = 0;
+    uint32_t surfSchema = 0;
+    CHECK(vssnap_reader_chunk(reader, "SURF", &surfPayload, &surfPayloadLen, &surfSchema) == VSSNAP_OK,
+        "SURF chunk payload missing");
+    CHECK(surfSchema == VSSNAP_CHUNK_SCHEMA_VERSION, "SURF schema mismatch");
+    CHECK(surfPayloadLen == snapshot->surfLen && memcmp(surfPayload, snapshot->surfBytes, surfPayloadLen) == 0,
+        "SURF payload bytes differ in container");
+    free(surfPayload);
+    vssnap_reader_close(reader);
+
+    SemanticSnapshot* reread = vssnap_read_semantic(artifactPath, &fixture.dw);
+    CHECK(reread != nullptr, "SURF vssnap_read_semantic failed: %s", capture_semantic_last_error());
+    CHECK(reread->surf != nullptr && reread->surf->applicationSurfaceId == reread->inst->applicationSurfaceId,
+        "reread SURF/INST applicationSurfaceId mismatch");
+    CHECK(reread->surfLen == snapshot->surfLen &&
+        memcmp(reread->surfBytes, snapshot->surfBytes, reread->surfLen) == 0,
+        "SURF bytes differ across write/read");
+    CHECK(check_snapshot_reencode(reread), "reread SURF artifact is not canonical byte-equal");
+    CHECK(check_digs_recompute(reread), "SURF artifact DIGS recompute mismatch");
+    CHECK((reread->digs->presentMask & 0x1fffu) == 0x1fffu,
+        "SURF artifact changed DIGS phase-1 present mask: 0x%x", reread->digs->presentMask);
+    CHECK(check_snapdump_surf_render(artifactPath), "snapdump SURF render assertions failed");
+
+    SemanticSnapshot_free(reread);
+    SemanticSnapshot_free(snapshot);
+    unlink(artifactPath);
+    rmdir(dir);
+    fixture_free(&fixture);
+    return true;
+}
+
+static bool test_surf_capture_callback_coherence(void) {
+    SemanticFixture fixture;
+    CHECK(fixture_init(&fixture), "fixture initialization failed");
+    CaptureInstancesError error = {0};
+    CaptureRequest request;
+    SurfCallbackFixture surface;
+    SemanticSnapshot* snapshot = nullptr;
+
+    memset(&surface, 0, sizeof(surface));
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "bit0-clear capture with a surface callback unexpectedly succeeded");
+    CHECK(strstr(error.message, "surface feature-bit coherence") != nullptr,
+        "bit0-clear/callback failure is not a named coherence error: %s", error.message);
+
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "bit0-set capture without a surface callback unexpectedly succeeded");
+    CHECK(strstr(error.message, "surface feature-bit coherence") != nullptr,
+        "bit0-set/null-callback failure is not a named coherence error: %s", error.message);
+
+    memset(&surface, 0, sizeof(surface));
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    request.audioCallback = synthetic_audio_callback;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "Phase-2 capture with an audio callback unexpectedly succeeded");
+    CHECK(strstr(error.message, "audio") != nullptr,
+        "audio callback hard-fail does not name audio: %s", error.message);
+
+    memset(&surface, 0, sizeof(surface));
+    surface.fail = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "failing surface callback unexpectedly captured");
+    CHECK(strstr(error.message, "synthetic surface backend failure") != nullptr,
+        "surface callback failure diagnostic missing: %s", error.message);
+
+    memset(&surface, 0, sizeof(surface));
+    surface.nullOnSuccess = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "null-success surface callback unexpectedly captured");
+    CHECK(strstr(error.message, "SURF") != nullptr,
+        "null-success surface callback failure does not name SURF: %s", error.message);
+
+    memset(&surface, 0, sizeof(surface));
+    surface.malformed = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    request.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    request.surfaceCallback = synthetic_surface_callback;
+    request.surfaceCallbackContext = &surface;
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "malformed surface callback bytes unexpectedly captured");
+    CHECK(strstr(error.message, "SURF") != nullptr,
+        "malformed surface callback failure does not name SURF: %s", error.message);
+
+    fixture_free(&fixture);
+    return true;
+}
+
+static bool test_surf_artifact_coherence(void) {
+    SemanticFixture fixture;
+    CHECK(fixture_init(&fixture), "fixture initialization failed");
+    CaptureInstancesError error = {0};
+    SemanticSnapshot* snapshot = capture_test_surf_snapshot(&fixture, &error);
+    CHECK(snapshot != nullptr, "baseline SURF capture failed: %s", error.message);
+    uint64_t surfFlags = snapshot->meta.semanticFeatureFlags;
+    uint64_t clearFlags = surfFlags & ~VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+
+    char pathTemplate[] = "/tmp/capture-semantic-surf-coherence-XXXXXX";
+    char* dir = mkdtemp(pathTemplate);
+    CHECK(dir != nullptr, "mkdtemp SURF coherence failed");
+    char mismatchPath[4096];
+    char clearWithSurfPath[4096];
+    char setWithoutSurfPath[4096];
+    char elevenWithoutSurfPath[4096];
+    snprintf(mismatchPath, sizeof(mismatchPath), "%s/mismatch.vssnap", dir);
+    snprintf(clearWithSurfPath, sizeof(clearWithSurfPath), "%s/clear-with-surf.vssnap", dir);
+    snprintf(setWithoutSurfPath, sizeof(setWithoutSurfPath), "%s/set-without-surf.vssnap", dir);
+    snprintf(elevenWithoutSurfPath, sizeof(elevenWithoutSurfPath), "%s/eleven-without-surf.vssnap", dir);
+
+    CHECK(write_semantic_variant_artifact(mismatchPath, snapshot, surfFlags, true, true, false),
+        "failed to write SURF applicationSurfaceId mismatch artifact");
+    CHECK(expect_semantic_read_reject(mismatchPath, &fixture.dw, "applicationSurfaceId"),
+        "cross-chunk applicationSurfaceId mismatch was not rejected");
+
+    CHECK(write_semantic_variant_artifact(clearWithSurfPath, snapshot, clearFlags, true, false, false),
+        "failed to write bit0-clear eleven-chunk artifact");
+    CHECK(expect_semantic_read_reject(clearWithSurfPath, &fixture.dw, "bit0"),
+        "bit0-clear eleven-chunk artifact was not rejected");
+
+    CHECK(write_semantic_variant_artifact(setWithoutSurfPath, snapshot, surfFlags, false, false, false),
+        "failed to write bit0-set ten-chunk artifact");
+    CHECK(expect_semantic_read_reject(setWithoutSurfPath, &fixture.dw, "bit0"),
+        "bit0-set ten-chunk artifact was not rejected");
+
+    CHECK(write_semantic_variant_artifact(elevenWithoutSurfPath, snapshot, clearFlags, false, false, true),
+        "failed to write eleven-chunk no-SURF artifact");
+    CHECK(expect_semantic_read_reject(elevenWithoutSurfPath, &fixture.dw, "SURF"),
+        "eleven-chunk artifact without SURF was not rejected");
+
+    SemanticSnapshot_free(snapshot);
+    unlink(mismatchPath);
+    unlink(clearWithSurfPath);
+    unlink(setWithoutSurfPath);
+    unlink(elevenWithoutSurfPath);
+    rmdir(dir);
+    fixture_free(&fixture);
+    return true;
+}
+
 static bool test_synthetic_capture_roundtrip(void) {
     SemanticFixture fixture;
     CHECK(fixture_init(&fixture), "fixture initialization failed");
@@ -394,11 +976,13 @@ static bool test_synthetic_capture_roundtrip(void) {
     CHECK(snapshot->meta.captureFrame == 996, "META capture frame mismatch");
     CHECK(memcmp(snapshot->meta.donorSha256, fixture.dw.sha256, 32) == 0, "META donor hash mismatch");
     CHECK(strcmp(snapshot->meta.captureLane, "synthetic-test") == 0, "META capture lane mismatch");
-    CHECK(snapshot->meta.semanticFeatureFlags == UINT64_C(0x21), "META feature flags mismatch");
+    CHECK(snapshot->meta.semanticFeatureFlags == UINT64_C(0x20), "META feature flags mismatch");
     CHECK(snapshot->grph != nullptr && snapshot->inst != nullptr && snapshot->dscr != nullptr &&
         snapshot->file != nullptr && snapshot->time != nullptr && snapshot->inpt != nullptr &&
         snapshot->room != nullptr && snapshot->vspc != nullptr && snapshot->digs != nullptr,
         "decoded semantic snapshot is incomplete");
+    CHECK(snapshot->surf == nullptr && snapshot->surfBytes == nullptr && snapshot->surfLen == 0,
+        "legacy bit0-clear capture unexpectedly contains SURF");
     CHECK((snapshot->digs->presentMask & 0x1fffu) == 0x1fffu,
         "DIGS phase-1 channels are not all present: 0x%x", snapshot->digs->presentMask);
 
@@ -766,6 +1350,10 @@ int main(void) {
         const char* name;
         bool (*fn)(void);
     } tests[] = {
+        {"surf_codec_roundtrip_and_malformed", test_surf_codec_roundtrip_and_malformed},
+        {"surf_capture_roundtrip", test_surf_capture_roundtrip},
+        {"surf_capture_callback_coherence", test_surf_capture_callback_coherence},
+        {"surf_artifact_coherence", test_surf_artifact_coherence},
         {"synthetic_capture_roundtrip", test_synthetic_capture_roundtrip},
         {"quiescence_and_unsupported_hard_fail", test_quiescence_and_unsupported_hard_fail},
         {"digs_excludes_debug_measurement_channels", test_digs_excludes_debug_measurement_channels},

@@ -81,6 +81,7 @@ void SemanticSnapshot_free(SemanticSnapshot* snapshot) {
     free(snapshot->roomBytes);
     free(snapshot->vspcBytes);
     free(snapshot->digsBytes);
+    free(snapshot->surfBytes);
     vssnap_grph_free(snapshot->grph);
     vssnap_inst_free(snapshot->inst);
     vssnap_dscr_free(snapshot->dscr);
@@ -90,6 +91,7 @@ void SemanticSnapshot_free(SemanticSnapshot* snapshot) {
     vssnap_room_free(snapshot->room);
     vssnap_vspc_free(snapshot->vspc);
     vssnap_digs_free(snapshot->digs);
+    vssnap_surf_free(snapshot->surf);
     free(snapshot);
 }
 
@@ -107,6 +109,13 @@ static bool decode_semantic_payloads(SemanticSnapshot* snapshot, CaptureInstance
     SEMANTIC_DECODE("ROOM", vssnap_room_decode_wire(snapshot->roomBytes, snapshot->roomLen, &snapshot->room));
     SEMANTIC_DECODE("VSPC", vssnap_vspc_decode_wire(snapshot->vspcBytes, snapshot->vspcLen, &snapshot->vspc));
 #undef SEMANTIC_DECODE
+    if (snapshot->surfBytes != nullptr || snapshot->surfLen != 0) {
+        const char* surfReason = nullptr;
+        if (!vssnap_surf_decode_wire_ex(snapshot->surfBytes, snapshot->surfLen, &snapshot->surf, &surfReason)) {
+            return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                "SURF payload failed strict wire decode: %s", surfReason != nullptr ? surfReason : "unknown");
+        }
+    }
     return true;
 }
 
@@ -298,6 +307,12 @@ static bool validate_cross_chunk_refs(const SemanticSnapshot* snapshot, CaptureI
     CROSS_CHECK(validate_graph_ref(snapshot->grph, inst->globalScopeInstance, VSSNAP_GRAPH_REF_STRUCT,
                                    false, "INST global scope", error));
     CROSS_CHECK(validate_dscr_refs(snapshot->grph, snapshot->dscr, error));
+    if (snapshot->surf != nullptr &&
+        snapshot->surf->applicationSurfaceId != inst->applicationSurfaceId) {
+        CROSS_FAIL(CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "SURF applicationSurfaceId %d does not match INST applicationSurfaceId %d",
+            snapshot->surf->applicationSurfaceId, inst->applicationSurfaceId);
+    }
 
     for (uint32_t r = 0; r < room->savedRoomCount; r++) {
         const VssnapRoomSavedState* saved = &room->savedRooms[r];
@@ -363,6 +378,9 @@ static bool validate_canonical_reencode(const SemanticSnapshot* snapshot, Captur
     SEMANTIC_REENCODE("INPT", snapshot->inptBytes, snapshot->inptLen, snapshot->inpt, vssnap_inpt_encode_wire);
     SEMANTIC_REENCODE("ROOM", snapshot->roomBytes, snapshot->roomLen, snapshot->room, vssnap_room_encode_wire);
     SEMANTIC_REENCODE("VSPC", snapshot->vspcBytes, snapshot->vspcLen, snapshot->vspc, vssnap_vspc_encode_wire);
+    if (snapshot->surf != nullptr) {
+        SEMANTIC_REENCODE("SURF", snapshot->surfBytes, snapshot->surfLen, snapshot->surf, vssnap_surf_encode_wire);
+    }
     SEMANTIC_REENCODE("DIGS", snapshot->digsBytes, snapshot->digsLen, snapshot->digs, vssnap_digs_encode_wire);
 #undef SEMANTIC_REENCODE
     return true;
@@ -370,6 +388,17 @@ static bool validate_canonical_reencode(const SemanticSnapshot* snapshot, Captur
 
 static bool validate_semantic_snapshot(const SemanticSnapshot* snapshot, CaptureInstancesError* error) {
     if (snapshot == nullptr) return semantic_fail(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT, "semantic snapshot is null");
+    const bool surfBit = (snapshot->meta.semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA) != 0;
+    const bool hasSurf = snapshot->surfBytes != nullptr || snapshot->surfLen != 0 || snapshot->surf != nullptr;
+    if (surfBit != hasSurf) {
+        return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+            "semanticFeatureFlags bit0/SURF coherence violation: bit %s but SURF is %s",
+            surfBit ? "set" : "clear", hasSurf ? "present" : "absent");
+    }
+    if (hasSurf && (snapshot->surfBytes == nullptr || snapshot->surfLen == 0 || snapshot->surf == nullptr)) {
+        return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+            "SURF byte/object coherence violation: canonical bytes and decoded object must both be present");
+    }
     if (!validate_shape("INST", vssnap_inst_validate_wire_shape(snapshot->inst), error) ||
         !validate_shape("DSCR", vssnap_dscr_validate_wire_shape(snapshot->dscr), error) ||
         !validate_shape("FILE", vssnap_file_validate_wire_shape(snapshot->file), error) ||
@@ -378,6 +407,8 @@ static bool validate_semantic_snapshot(const SemanticSnapshot* snapshot, Capture
         !validate_shape("ROOM", vssnap_room_validate_wire_shape(snapshot->room), error) ||
         !validate_shape("VSPC", vssnap_vspc_validate_wire_shape(snapshot->vspc), error) ||
         !validate_shape("DIGS", vssnap_digs_validate_wire_shape(snapshot->digs), error)) return false;
+    if (snapshot->surf != nullptr &&
+        !validate_shape("SURF", vssnap_surf_validate_wire_shape(snapshot->surf), error)) return false;
     if (!validate_cross_chunk_refs(snapshot, error)) return false;
     if (!validate_canonical_reencode(snapshot, error)) return false;
     VssnapDigsSource source;
@@ -448,9 +479,17 @@ SemanticSnapshot* Runner_captureSemantic(Runner* runner, const CaptureRequest* r
             "Runner_captureSemantic runner/request/backreference argument invalid");
         return nullptr;
     }
-    if (request->surfaceCallback != nullptr || request->audioCallback != nullptr) {
+    const bool surfaceFeatureBit = (request->semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA) != 0;
+    const bool surfaceCallbackPresent = request->surfaceCallback != nullptr;
+    if (surfaceFeatureBit != surfaceCallbackPresent) {
         semantic_fail(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
-            "Phase 1 semantic capture does not support surface/audio backend callbacks");
+            "surface feature-bit coherence violation: semanticFeatureFlags bit0 is %s but surfaceCallback is %s",
+            surfaceFeatureBit ? "set" : "clear", surfaceCallbackPresent ? "non-null" : "null");
+        return nullptr;
+    }
+    if (request->audioCallback != nullptr) {
+        semantic_fail(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+            "Phase 2 semantic capture does not support audio backend callbacks");
         return nullptr;
     }
     if (!runner->dataWin->hasSha256) {
@@ -522,6 +561,31 @@ SemanticSnapshot* Runner_captureSemantic(Runner* runner, const CaptureRequest* r
         ok = capture_vspc(runner, &snapshot->vspcBytes, &snapshot->vspcLen, &inner);
         if (!ok) semantic_fail_capture(error, &inner, "VSPC");
     }
+    if (ok && surfaceFeatureBit) {
+        memset(&inner, 0, sizeof(inner));
+        uint8_t* surfBytes = nullptr;
+        size_t surfLen = 0;
+        bool callbackOk = request->surfaceCallback(runner, request->surfaceCallbackContext,
+            &surfBytes, &surfLen, &inner);
+        if (!callbackOk) {
+            CaptureInstancesErrorCode code = inner.code != CAPTURE_INSTANCES_ERROR_NONE ?
+                inner.code : CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE;
+            if (inner.message[0] != '\0') {
+                semantic_fail(error, code, "SURF capture failed: %s", inner.message);
+            } else {
+                semantic_fail(error, code, "SURF surface callback failed without a named diagnostic");
+            }
+            ok = false;
+        } else if (surfBytes == nullptr || surfLen == 0) {
+            free(surfBytes);
+            semantic_fail(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                "SURF surface callback returned success without emitted bytes");
+            ok = false;
+        } else {
+            snapshot->surfBytes = surfBytes;
+            snapshot->surfLen = surfLen;
+        }
+    }
     if (ok && !GraphEncoder_buildGRPH(encoder, &snapshot->grphBytes, &snapshot->grphLen)) {
         semantic_fail(error, CAPTURE_INSTANCES_ERROR_GRAPH, "GRPH build failed: %s", GraphEncoder_error(encoder));
         ok = false;
@@ -575,6 +639,7 @@ bool vssnap_write_semantic(const char* path, const SemanticSnapshot* snapshot) {
         write_one_chunk(writer, "ROOM", snapshot->roomBytes, snapshot->roomLen) &&
         write_one_chunk(writer, "VSPC", snapshot->vspcBytes, snapshot->vspcLen) &&
         write_one_chunk(writer, "DIGS", snapshot->digsBytes, snapshot->digsLen) &&
+        (snapshot->surf == nullptr || write_one_chunk(writer, "SURF", snapshot->surfBytes, snapshot->surfLen)) &&
         write_one_chunk(writer, "GRPH", snapshot->grphBytes, snapshot->grphLen);
     VssnapError commitError = VSSNAP_OK;
     if (ok) commitError = vssnap_writer_commit(writer);
@@ -622,9 +687,34 @@ SemanticSnapshot* vssnap_read_semantic(const char* path, const DataWin* donor) {
         vssnap_reader_close(reader);
         return nullptr;
     }
-    if (vssnap_reader_chunk_count(reader) != 10) {
+    const uint32_t chunkCount = vssnap_reader_chunk_count(reader);
+    VssnapChunkInfo surfInfo;
+    const bool hasSurfChunk = vssnap_reader_chunk_info(reader, "SURF", &surfInfo);
+    const bool surfBit = (vssnap_reader_meta(reader)->semanticFeatureFlags &
+        VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA) != 0;
+    if (chunkCount == 10) {
+        if (surfBit || hasSurfChunk) {
+            semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+                "semanticFeatureFlags bit0/SURF chunk-count coherence violation: exactly-10 artifacts require bit0 clear and no SURF chunk");
+            vssnap_reader_close(reader);
+            return nullptr;
+        }
+    } else if (chunkCount == 11) {
+        if (!hasSurfChunk) {
+            semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+                "semantic VSSNAP exactly-11 artifact is missing required SURF chunk");
+            vssnap_reader_close(reader);
+            return nullptr;
+        }
+        if (!surfBit) {
+            semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+                "semanticFeatureFlags bit0/SURF chunk-count coherence violation: exactly-11 SURF artifacts require bit0 set");
+            vssnap_reader_close(reader);
+            return nullptr;
+        }
+    } else {
         semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
-            "semantic VSSNAP chunk count %u != 10", vssnap_reader_chunk_count(reader));
+            "semantic VSSNAP chunk count %u is neither exactly 10 nor exactly 11 with SURF coherence", chunkCount);
         vssnap_reader_close(reader);
         return nullptr;
     }
@@ -646,7 +736,8 @@ SemanticSnapshot* vssnap_read_semantic(const char* path, const DataWin* donor) {
         fetch_chunk(reader, "INPT", &snapshot->inptBytes, &snapshot->inptLen) &&
         fetch_chunk(reader, "ROOM", &snapshot->roomBytes, &snapshot->roomLen) &&
         fetch_chunk(reader, "VSPC", &snapshot->vspcBytes, &snapshot->vspcLen) &&
-        fetch_chunk(reader, "DIGS", &snapshot->digsBytes, &snapshot->digsLen);
+        fetch_chunk(reader, "DIGS", &snapshot->digsBytes, &snapshot->digsLen) &&
+        (!hasSurfChunk || fetch_chunk(reader, "SURF", &snapshot->surfBytes, &snapshot->surfLen));
     vssnap_reader_close(reader);
     if (!ok) {
         if (g_captureSemanticError[0] == '\0') {

@@ -337,6 +337,31 @@ static void write_vspc(JsonOut* json, const VssnapVspc* vspc) {
     jo_char(json, '}');
 }
 
+static void write_surf(JsonOut* json, const VssnapSurf* surf) {
+    bool first = true;
+    jo_char(json, '{');
+    JFIELD_U32(json, &first, "slot_count", surf->slotCount);
+    JFIELD_I32(json, &first, "application_surface_id", surf->applicationSurfaceId);
+    jo_key(json, &first, "slots");
+    jo_char(json, '[');
+    for (uint32_t i = 0; i < surf->slotCount; i++) {
+        const VssnapSurfSlot* slot = &surf->slots[i];
+        if (i != 0) jo_char(json, ',');
+        bool slotFirst = true;
+        jo_char(json, '{');
+        JFIELD_U32(json, &slotFirst, "surface_id", slot->surfaceId);
+        JFIELD_U32(json, &slotFirst, "width", slot->width);
+        JFIELD_U32(json, &slotFirst, "height", slot->height);
+        JFIELD_U64(json, &slotFirst, "pixel_payload_length", slot->pixelPayloadLength);
+        JFIELD_BOOL(json, &slotFirst, "present", slot->present);
+        JFIELD_BOOL(json, &slotFirst, "has_pixels", slot->hasPixels);
+        JFIELD_U32(json, &slotFirst, "mode", slot->mode);
+        jo_char(json, '}');
+    }
+    jo_char(json, ']');
+    jo_char(json, '}');
+}
+
 static void write_digs(JsonOut* json, const VssnapDigs* digs) {
     static const char* names[VSSNAP_DIGS_CHANNEL_COUNT] = {
         "graph_objects", "statics", "ds_pools", "buffers", "mp_grids", "rng",
@@ -460,6 +485,18 @@ static bool write_decoded_chunk(JsonOut* json, const char fourcc[4], const uint8
         vssnap_vspc_free(vspc);
         return true;
     }
+    if (memcmp(fourcc, "SURF", 4) == 0) {
+        VssnapSurf* surf = NULL;
+        const char* reason = NULL;
+        if (!vssnap_surf_decode_wire_ex(bytes, len, &surf, &reason)) {
+            set_json_error(decodeError, decodeErrorSize, "SURF wire decode failed%s%s",
+                           reason != NULL ? ": " : "", reason != NULL ? reason : "");
+            return false;
+        }
+        write_surf(json, surf);
+        vssnap_surf_free(surf);
+        return true;
+    }
     if (memcmp(fourcc, "DIGS", 4) == 0) {
         VssnapDigs* digs = NULL;
         if (!vssnap_digs_decode_wire(bytes, len, &digs)) {
@@ -509,6 +546,7 @@ static bool probe_decoded_chunk(const char fourcc[4], const uint8_t* bytes, size
     VSSNAP_JSON_PROBE_ALLOC("INPT", VssnapInpt, vssnap_inpt_decode_wire, vssnap_inpt_free)
     VSSNAP_JSON_PROBE_ALLOC("ROOM", VssnapRoom, vssnap_room_decode_wire, vssnap_room_free)
     VSSNAP_JSON_PROBE_ALLOC("VSPC", VssnapVspc, vssnap_vspc_decode_wire, vssnap_vspc_free)
+    VSSNAP_JSON_PROBE_ALLOC("SURF", VssnapSurf, vssnap_surf_decode_wire, vssnap_surf_free)
     VSSNAP_JSON_PROBE_ALLOC("DIGS", VssnapDigs, vssnap_digs_decode_wire, vssnap_digs_free)
 
 #undef VSSNAP_JSON_PROBE_ALLOC
