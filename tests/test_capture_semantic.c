@@ -6,6 +6,7 @@
 
 #include "data_win.h"
 #include "gml_array.h"
+#include "ini.h"
 #include "instance.h"
 #include "int_rvalue_hashmap.h"
 #include "log.h"
@@ -1375,6 +1376,80 @@ static bool test_donor_end_to_end(void) {
 }
 #endif
 
+static bool test_file_capture_open_handle_refusal(void) {
+    // Review Focus #4(c): open text/binary file handles and active file_find
+    // enumerations are ephemeral host resources with no wire representation,
+    // so semantic capture must hard-fail rather than silently drop them.
+    SemanticFixture fixture;
+    CaptureInstancesError error = {0};
+    CaptureRequest request;
+    SemanticSnapshot* snapshot = nullptr;
+
+    CHECK(fixture_init(&fixture), "fixture initialization failed");
+    fixture.runner.openTextFiles[0].isOpen = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "capture with an open text file unexpectedly succeeded");
+    CHECK(strstr(error.message, "openTextFiles") != nullptr,
+        "text-file refusal does not name the resource family: %s", error.message);
+    fixture.runner.openTextFiles[0].isOpen = false;
+    fixture_free(&fixture);
+
+    CHECK(fixture_init(&fixture), "fixture reinitialization failed");
+    fixture.runner.openBinaryFiles[1].isOpen = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "capture with an open binary file unexpectedly succeeded");
+    CHECK(strstr(error.message, "openBinaryFiles") != nullptr,
+        "binary-file refusal does not name the resource family: %s", error.message);
+    fixture.runner.openBinaryFiles[1].isOpen = false;
+    fixture_free(&fixture);
+
+    CHECK(fixture_init(&fixture), "fixture reinitialization failed");
+    arrput(fixture.runner.fileFindResults, safeStrdup("matched.txt"));
+    fixture.runner.fileFindPosition = 0;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot == nullptr, "capture with an active file_find enumeration unexpectedly succeeded");
+    CHECK(strstr(error.message, "file_find") != nullptr,
+        "file_find refusal does not name the resource family: %s", error.message);
+    free(fixture.runner.fileFindResults[0]);
+    arrfree(fixture.runner.fileFindResults);
+    fixture.runner.fileFindResults = nullptr;
+    fixture_free(&fixture);
+
+    // Review Focus #4(a) capture half: a dirty currentIni serializes in-memory
+    // state without flushing it to disk - the dirty flag must survive capture
+    // and the serialized FILE chunk must carry it.
+    CHECK(fixture_init(&fixture), "fixture reinitialization failed");
+    fixture.runner.currentIni = Ini_parse("[current]\n");
+    CHECK(fixture.runner.currentIni != nullptr, "INI fixture parse failed");
+    Ini_setString(fixture.runner.currentIni, "current", "key", "live");
+    fixture.runner.currentIniPath = safeStrdup("current.ini");
+    fixture.runner.currentIniDirty = true;
+    memset(&error, 0, sizeof(error));
+    request = make_request(&error);
+    snapshot = Runner_captureSemantic(&fixture.runner, &request);
+    CHECK(snapshot != nullptr, "capture with dirty currentIni failed: %s", error.message);
+    CHECK(fixture.runner.currentIniDirty,
+        "capture flushed/cleared the live dirty flag (capture must be side-effect free)");
+    CHECK(snapshot->file != nullptr && snapshot->file->current.present == 1 &&
+        snapshot->file->current.dirty == 1,
+        "serialized FILE chunk does not carry the dirty in-memory state");
+    CHECK(snapshot->file->current.ini.sectionCount == 1 &&
+        snapshot->file->current.ini.sections[0].keyCount == 1 &&
+        strcmp(snapshot->file->current.ini.sections[0].keys[0].value, "live") == 0,
+        "serialized FILE chunk payload mismatch");
+    SemanticSnapshot_free(snapshot);
+    free((void*) fixture.runner.currentIniPath);
+    fixture.runner.currentIniPath = nullptr;
+    fixture_free(&fixture);
+    return true;
+}
+
 int main(void) {
     struct {
         const char* name;
@@ -1388,6 +1463,7 @@ int main(void) {
         {"quiescence_and_unsupported_hard_fail", test_quiescence_and_unsupported_hard_fail},
         {"digs_excludes_debug_measurement_channels", test_digs_excludes_debug_measurement_channels},
         {"live_runner_array_cycle_walker", test_live_runner_array_cycle_walker},
+        {"file_capture_open_handle_refusal", test_file_capture_open_handle_refusal},
         {"donor_end_to_end", test_donor_end_to_end},
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

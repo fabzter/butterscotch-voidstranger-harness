@@ -951,6 +951,23 @@ static bool assert_installed_world(InstallFixture *f) {
   CHECK(runner->currentIniDirty &&
             strcmp(runner->cachedIniPath, "cached.ini") == 0,
         "INI dirty/path state mismatch");
+  // Review Focus #4(b): teardown invalidation ran before FILE-chunk install -
+  // pre-restore handles/enumerations are gone and the installed INI content is
+  // the serialized capture ("live"), never the diverged pre-restore document.
+  bool anyTextOpen = false;
+  repeat(MAX_OPEN_TEXT_FILES, i) {
+    if (runner->openTextFiles[i].isOpen)
+      anyTextOpen = true;
+  }
+  CHECK(!anyTextOpen, "pre-restore open text handle survived install");
+  bool anyBinaryOpen = false;
+  repeat(MAX_OPEN_BINARY_FILES, i) {
+    if (runner->openBinaryFiles[i].isOpen)
+      anyBinaryOpen = true;
+  }
+  CHECK(!anyBinaryOpen, "pre-restore open binary handle survived install");
+  CHECK(runner->fileFindResults == nullptr && runner->fileFindPosition == 0,
+        "pre-restore file_find enumeration survived install");
 
   CHECK(hmlen(runner->tileLayerMap) == 1, "tile layer map count %td != 1",
         hmlen(runner->tileLayerMap));
@@ -1542,6 +1559,9 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
     // reason: without the explicit duplicate fence, prepare must otherwise
     // reach post-release materialization successfully.
     VssnapInst instCopy = *snapshot->inst;
+    CHECK(snapshot->inst->instanceCount == 4,
+          "P3 variant live ref count %u != 4 (memcpy width guard)",
+          snapshot->inst->instanceCount);
     VssnapGraphRef liveRefs[5];
     memcpy(liveRefs, snapshot->inst->instances, 4 * sizeof(*liveRefs));
     liveRefs[4] = snapshot->room->savedRooms[0].instances[0];
@@ -1565,9 +1585,35 @@ static bool run_negative_preflight_matrix(InstallFixture *f,
   return true;
 }
 
+static bool seed_pre_restore_file_junk(InstallFixture *f) {
+  // Review Focus #4(a): the dirty live INI diverges from the serialized
+  // capture after capture time. The restore must install the SERIALIZED
+  // content, proving capture neither flushed nor aliased the live document.
+  if (f->runner.currentIni != nullptr) {
+    Ini_setString(f->runner.currentIni, "current", "key", "diverged");
+    f->runner.currentIniDirty = true;
+  }
+  // Review Focus #4(b): pre-restore host file state (open handles, active
+  // file_find) must be invalidated during teardown, before the FILE chunk
+  // installs - otherwise it would leak across the sandbox exchange or clobber
+  // the freshly installed INI state.
+  OpenTextFile *file = &f->runner.openTextFiles[3];
+  file->content = strdup("stale");
+  file->writeBuffer = nullptr;
+  file->filePath = nullptr;
+  file->readPos = 0;
+  file->contentLen = 5;
+  file->isWriteMode = false;
+  file->isOpen = true;
+  arrput(f->runner.fileFindResults, strdup("stale-match"));
+  f->runner.fileFindPosition = 0;
+  return true;
+}
+
 static bool semantic_lifecycle_once(InstallFixture *f,
                                     const SemanticSnapshot *snapshot,
                                     InstallProbe *probe) {
+  seed_pre_restore_file_junk(f);
   InstallPlan plan = {0};
   plan.installSurfaces = probe_install_surfaces;
   plan.installSurfacesContext = probe;
