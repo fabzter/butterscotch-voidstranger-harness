@@ -999,7 +999,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
               (opNameLength == strlen("snapshot") && strncmp(request, "snapshot", opNameLength) == 0) ||
               (opNameLength == strlen("load") && strncmp(request, "load", opNameLength) == 0) ||
               (opNameLength == strlen("select") && strncmp(request, "select", opNameLength) == 0) ||
-              (opNameLength == strlen("autosave") && strncmp(request, "autosave", opNameLength) == 0);
+              (opNameLength == strlen("autosave") && strncmp(request, "autosave", opNameLength) == 0) ||
+              (colon == nullptr && opNameLength == strlen("pause") && strncmp(request, "pause", opNameLength) == 0);
         } else {
           operationValid = colon == nullptr &&
               ((opNameLength == strlen("quicksave") && strncmp(request, "quicksave", opNameLength) == 0) ||
@@ -1015,7 +1016,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
         boundary < minimumBoundary || boundary > 1000000L) {
       logError("Invalid test save-state control request '%s' for --save-state-protocol v%d "
                "(v1: quicksave|quickload|rewind@input-frame-count 1..1000000; "
-               "v2: snapshot|load|select|autosave[:slot]@input-frame-count 0..1000000)\n",
+               "v2: snapshot|load|select|autosave[:slot]@input-frame-count 0..1000000 "
+               "or harness-only pause@input-frame-count)\n",
                request, args->saveStateProtocolVersion);
       exit(1);
     }

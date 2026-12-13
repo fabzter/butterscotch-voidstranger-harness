@@ -491,6 +491,12 @@ typedef enum {
     SAVE_STATE_OPERATION_LOAD = 5,
     SAVE_STATE_OPERATION_SELECT = 6,
     SAVE_STATE_OPERATION_AUTOSAVE = 7,
+    // Harness-only meta operation. It is accepted only through
+    // --test-save-state-control-request and is never written to the controller
+    // plane: pause@N gives headless tests a real paused frame boundary without
+    // pretending that playback-injected key edges can reach the pre-step debug
+    // key check.
+    SAVE_STATE_OPERATION_TEST_PAUSE = 8,
 } SaveStateOperation;
 
 // One queued control-plane operation for a single loop iteration. The slot is
@@ -798,6 +804,16 @@ typedef enum {
     SAVE_STATE_V2_CONTINUE = 0,
     SAVE_STATE_V2_CLOSED = 1,
     SAVE_STATE_V2_COMMITTED = 2,
+    // The controller answered response.ok for a non-load operation.
+    SAVE_STATE_V2_ACCEPTED = 3,
+    // The operation never reached request publication (for example a local
+    // recording-flush or staging/write failure), so no controller decision
+    // exists yet.
+    SAVE_STATE_V2_NOT_STARTED = 4,
+    // The restore committed, but the final response wait also consumed a
+    // window-close request. The commit still truncates the boundary even
+    // though the loop must exit.
+    SAVE_STATE_V2_COMMITTED_CLOSED = 5,
 } SaveStateV2Outcome;
 
 // Generation counter for post-restore artifact indexing. Generation 0 is the
@@ -1073,7 +1089,11 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     bool isLoad = operation == SAVE_STATE_OPERATION_LOAD;
 
     uint64_t waitStart = nowNanos();
-    if (!isSelect && !saveStateFlushRecordings()) return SAVE_STATE_V2_CONTINUE;
+    if (!isSelect && !saveStateFlushRecordings()) {
+        logError("SaveState: v2 %s operation aborted before request publication because the recording flush failed\n",
+            operationName);
+        return SAVE_STATE_V2_NOT_STARTED;
+    }
 
     char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
     saveStateRemoveControlFile(controlDir, "response.ok");
@@ -1103,7 +1123,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             remove(stagingPath);
             free(stagingPath);
             free(controlDir);
-            return SAVE_STATE_V2_CONTINUE;
+            return SAVE_STATE_V2_NOT_STARTED;
         }
     }
 
@@ -1113,7 +1133,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             free(stagingPath);
         }
         free(controlDir);
-        return SAVE_STATE_V2_CONTINUE;
+        return SAVE_STATE_V2_NOT_STARTED;
     }
     free(stagingPath);
     stagingPath = nullptr;
@@ -1138,7 +1158,9 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
         if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
 
-        if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
+        if (result == SAVE_STATE_RESPONSE_OK) {
+            outcome = SAVE_STATE_V2_ACCEPTED;
+        } else if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
             logWarn("SaveState: timed out waiting for v2 %s controller response; resuming unchanged\n", operationName);
             saveStateRemoveControlFile(controlDir, "request.json");
         } else if (result == SAVE_STATE_RESPONSE_ERROR) {
@@ -1221,9 +1243,17 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         CaptureInstancesError prepareError = {0};
         prepared = Runner_prepareSemanticInstall(runner, snapshot, nullptr, &prepareError);
         if (prepared == nullptr) {
-            stageName = strstr(prepareError.message, "preflight") != nullptr ? "preflight"
-                : strstr(prepareError.message, "staging") != nullptr ? "staging"
-                : "prepare";
+            // Do not substring-match arbitrary backend messages: an unrelated
+            // validation error that happens to mention a stage word would be
+            // mislabeled. The exact fault-injection sentence is the only
+            // message allowed to carry a finer prepare-stage attribution.
+            const char* injectedPrefix = "injected semantic install fault at stage ";
+            stageName = "prepare";
+            if (strncmp(prepareError.message, injectedPrefix, strlen(injectedPrefix)) == 0) {
+                const char* injectedStage = prepareError.message + strlen(injectedPrefix);
+                if (strcmp(injectedStage, "preflight") == 0) stageName = "preflight";
+                else if (strcmp(injectedStage, "staging") == 0) stageName = "staging";
+            }
             snprintf(failureDetail, sizeof(failureDetail), "semantic prevalidate/prepare failed: %s",
                 prepareError.message);
         }
@@ -1297,8 +1327,15 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         saveStateWriteV2ControlFile(controlDir, "restore_committed.ok", requestId, "load", nullptr, nullptr);
         // The controller publishes the position update and answers response.ok;
         // a terminal error here cannot un-install the world, so the engine
-        // resumes either way.
-        saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, "load", 2);
+        // resumes either way. A close consumed by this wait is still a real
+        // close request even though the completed restore remains committed.
+        SaveStateResponseResult finalResult = saveStateWaitForResponse(runner, controlDir,
+            SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, "load", 2);
+        bool closeAfterCommit = finalResult == SAVE_STATE_RESPONSE_CLOSED;
+        if (closeAfterCommit) {
+            logInfo("SaveState: window closed after v2 load commit; shutting down without rollback writes\n");
+            saveStateSuppressShutdownWrites = true;
+        }
         // rr2-C-P0-1: the generation-1 frame-N dump is emitted synchronously
         // inside this op-handle completion while frameCount == N — the loop
         // never observes frame N again post-commit — and only then does the
@@ -1324,7 +1361,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         free(planSlotId);
         free(checkpointId);
         free(controlDir);
-        return SAVE_STATE_V2_COMMITTED;
+        return closeAfterCommit ? SAVE_STATE_V2_COMMITTED_CLOSED : SAVE_STATE_V2_COMMITTED;
     }
 
     // Step 6 (D8): post-teardown commit failure. Shutdown writes are
@@ -1900,9 +1937,14 @@ static bool saveStateParseTestControlRequest(const char* request, SaveStateOpera
         operation = SAVE_STATE_OPERATION_SELECT;
     } else if (opNameLength == strlen("autosave") && strncmp(request, "autosave", opNameLength) == 0) {
         operation = SAVE_STATE_OPERATION_AUTOSAVE;
+    } else if (opNameLength == strlen("pause") && strncmp(request, "pause", opNameLength) == 0) {
+        operation = SAVE_STATE_OPERATION_TEST_PAUSE;
     } else {
         return false;
     }
+    // The harness pause hook is purely scalar; a slot parameter would be
+    // meaningless and almost certainly a misspelled control-plane request.
+    if (operation == SAVE_STATE_OPERATION_TEST_PAUSE && colon != nullptr) return false;
     char* endPtr = nullptr;
     long boundary = strtol(at + 1, &endPtr, 10);
     // boundary >= 0: the paused frame-zero capture boundary is representable.
@@ -2606,12 +2648,14 @@ int loop(CommandLineArgs args, const char *argv0) {
         int32_t* testControlBoundaries = nullptr;
         char* testControlSlots = nullptr;
         bool* testControlConsumed = nullptr;
+        bool* testControlRetryBlocked = nullptr;
         SaveStatePendingOp* opQueue = nullptr;
         if (testControlRequestCount > 0) {
             testControlOperations = (SaveStateOperation*) safeCalloc((size_t) testControlRequestCount, sizeof(SaveStateOperation));
             testControlBoundaries = (int32_t*) safeCalloc((size_t) testControlRequestCount, sizeof(int32_t));
             testControlSlots = (char*) safeCalloc((size_t) testControlRequestCount, 64);
             testControlConsumed = (bool*) safeCalloc((size_t) testControlRequestCount, sizeof(bool));
+            testControlRetryBlocked = (bool*) safeCalloc((size_t) testControlRequestCount, sizeof(bool));
             repeat(testControlRequestCount, requestIndex) {
                 if (!saveStateParseTestControlRequest(args.testSaveStateControlRequests[requestIndex],
                         &testControlOperations[requestIndex], &testControlBoundaries[requestIndex],
@@ -3302,7 +3346,15 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
             if (!restoreFastForwardActive) {
                 repeat(testControlRequestCount, requestIndex) {
-                    if (testControlConsumed[requestIndex]) continue;
+                    // A rejected capture is eligible again only after the
+                    // timeline leaves its boundary. While paused/frozen at the
+                    // same boundary this suppression prevents response-error
+                    // spam; a later distinct arrival (rewind-style timelines)
+                    // clears it and receives one fresh attempt.
+                    if (testControlRetryBlocked[requestIndex] && testControlBoundaries[requestIndex] != inputFrameCount) {
+                        testControlRetryBlocked[requestIndex] = false;
+                    }
+                    if (testControlConsumed[requestIndex] || testControlRetryBlocked[requestIndex]) continue;
                     if (testControlBoundaries[requestIndex] == inputFrameCount) {
                         opQueue[opQueueCount].operation = testControlOperations[requestIndex];
                         snprintf(opQueue[opQueueCount].slot, sizeof(opQueue[opQueueCount].slot), "%s",
@@ -3312,18 +3364,48 @@ int loop(CommandLineArgs args, const char *argv0) {
                     }
                 }
             }
+            bool testControlPauseAfterDrain = false;
             for (int32_t opIndex = 0; opIndex < opQueueCount; opIndex++) {
                 SaveStatePendingOp* op = &opQueue[opIndex];
-                if (op->testControlIndex >= 0) testControlConsumed[op->testControlIndex] = true;
+                bool isTestControlOp = op->testControlIndex >= 0;
+                bool isCaptureOp = op->operation == SAVE_STATE_OPERATION_SNAPSHOT ||
+                    op->operation == SAVE_STATE_OPERATION_AUTOSAVE;
+                // Non-capture control ops keep their one-attempt-permanent
+                // semantics. Capture ops are different: their one-shot flag is
+                // burned only when the controller accepts the staged artifact;
+                // a pre-publication failure or response.error merely blocks
+                // retries while the timeline remains frozen at this boundary.
+                if (isTestControlOp && !isCaptureOp) {
+                    testControlConsumed[op->testControlIndex] = true;
+                    testControlRetryBlocked[op->testControlIndex] = false;
+                }
                 bool keepRunning = true;
                 bool committed = false;
-                if (op->operation >= SAVE_STATE_OPERATION_SNAPSHOT) {
+                if (op->operation == SAVE_STATE_OPERATION_TEST_PAUSE) {
+                    // The harness pause is a post-boundary continuation state,
+                    // not an additional control-plane effect racing the ops in
+                    // this drain. Applying it after the queue lets a committed
+                    // restore at the same boundary hand back an actually paused
+                    // continuation, which is exactly the frozen-inputFrameCount
+                    // state the one-shot/truncation contracts must survive.
+                    testControlPauseAfterDrain = true;
+                } else if (op->operation >= SAVE_STATE_OPERATION_SNAPSHOT) {
                     SaveStateV2Outcome outcome = saveStateHandleV2Operation(
                         runner, &args, op->operation,
                         op->slot[0] != '\0' ? op->slot : nullptr, inputFrameCount,
                         &lastFrameStartTime, &lastFrameTime);
-                    keepRunning = outcome != SAVE_STATE_V2_CLOSED;
-                    committed = outcome == SAVE_STATE_V2_COMMITTED;
+                    keepRunning = outcome != SAVE_STATE_V2_CLOSED && outcome != SAVE_STATE_V2_COMMITTED_CLOSED;
+                    committed = outcome == SAVE_STATE_V2_COMMITTED || outcome == SAVE_STATE_V2_COMMITTED_CLOSED;
+                    if (isTestControlOp && isCaptureOp) {
+                        if (outcome == SAVE_STATE_V2_ACCEPTED) {
+                            testControlConsumed[op->testControlIndex] = true;
+                            testControlRetryBlocked[op->testControlIndex] = false;
+                        } else if (outcome != SAVE_STATE_V2_CLOSED) {
+                            testControlRetryBlocked[op->testControlIndex] = true;
+                            logInfo("SaveState: capture test-control op %d was not accepted at input frame %d; one-shot consumption deferred\n",
+                                (int) op->testControlIndex, inputFrameCount);
+                        }
+                    }
                 } else {
                     keepRunning = saveStateHandlePendingOperation(
                         runner, &args, op->operation, inputFrameCount,
@@ -3333,7 +3415,27 @@ int loop(CommandLineArgs args, const char *argv0) {
                     shouldWindowClose = true;
                     break;
                 }
-                if (committed) break;
+                if (committed) {
+                    // The committing restore supersedes this boundary. Ops later
+                    // in the same drain never fired in the old timeline, so mark
+                    // them consumed as truncated rather than leaving them live
+                    // to re-fire if inputFrameCount freezes at this boundary in
+                    // the restored continuation.
+                    for (int32_t truncatedIndex = opIndex + 1; truncatedIndex < opQueueCount; truncatedIndex++) {
+                        SaveStatePendingOp* truncatedOp = &opQueue[truncatedIndex];
+                        if (truncatedOp->testControlIndex < 0) continue;
+                        testControlConsumed[truncatedOp->testControlIndex] = true;
+                        testControlRetryBlocked[truncatedOp->testControlIndex] = false;
+                        logInfo("SaveState: test-control op %d truncated by committed restore at input frame %d\n",
+                            (int) truncatedOp->testControlIndex, inputFrameCount);
+                    }
+                    break;
+                }
+            }
+            if (testControlPauseAfterDrain) {
+                Runner_setPaused(runner, true);
+                logInfo("SaveState: test-control pause engaged at input frame %d (runner frame %d)\n",
+                    inputFrameCount, runner->frameCount);
             }
 
             if (args.testOracleFreezeAtFrame > 0 && runner->frameCount >= args.testOracleFreezeAtFrame) {
@@ -3344,10 +3446,18 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
         }
 
+        repeat(testControlRequestCount, requestIndex) {
+            const char* finalState = testControlConsumed[requestIndex] ? "consumed"
+                : testControlRetryBlocked[requestIndex] ? "retry-blocked"
+                : "pending";
+            logInfo("SaveState: test-control op %d final state %s at input frame %d (boundary %d)\n",
+                (int) requestIndex, finalState, inputFrameCount, (int) testControlBoundaries[requestIndex]);
+        }
         free(testControlOperations);
         free(testControlBoundaries);
         free(testControlSlots);
         free(testControlConsumed);
+        free(testControlRetryBlocked);
         free(opQueue);
 
         saveInputRecording();
