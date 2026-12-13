@@ -1967,9 +1967,17 @@ static void restoreNeutralizeInput(Runner* runner) {
     // cannot be reconstructed portably; handback therefore starts from a
     // neutral input surface and then records truthful release edges for the
     // playback-held inputs that do not come back from the first live pump.
-    RunnerKeyboard_clear(runner->keyboard, VK_ANYKEY);
+    // keyboard lastKey/lastNonSaveStateKey and mouse lastButton are PRESERVED:
+    // they are historical input truth the recorded timeline produced, not
+    // transient host-pump state, and nothing in an uninterrupted timeline ever
+    // clears them. Wiping them here would make a post-handback continuation
+    // diverge from any sibling timeline that materializes the same serialized
+    // input surface wholesale (the semantic restore lane compares exactly
+    // those two continuations byte-for-byte).
+    memset(runner->keyboard->keyDown, 0, sizeof(runner->keyboard->keyDown));
+    memset(runner->keyboard->keyPressed, 0, sizeof(runner->keyboard->keyPressed));
+    memset(runner->keyboard->keyReleased, 0, sizeof(runner->keyboard->keyReleased));
     RunnerMouse_clear(runner->mouse, GML_MB_ANY);
-    runner->mouse->lastButton = GML_MB_NONE;
     runner->mouse->wheelUp = false;
     runner->mouse->wheelDown = false;
     repeat(MAX_GAMEPADS, slotIndex) {
