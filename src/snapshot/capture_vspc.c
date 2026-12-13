@@ -199,9 +199,12 @@ static void capture_vspc_sha_u32le(Sha256* sha, uint32_t value) {
 }
 
 static void capture_vspc_sha_f64le(Sha256* sha, double value) {
-    if (value == 0.0) value = 0.0; /* normalize -0.0 to +0.0 */
     uint64_t bits = 0;
     memcpy(&bits, &value, sizeof(bits));
+    // Normalize both zero bit patterns bit-wise. A floating-point equality
+    // rewrite (value == 0.0) is not observable enough: Release optimization
+    // may fold it away and leave -0.0 bytes in the canonical digest stream.
+    if ((bits & UINT64_C(0x7fffffffffffffff)) == 0) bits = 0;
     uint8_t bytes[8];
     for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)((bits >> (i * 8)) & 0xffu);
     sha256_update(sha, bytes, sizeof(bytes));
