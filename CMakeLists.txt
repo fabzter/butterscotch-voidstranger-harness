@@ -1159,6 +1159,49 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME time_replay COMMAND test_time_replay)
 
+    # P1b Phase 2 Task 4 loop-reconciliation blackbox harness. Forks the real
+    # engine binary from this same build against the donor game and drives the
+    # v2 restore control-plane file protocol from an in-process controller
+    # thread, proving frame-count continuity, recorder reload lineage,
+    # consumed[] rewind immunity, and held-input neutralization end to end.
+    get_filename_component(LOOP_RECON_DONOR_DIR "${CMAKE_SOURCE_DIR}/../original" REALPATH)
+    get_filename_component(LOOP_RECON_INPUTS "${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-inputs.v2.json" REALPATH)
+    get_filename_component(LOOP_RECON_TIMELOG "${CMAKE_SOURCE_DIR}/../tests/corpus/mid-battle-time.v2.json" REALPATH)
+    add_executable(test_loop_reconciliation
+        tests/test_loop_reconciliation.c
+        src/input_recording.c
+        src/json_reader.c
+        src/json_writer.c
+        src/log.c
+        src/gettime.c
+        src/runner_time.c
+        src/runner_gamepad.c
+        src/runner_keyboard.c
+        src/runner_mouse.c
+        src/random.c
+        src/string_builder.c
+        src/stb_ds.c
+    )
+    add_dependencies(test_loop_reconciliation butterscotch)
+    target_include_directories(test_loop_reconciliation PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+    )
+    target_compile_definitions(test_loop_reconciliation PRIVATE
+        LOOP_RECON_ENGINE_BIN="$<TARGET_FILE:butterscotch>"
+        LOOP_RECON_DONOR_DIR="${LOOP_RECON_DONOR_DIR}"
+        LOOP_RECON_INPUTS="${LOOP_RECON_INPUTS}"
+        LOOP_RECON_TIMELOG="${LOOP_RECON_TIMELOG}"
+        LOOP_RECON_OUT_DIR="${CMAKE_BINARY_DIR}/loop-recon-e2e"
+    )
+    target_link_libraries(test_loop_reconciliation PRIVATE
+        butterscotch_vssnap
+    )
+    if(NOT MSVC)
+        target_link_libraries(test_loop_reconciliation PRIVATE m pthread)
+    endif()
+    add_test(NAME loop_reconciliation COMMAND test_loop_reconciliation)
+
     add_executable(test_restore_file_state
         tests/test_restore_file_state.c
         src/restore_file_state.c

@@ -945,8 +945,10 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
              "--test-post-handback-input-hold-frames must be used together\n");
     exit(1);
   }
-  if (inputProbeComplete && args->restoreSlot < 0) {
-    logError("--test-post-handback-input-key requires --restore-slot\n");
+  if (inputProbeComplete && args->restoreSlot < 0 &&
+      !(args->saveStateDir != nullptr && args->saveStateProtocolVersion == 2)) {
+    logError("--test-post-handback-input-key requires --restore-slot or the "
+             "v2 save-state control plane\n");
     exit(1);
   }
 #if !defined(USE_SDL2) || defined(PLATFORM_SWITCH)
