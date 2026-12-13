@@ -38,6 +38,9 @@
 #include "input_recording.h"
 #include "json_reader.h"
 #include "snapshot/capture_semantic.h"
+#include "snapshot/install.h"
+#include "snapshot/teardown.h"
+#include "snapshot/failure_report.h"
 #if ENABLE_P1B_SPIKES
 #include "snapshot/spike_cli.h"
 #endif
@@ -481,7 +484,24 @@ typedef enum {
     SAVE_STATE_OPERATION_QUICKSAVE = 1,
     SAVE_STATE_OPERATION_QUICKLOAD = 2,
     SAVE_STATE_OPERATION_REWIND = 3,
+    // v2 semantic protocol ops. They share the queue/drain mechanics with the
+    // legacy scalar ops but drive the six-step restore handshake instead of
+    // the single request/response exchange.
+    SAVE_STATE_OPERATION_SNAPSHOT = 4,
+    SAVE_STATE_OPERATION_LOAD = 5,
+    SAVE_STATE_OPERATION_SELECT = 6,
+    SAVE_STATE_OPERATION_AUTOSAVE = 7,
 } SaveStateOperation;
+
+// One queued control-plane operation for a single loop iteration. The slot is
+// the optional op[:slot]@boundary parameter (empty when unslotted); the
+// test-control index keys the consumed[] one-shot array (-1 for input-sourced
+// ops, which are inherently one-shot physical events).
+typedef struct {
+    SaveStateOperation operation;
+    char slot[64];
+    int32_t testControlIndex;
+} SaveStatePendingOp;
 
 typedef enum {
     SAVE_STATE_RESPONSE_OK = 0,
@@ -622,7 +642,7 @@ static char* saveStateReadSmallFile(const char* path) {
 // stale control-plane debris from an earlier request/process and is deleted so
 // it cannot be consumed by this or a later unrelated request.
 static bool saveStateControlMessageMatches(const char* controlDir, const char* leaf,
-    const char* requestId, const char* operation) {
+    const char* requestId, const char* operation, int32_t expectedVersion) {
     char* path = saveStateJoinPath(controlDir, leaf);
     if (!restoreFileExists(path)) {
         free(path);
@@ -636,7 +656,7 @@ static bool saveStateControlMessageMatches(const char* controlDir, const char* l
             JsonValue* version = JsonReader_getJsonValueByKey(root, "version");
             JsonValue* responseRequestId = JsonReader_getJsonValueByKey(root, "request_id");
             JsonValue* responseOperation = JsonReader_getJsonValueByKey(root, "operation");
-            matches = version != nullptr && JsonReader_isNumber(version) && JsonReader_getInt(version) == 1 &&
+            matches = version != nullptr && JsonReader_isNumber(version) && JsonReader_getInt(version) == expectedVersion &&
                 responseRequestId != nullptr && JsonReader_isString(responseRequestId) &&
                 strcmp(JsonReader_getString(responseRequestId), requestId) == 0 &&
                 responseOperation != nullptr && JsonReader_isString(responseOperation) &&
@@ -651,19 +671,19 @@ static bool saveStateControlMessageMatches(const char* controlDir, const char* l
 }
 
 static SaveStateResponseResult saveStateWaitForResponse(Runner* runner, const char* controlDir,
-    int32_t timeoutMs, const char* requestId, const char* operation) {
+    int32_t timeoutMs, const char* requestId, const char* operation, int32_t protocolVersion) {
     uint64_t timeoutNs = (uint64_t) timeoutMs * 1000000ULL;
     uint64_t deadline = nowNanos() + timeoutNs;
     while (nowNanos() < deadline) {
-        if (saveStateControlMessageMatches(controlDir, "response.ok", requestId, operation)) {
+        if (saveStateControlMessageMatches(controlDir, "response.ok", requestId, operation, protocolVersion)) {
             saveStateRemoveControlFile(controlDir, "response.ok");
             return SAVE_STATE_RESPONSE_OK;
         }
-        if (saveStateControlMessageMatches(controlDir, "response.error", requestId, operation)) {
+        if (saveStateControlMessageMatches(controlDir, "response.error", requestId, operation, protocolVersion)) {
             saveStateRemoveControlFile(controlDir, "response.error");
             return SAVE_STATE_RESPONSE_ERROR;
         }
-        if (saveStateControlMessageMatches(controlDir, "response.heartbeat", requestId, operation)) {
+        if (saveStateControlMessageMatches(controlDir, "response.heartbeat", requestId, operation, protocolVersion)) {
             // Long Stage-1 restores legitimately exceed one fixed replay-budget
             // timeout. The controller heartbeats through both handshake waits;
             // each correlated heartbeat proves progress/cancellation ownership
@@ -727,7 +747,7 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
         runner->audioSystem->vtable->suspend(runner->audioSystem);
     }
 
-    SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName);
+    SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName, 1);
     uint64_t waitEnd = nowNanos();
 
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
@@ -761,6 +781,578 @@ static bool saveStateHandlePendingOperation(Runner* runner, const CommandLineArg
     return result != SAVE_STATE_RESPONSE_CLOSED;
 }
 
+// ====[ v2 semantic control plane ]====
+//
+// Everything below is gated on args->saveStateProtocolVersion == 2. The v1
+// lane above is byte-identical to its pre-v2 behavior; the two protocols
+// never mix inside one request generation.
+
+typedef enum {
+    SAVE_STATE_V2_FILE_FOUND = 0,
+    SAVE_STATE_V2_FILE_ABORTED = 1,
+    SAVE_STATE_V2_FILE_TIMEOUT = 2,
+    SAVE_STATE_V2_FILE_CLOSED = 3,
+} SaveStateV2FileWait;
+
+typedef enum {
+    SAVE_STATE_V2_CONTINUE = 0,
+    SAVE_STATE_V2_CLOSED = 1,
+    SAVE_STATE_V2_COMMITTED = 2,
+} SaveStateV2Outcome;
+
+// Generation counter for post-restore artifact indexing. Generation 0 is the
+// boot continuation; every successful in-process semantic commit increments
+// it, so generation-indexed dump artifacts cannot overwrite the prior
+// generation's evidence for the same frame number.
+static int32_t saveStateGeneration = 0;
+
+static bool saveStateMkdirs(const char* path) {
+    char copy[1024];
+    size_t length = strlen(path);
+    if (length == 0 || length >= sizeof(copy)) return false;
+    memcpy(copy, path, length + 1);
+    for (char* cursor = copy + 1; *cursor != '\0'; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\0';
+#ifdef _WIN32
+            _mkdir(copy);
+#else
+            mkdir(copy, 0755);
+#endif
+            *cursor = '/';
+        }
+    }
+#ifdef _WIN32
+    if (_mkdir(copy) == 0) return true;
+#else
+    if (mkdir(copy, 0755) == 0) return true;
+#endif
+    struct stat statResult;
+    return stat(path, &statResult) == 0 && (statResult.st_mode & S_IFMT) == S_IFDIR;
+}
+
+// Write one small engine-produced v2 control-plane file atomically
+// (temp+rename), correlated by request id and operation.
+static bool saveStateWriteV2ControlFile(const char* controlDir, const char* leaf,
+    const char* requestId, const char* operation, const char* error, const char* stage) {
+    char* finalPath = saveStateJoinPath(controlDir, leaf);
+    size_t tempLength = strlen(finalPath) + strlen(".tmp") + 1;
+    char* tempPath = (char*) safeMalloc(tempLength);
+    snprintf(tempPath, tempLength, "%s.tmp", finalPath);
+    FILE* file = fopen(tempPath, "wb");
+    bool ok = file != nullptr;
+    if (ok) {
+        fputs("{\"version\":2,\"request_id\":", file);
+        saveStateWriteJsonString(file, requestId);
+        fputs(",\"operation\":", file);
+        saveStateWriteJsonString(file, operation);
+        if (error != nullptr) {
+            fputs(",\"error\":", file);
+            saveStateWriteJsonString(file, error);
+        }
+        if (stage != nullptr) {
+            fputs(",\"stage\":", file);
+            saveStateWriteJsonString(file, stage);
+        }
+        fputs("}\n", file);
+        if (fclose(file) != 0) ok = false;
+    }
+    if (ok && rename(tempPath, finalPath) != 0) {
+        remove(finalPath);
+        ok = rename(tempPath, finalPath) == 0;
+    }
+    if (!ok) {
+        remove(tempPath);
+        logError("SaveState: failed to write control file '%s'\n", finalPath);
+    }
+    free(finalPath);
+    free(tempPath);
+    return ok;
+}
+
+static bool saveStateWriteRequestV2(const CommandLineArgs* args, const char* operation, const char* requestId,
+    const char* slotId, int32_t frameCount, Runner* runner, const char* semanticObjectPath) {
+    double virtualTimeBaseMs = Runner_osTimeMs(runner);
+    if (!isfinite(virtualTimeBaseMs)) {
+        logError("SaveState: refusing to write v2 %s request with non-finite time base\n", operation);
+        return false;
+    }
+
+    char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
+    char* finalPath = saveStateJoinPath(controlDir, "request.json");
+    size_t tempLength = strlen(finalPath) + strlen(".tmp") + 1;
+    char* tempPath = (char*) safeMalloc(tempLength);
+    snprintf(tempPath, tempLength, "%s.tmp", finalPath);
+
+    FILE* file = fopen(tempPath, "wb");
+    bool ok = file != nullptr;
+    if (ok) {
+        fputs("{\"version\":2,\"operation\":", file);
+        saveStateWriteJsonString(file, operation);
+        fputs(",\"request_id\":", file);
+        saveStateWriteJsonString(file, requestId);
+        if (slotId != nullptr && slotId[0] != '\0') {
+            fputs(",\"selected_slot\":", file);
+            saveStateWriteJsonString(file, slotId);
+        }
+        fprintf(file, ",\"frame_count\":%d,\"runner_frame\":%d,\"virtual_time_base_ms\":%.17g,\"input_log\":",
+            (int) frameCount, (int) runner->frameCount, virtualTimeBaseMs);
+        saveStateWriteJsonString(file, args->recordInputsPath != nullptr ? args->recordInputsPath : "");
+        fputs(",\"time_log\":", file);
+        saveStateWriteJsonString(file, args->timeLogPath != nullptr ? args->timeLogPath : "");
+        if (semanticObjectPath != nullptr) {
+            fputs(",\"semantic_object_path\":", file);
+            saveStateWriteJsonString(file, semanticObjectPath);
+        }
+        fputs("}\n", file);
+        if (fclose(file) != 0) ok = false;
+    }
+    if (ok && rename(tempPath, finalPath) != 0) {
+        remove(finalPath);
+        ok = rename(tempPath, finalPath) == 0;
+    }
+    if (!ok) {
+        remove(tempPath);
+        logError("SaveState: failed to write v2 %s control request '%s'\n", operation, finalPath);
+    } else {
+        logInfo("SaveState: wrote v2 %s request at input frame %d (runner frame %d)\n",
+            operation, frameCount, runner->frameCount);
+    }
+    free(controlDir);
+    free(finalPath);
+    free(tempPath);
+    return ok;
+}
+
+// Wait for one correlated controller-produced v2 handshake file, returning its
+// contents when found. A correlated response.error aborts the wait (the
+// controller rejected or cleaned up the request); response.heartbeat extends
+// the liveness deadline exactly like the v1 response wait. Mismatched debris
+// is consumed by the correlation helper.
+static SaveStateV2FileWait saveStateWaitV2ControlFile(Runner* runner, const char* controlDir,
+    const char* leaf, const char* requestId, const char* operation, int32_t timeoutMs, char** outContents) {
+    if (outContents != nullptr) *outContents = nullptr;
+    uint64_t timeoutNs = (uint64_t) timeoutMs * 1000000ULL;
+    uint64_t deadline = nowNanos() + timeoutNs;
+    while (nowNanos() < deadline) {
+        char* path = saveStateJoinPath(controlDir, leaf);
+        bool exists = restoreFileExists(path);
+        free(path);
+        if (exists && saveStateControlMessageMatches(controlDir, leaf, requestId, operation, 2)) {
+            char* contentsPath = saveStateJoinPath(controlDir, leaf);
+            char* contents = saveStateReadSmallFile(contentsPath);
+            remove(contentsPath);
+            free(contentsPath);
+            if (outContents != nullptr) *outContents = contents;
+            else free(contents);
+            return SAVE_STATE_V2_FILE_FOUND;
+        }
+        if (saveStateControlMessageMatches(controlDir, "response.error", requestId, operation, 2)) {
+            saveStateRemoveControlFile(controlDir, "response.error");
+            return SAVE_STATE_V2_FILE_ABORTED;
+        }
+        if (saveStateControlMessageMatches(controlDir, "response.heartbeat", requestId, operation, 2)) {
+            saveStateRemoveControlFile(controlDir, "response.heartbeat");
+            deadline = nowNanos() + timeoutNs;
+        }
+
+        InputLiveStateSnapshot pumpSnapshot;
+        InputLiveStateSnapshot_capture(&pumpSnapshot, runner);
+        bool closeRequested = platformHandleEvents();
+        InputLiveStateSnapshot_restore(&pumpSnapshot, runner);
+        if (closeRequested) return SAVE_STATE_V2_FILE_CLOSED;
+        platformSleepUntil(nowNanos() + 1000000ULL);
+    }
+    return SAVE_STATE_V2_FILE_TIMEOUT;
+}
+
+static char* saveStateJsonStringFieldCopy(JsonValue* root, const char* key) {
+    if (root == nullptr || !JsonReader_isObject(root)) return nullptr;
+    JsonValue* value = JsonReader_getJsonValueByKey(root, key);
+    if (value == nullptr || !JsonReader_isString(value)) return nullptr;
+    return safeStrdup(JsonReader_getString(value));
+}
+
+// Count integer (%d/%i) conversions in a printf-style file pattern, ignoring %% escapes.
+static int32_t saveStateCountIntConversions(const char* pattern) {
+    int32_t conversions = 0;
+    if (pattern == nullptr) return 0;
+    for (const char* cursor = pattern; *cursor != '\0'; cursor++) {
+        if (*cursor == '%') {
+            if (cursor[1] == '%') {
+                cursor++;
+            } else if (cursor[1] == 'd' || cursor[1] == 'i') {
+                conversions++;
+            }
+        }
+    }
+    return conversions;
+}
+
+// Generation-aware dump-json artifact emission. A file pattern with two
+// integer conversions receives (generation, frame); the legacy single-
+// conversion pattern keeps receiving (frame) so existing users are unaffected.
+static void saveStateWriteDumpJsonArtifact(Runner* runner, const CommandLineArgs* args, int32_t generation) {
+    // stb_ds hmget writes the probed map pointer back through its argument,
+    // so the lookup runs on a mutable copy of the (stable) map pointer rather
+    // than through the const args view.
+    FrameSetEntry* dumpFramesProbe = (FrameSetEntry*) (void*) args->dumpJsonFrames;
+    if (!hmget(dumpFramesProbe, runner->frameCount)) return;
+    char* json = Runner_dumpStateJson(runner);
+    if (json == nullptr) return;
+    if (args->dumpJsonFilePattern != nullptr) {
+        char filename[512];
+        if (saveStateCountIntConversions(args->dumpJsonFilePattern) >= 2) {
+            snprintf(filename, sizeof(filename), args->dumpJsonFilePattern, (int) generation, (int) runner->frameCount);
+        } else {
+            snprintf(filename, sizeof(filename), args->dumpJsonFilePattern, (int) runner->frameCount);
+        }
+        FILE* f = fopen(filename, "wb");
+        if (f != nullptr) {
+            size_t len = strlen(json);
+            if (fwrite(json, 1, len, f) != len) {
+                logWarn("Error: Could not write JSON dump to '%s'\n", filename);
+                fclose(f);
+            } else {
+                fputc('\n', f);
+                fclose(f);
+                logInfo("JSON dump saved: %s\n", filename);
+            }
+        } else {
+            logWarn("Could not write JSON dump to '%s'\n", filename);
+        }
+    } else {
+        logInfo("%s\n", json);
+    }
+    free(json);
+}
+
+// Run the REAL engine capture path into the request-scoped staging object.
+// The artifact is produced by Runner_captureSemantic + vssnap_write_semantic
+// (whose temp+rename commit is atomic) so interactive snapshots never bypass
+// the engine capture path and the controller's commit gate validates exactly
+// the bytes the engine produced.
+static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLineArgs* args, const char* stagingPath) {
+    CaptureInstancesError captureError = {0};
+    CaptureRequest captureRequest;
+    memset(&captureRequest, 0, sizeof(captureRequest));
+    captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
+    captureRequest.artifactProvenance = "engine v2 save-state control boundary";
+    captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
+    captureRequest.semanticFeatureFlags = 0;
+    captureRequest.error = &captureError;
+    SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
+    if (semanticSnapshot == nullptr) {
+        logError("SaveState: v2 semantic capture failed before artifact commit: %s\n", captureError.message);
+        return false;
+    }
+    if (!vssnap_write_semantic(stagingPath, semanticSnapshot)) {
+        logError("SaveState: v2 semantic artifact staging commit failed: %s\n", capture_semantic_last_error());
+        SemanticSnapshot_free(semanticSnapshot);
+        return false;
+    }
+    logInfo("SaveState: staged v2 semantic capture at %s (frame %d)\n", stagingPath, runner->frameCount);
+    SemanticSnapshot_free(semanticSnapshot);
+    return true;
+}
+
+// Dispatch one v2 control-plane operation. select is the lightweight metadata
+// path: no recording flush and no audio suspend/resume, so cycling slots never
+// causes dropouts. snapshot/autosave run the real engine capture into the
+// request-scoped staging object before publishing the request. load drives
+// the six-step restore handshake.
+static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const CommandLineArgs* args,
+    SaveStateOperation operation, const char* slotId, int32_t recordingFrameCount,
+    uint64_t* lastFrameStartTime, uint64_t* lastFrameTime) {
+    const char* operationName = operation == SAVE_STATE_OPERATION_SNAPSHOT ? "snapshot"
+        : operation == SAVE_STATE_OPERATION_LOAD ? "load"
+        : operation == SAVE_STATE_OPERATION_SELECT ? "select"
+        : "autosave";
+    bool isSelect = operation == SAVE_STATE_OPERATION_SELECT;
+    bool isCaptureOp = operation == SAVE_STATE_OPERATION_SNAPSHOT || operation == SAVE_STATE_OPERATION_AUTOSAVE;
+    bool isLoad = operation == SAVE_STATE_OPERATION_LOAD;
+
+    uint64_t waitStart = nowNanos();
+    if (!isSelect && !saveStateFlushRecordings()) return SAVE_STATE_V2_CONTINUE;
+
+    char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
+    saveStateRemoveControlFile(controlDir, "response.ok");
+    saveStateRemoveControlFile(controlDir, "response.error");
+    saveStateRemoveControlFile(controlDir, "response.heartbeat");
+
+    saveStateRequestSequence++;
+    char requestId[96];
+    snprintf(requestId, sizeof(requestId), "%llu-%llu-%d",
+        (unsigned long long) nowRealtimeNanos(),
+        (unsigned long long) nowNanos(),
+        saveStateRequestSequence);
+
+    // The capture artifact is staged request-scoped BEFORE the request
+    // publishes it: request.json's semantic_object_path is the canonical
+    // <save-state-dir>/staging/<request_id>.vssnap.tmp the controller
+    // validates, publishes into the object store, and cleans up on failure.
+    char* stagingPath = nullptr;
+    if (isCaptureOp) {
+        char* stagingDir = saveStateJoinPath(args->saveStateDir, "staging");
+        saveStateMkdirs(stagingDir);
+        size_t stagingLength = strlen(stagingDir) + strlen(requestId) + strlen(".vssnap.tmp") + 2;
+        stagingPath = (char*) safeMalloc(stagingLength);
+        snprintf(stagingPath, stagingLength, "%s/%s.vssnap.tmp", stagingDir, requestId);
+        free(stagingDir);
+        if (!saveStateCaptureSemanticIntoStaging(runner, args, stagingPath)) {
+            remove(stagingPath);
+            free(stagingPath);
+            free(controlDir);
+            return SAVE_STATE_V2_CONTINUE;
+        }
+    }
+
+    if (!saveStateWriteRequestV2(args, operationName, requestId, slotId, recordingFrameCount, runner, stagingPath)) {
+        if (stagingPath != nullptr) {
+            remove(stagingPath);
+            free(stagingPath);
+        }
+        free(controlDir);
+        return SAVE_STATE_V2_CONTINUE;
+    }
+    free(stagingPath);
+    stagingPath = nullptr;
+
+    if (!isSelect && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+        runner->audioSystem->vtable->suspend != nullptr) {
+        runner->audioSystem->vtable->suspend(runner->audioSystem);
+    }
+
+    SaveStateV2Outcome outcome = SAVE_STATE_V2_CONTINUE;
+    bool resumeAudio = !isSelect;
+
+    if (!isLoad) {
+        SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir,
+            SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName, 2);
+        uint64_t waitEnd = nowNanos();
+        if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+            runner->audioSystem->vtable->resume != nullptr) {
+            runner->audioSystem->vtable->resume(runner->audioSystem);
+        }
+        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+
+        if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
+            logWarn("SaveState: timed out waiting for v2 %s controller response; resuming unchanged\n", operationName);
+            saveStateRemoveControlFile(controlDir, "request.json");
+        } else if (result == SAVE_STATE_RESPONSE_ERROR) {
+            logWarn("SaveState: controller rejected v2 %s; resuming unchanged\n", operationName);
+        } else if (result == SAVE_STATE_RESPONSE_CLOSED) {
+            logInfo("SaveState: window closed while waiting for v2 %s controller\n", operationName);
+            saveStateSuppressShutdownWrites = true;
+            outcome = SAVE_STATE_V2_CLOSED;
+        }
+        free(controlDir);
+        return outcome;
+    }
+
+    // ==== load: the six-step restore handshake ====
+    // Step 2: the controller archives the live tip, stages the target sandbox
+    // in a sibling generation dir, and answers with restore_plan.json.
+    char* planContents = nullptr;
+    SaveStateV2FileWait planWait = saveStateWaitV2ControlFile(runner, controlDir,
+        "restore_plan.json", requestId, "load", SAVE_STATE_CONTROL_TIMEOUT_MS, &planContents);
+    if (planWait != SAVE_STATE_V2_FILE_FOUND) {
+        uint64_t waitEnd = nowNanos();
+        if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+            runner->audioSystem->vtable->resume != nullptr) {
+            runner->audioSystem->vtable->resume(runner->audioSystem);
+        }
+        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        if (planWait == SAVE_STATE_V2_FILE_TIMEOUT) {
+            logWarn("SaveState: timed out waiting for v2 load restore_plan.json; resuming unchanged\n");
+            saveStateRemoveControlFile(controlDir, "request.json");
+        } else if (planWait == SAVE_STATE_V2_FILE_ABORTED) {
+            logWarn("SaveState: controller rejected v2 load before staging; resuming unchanged\n");
+        } else if (planWait == SAVE_STATE_V2_FILE_CLOSED) {
+            saveStateSuppressShutdownWrites = true;
+            outcome = SAVE_STATE_V2_CLOSED;
+        }
+        free(controlDir);
+        return outcome;
+    }
+
+    char* semanticObjectPath = nullptr;
+    char* planSlotId = nullptr;
+    char* checkpointId = nullptr;
+    JsonValue* planRoot = planContents != nullptr ? JsonReader_parse(planContents) : nullptr;
+    if (planRoot != nullptr) {
+        semanticObjectPath = saveStateJsonStringFieldCopy(planRoot, "semantic_object_path");
+        planSlotId = saveStateJsonStringFieldCopy(planRoot, "slot_id");
+        checkpointId = saveStateJsonStringFieldCopy(planRoot, "checkpoint_id");
+        // input_recording_path/time_log_path are R7 plan fields whose reload
+        // consumers land with the recording rebase in Task 4.
+        JsonReader_free(planRoot);
+    }
+    free(planContents);
+
+    // Step 3: detached decode + full prevalidate/prepare. The live runner is
+    // not mutated by either stage, so any failure here resumes untouched.
+    const char* stageName = nullptr;
+    char failureDetail[512];
+    failureDetail[0] = '\0';
+    SemanticSnapshot* snapshot = nullptr;
+    struct PreparedSemanticSnapshot* prepared = nullptr;
+    bool decodeFault = args->testFailSemanticInstallStage != nullptr &&
+        strcmp(args->testFailSemanticInstallStage, "decode") == 0;
+    if (decodeFault) {
+        stageName = "decode";
+        snprintf(failureDetail, sizeof(failureDetail), "injected semantic install fault at stage decode");
+    } else if (semanticObjectPath == nullptr) {
+        stageName = "decode";
+        snprintf(failureDetail, sizeof(failureDetail), "restore_plan.json carries no semantic_object_path");
+    } else {
+        snapshot = vssnap_read_semantic(semanticObjectPath, runner->dataWin);
+        if (snapshot == nullptr) {
+            stageName = "decode";
+            snprintf(failureDetail, sizeof(failureDetail), "semantic artifact decode failed: %s",
+                capture_semantic_last_error());
+        }
+    }
+    if (snapshot != nullptr) {
+        CaptureInstancesError prepareError = {0};
+        prepared = Runner_prepareSemanticInstall(runner, snapshot, nullptr, &prepareError);
+        if (prepared == nullptr) {
+            stageName = strstr(prepareError.message, "preflight") != nullptr ? "preflight"
+                : strstr(prepareError.message, "staging") != nullptr ? "staging"
+                : "prepare";
+            snprintf(failureDetail, sizeof(failureDetail), "semantic prevalidate/prepare failed: %s",
+                prepareError.message);
+        }
+    }
+
+    if (prepared == nullptr) {
+        logWarn("SaveState: v2 load pre-commit failure at stage %s: %s\n",
+            stageName != nullptr ? stageName : "unknown", failureDetail);
+        saveStateWriteV2ControlFile(controlDir, "restore_decoded.error", requestId, "load", failureDetail, stageName);
+        if (snapshot != nullptr) SemanticSnapshot_free(snapshot);
+        // The controller deletes the staged dir and answers response.error;
+        // either terminal response (or a controller-loss timeout) resumes the
+        // untouched live continuation.
+        SaveStateResponseResult decodeResult = saveStateWaitForResponse(runner, controlDir,
+            SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, "load", 2);
+        uint64_t waitEnd = nowNanos();
+        if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+            runner->audioSystem->vtable->resume != nullptr) {
+            runner->audioSystem->vtable->resume(runner->audioSystem);
+        }
+        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        if (decodeResult == SAVE_STATE_RESPONSE_CLOSED) {
+            saveStateSuppressShutdownWrites = true;
+            outcome = SAVE_STATE_V2_CLOSED;
+        }
+        free(semanticObjectPath);
+        free(planSlotId);
+        free(checkpointId);
+        free(controlDir);
+        return outcome;
+    }
+
+    saveStateWriteV2ControlFile(controlDir, "restore_decoded.ok", requestId, "load", nullptr, nullptr);
+
+    // Step 4: the controller atomically exchanges the sandbox and keeps the
+    // pre-restore handle. The live runner is still untouched here, so an
+    // abort or timeout resumes the existing continuation.
+    SaveStateV2FileWait swapWait = saveStateWaitV2ControlFile(runner, controlDir,
+        "sandbox_swapped.ok", requestId, "load", SAVE_STATE_CONTROL_TIMEOUT_MS, nullptr);
+    if (swapWait != SAVE_STATE_V2_FILE_FOUND) {
+        logWarn("SaveState: v2 load aborted before the sandbox swap; resuming unchanged\n");
+        PreparedSemanticSnapshot_free(prepared);
+        SemanticSnapshot_free(snapshot);
+        uint64_t waitEnd = nowNanos();
+        if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+            runner->audioSystem->vtable->resume != nullptr) {
+            runner->audioSystem->vtable->resume(runner->audioSystem);
+        }
+        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        if (swapWait == SAVE_STATE_V2_FILE_CLOSED) {
+            saveStateSuppressShutdownWrites = true;
+            outcome = SAVE_STATE_V2_CLOSED;
+        }
+        free(semanticObjectPath);
+        free(planSlotId);
+        free(checkpointId);
+        free(controlDir);
+        return outcome;
+    }
+
+    // Step 5: ordered teardown, then the pure ownership-transfer commit. After
+    // teardown the live semantic world is gone: a commit failure here is the
+    // D8 post-teardown case and can never resume this continuation.
+    Runner_teardownSemanticWorld(runner, nullptr);
+    InstallResult installResult = Runner_commitSemanticInstall(runner, prepared, nullptr);
+    if (installResult.code == INSTALL_RESULT_OK) {
+        saveStateWriteV2ControlFile(controlDir, "restore_committed.ok", requestId, "load", nullptr, nullptr);
+        // The controller publishes the position update and answers response.ok;
+        // a terminal error here cannot un-install the world, so the engine
+        // resumes either way.
+        saveStateWaitForResponse(runner, controlDir, SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, "load", 2);
+        // rr2-C-P0-1: the generation-1 frame-N dump is emitted synchronously
+        // inside this op-handle completion while frameCount == N — the loop
+        // never observes frame N again post-commit — and only then does the
+        // virtual-time frame lock release, unless the deterministic-
+        // continuation oracle keeps time virtualized.
+        saveStateGeneration++;
+        saveStateWriteDumpJsonArtifact(runner, args, saveStateGeneration);
+        if (globalTimeRecording == nullptr || !globalTimeRecording->deterministicContinuation) {
+            Runner_releaseVirtualTimeFrame(runner);
+        }
+        logInfo("SaveState: v2 load committed in-process at frame %d (generation %d)\n",
+            runner->frameCount, (int) saveStateGeneration);
+        SemanticSnapshot_free(snapshot);
+        uint64_t waitEnd = nowNanos();
+        if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
+            runner->audioSystem->vtable->resume != nullptr) {
+            runner->audioSystem->vtable->resume(runner->audioSystem);
+        }
+        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        free(semanticObjectPath);
+        free(planSlotId);
+        free(checkpointId);
+        free(controlDir);
+        return SAVE_STATE_V2_COMMITTED;
+    }
+
+    // Step 6 (D8): post-teardown commit failure. Shutdown writes are
+    // suppressed BEFORE exit so OTHER_END_OF_GAME and the recording flush
+    // cannot mutate the already-swapped sandbox underneath the controller's
+    // rollback. The report is built from the caller-owned decoded snapshot —
+    // never from the torn-down runner — then control/restore_failed.json
+    // carries the request-correlated failure notification. The exit code
+    // itself is never load-bearing.
+    saveStateSuppressShutdownWrites = true;
+    FailureReport_writeSemanticInstallFailure(args->saveStateDir,
+        planSlotId != nullptr ? planSlotId : "",
+        checkpointId != nullptr ? checkpointId : "",
+        "post-teardown", installResult.message, BUTTERSCOTCH_COMMIT_HASH,
+        snapshot, semanticObjectPath, nullptr, 0);
+    saveStateWriteV2ControlFile(controlDir, "restore_failed.json", requestId, "load",
+        installResult.message, "post-teardown");
+    logError("SaveState: D8 post-teardown semantic install failure for v2 load: %s — "
+        "engine is degraded and exits; the controller owns sandbox rollback and replay fallback\n",
+        installResult.message);
+    SemanticSnapshot_free(snapshot);
+    free(semanticObjectPath);
+    free(planSlotId);
+    free(checkpointId);
+    free(controlDir);
+    exit(1);
+}
+
 // Reserve and consume F9-F11 at exactly one input boundary. Filtering is a
 // separate helper because restore handback performs a second live platform
 // pump after playback ends; that pump must pass through the same meta-key
@@ -773,9 +1365,17 @@ static SaveStateOperation saveStateFilterHotkeys(Runner* runner, const CommandLi
     bool f10Pressed = inputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F10);
     bool f11Pressed = inputLive && RunnerKeyboard_checkPressed(runner->keyboard, VK_F11);
     SaveStateOperation pending = SAVE_STATE_OPERATION_NONE;
-    if (f9Pressed) pending = SAVE_STATE_OPERATION_QUICKSAVE;
-    else if (f10Pressed) pending = SAVE_STATE_OPERATION_QUICKLOAD;
-    else if (f11Pressed) pending = SAVE_STATE_OPERATION_REWIND;
+    if (args->saveStateProtocolVersion == 2) {
+        // v2 slot semantics: F9 captures into the selected slot, F10 loads it,
+        // F11 cycles slot selection (the controller owns the cyclic order).
+        if (f9Pressed) pending = SAVE_STATE_OPERATION_SNAPSHOT;
+        else if (f10Pressed) pending = SAVE_STATE_OPERATION_LOAD;
+        else if (f11Pressed) pending = SAVE_STATE_OPERATION_SELECT;
+    } else {
+        if (f9Pressed) pending = SAVE_STATE_OPERATION_QUICKSAVE;
+        else if (f10Pressed) pending = SAVE_STATE_OPERATION_QUICKLOAD;
+        else if (f11Pressed) pending = SAVE_STATE_OPERATION_REWIND;
+    }
 
     bool saveStateKeyActive = false;
     repeat(3, keyIndex) {
@@ -1268,23 +1868,45 @@ static void PreProcessedStuff_free(void) {
 #endif
 }
 
-static bool saveStateParseTestControlRequest(const char* request, SaveStateOperation* outOperation, int32_t* outBoundary) {
+static bool saveStateParseTestControlRequest(const char* request, SaveStateOperation* outOperation,
+    int32_t* outBoundary, char* outSlot, size_t outSlotSize) {
     const char* at = request != nullptr ? strchr(request, '@') : nullptr;
     if (at == nullptr) return false;
     size_t operationLength = (size_t) (at - request);
+    const char* colon = memchr(request, ':', operationLength);
+    size_t opNameLength = colon != nullptr ? (size_t) (colon - request) : operationLength;
+    if (outSlot != nullptr && outSlotSize > 0) outSlot[0] = '\0';
+    if (colon != nullptr) {
+        size_t slotLength = operationLength - opNameLength - 1;
+        if (slotLength == 0) return false;
+        if (outSlot != nullptr && outSlotSize > 0) {
+            size_t copyLength = slotLength < outSlotSize - 1 ? slotLength : outSlotSize - 1;
+            memcpy(outSlot, colon + 1, copyLength);
+            outSlot[copyLength] = '\0';
+        }
+    }
     SaveStateOperation operation = SAVE_STATE_OPERATION_NONE;
-    if (operationLength == strlen("quicksave") && strncmp(request, "quicksave", operationLength) == 0) {
+    if (opNameLength == strlen("quicksave") && strncmp(request, "quicksave", opNameLength) == 0) {
         operation = SAVE_STATE_OPERATION_QUICKSAVE;
-    } else if (operationLength == strlen("quickload") && strncmp(request, "quickload", operationLength) == 0) {
+    } else if (opNameLength == strlen("quickload") && strncmp(request, "quickload", opNameLength) == 0) {
         operation = SAVE_STATE_OPERATION_QUICKLOAD;
-    } else if (operationLength == strlen("rewind") && strncmp(request, "rewind", operationLength) == 0) {
+    } else if (opNameLength == strlen("rewind") && strncmp(request, "rewind", opNameLength) == 0) {
         operation = SAVE_STATE_OPERATION_REWIND;
+    } else if (opNameLength == strlen("snapshot") && strncmp(request, "snapshot", opNameLength) == 0) {
+        operation = SAVE_STATE_OPERATION_SNAPSHOT;
+    } else if (opNameLength == strlen("load") && strncmp(request, "load", opNameLength) == 0) {
+        operation = SAVE_STATE_OPERATION_LOAD;
+    } else if (opNameLength == strlen("select") && strncmp(request, "select", opNameLength) == 0) {
+        operation = SAVE_STATE_OPERATION_SELECT;
+    } else if (opNameLength == strlen("autosave") && strncmp(request, "autosave", opNameLength) == 0) {
+        operation = SAVE_STATE_OPERATION_AUTOSAVE;
     } else {
         return false;
     }
     char* endPtr = nullptr;
     long boundary = strtol(at + 1, &endPtr, 10);
-    if (endPtr == at + 1 || *endPtr != '\0' || boundary <= 0 || boundary > INT32_MAX) return false;
+    // boundary >= 0: the paused frame-zero capture boundary is representable.
+    if (endPtr == at + 1 || *endPtr != '\0' || boundary < 0 || boundary > INT32_MAX) return false;
     *outOperation = operation;
     *outBoundary = (int32_t) boundary;
     return true;
@@ -1979,19 +2601,32 @@ int loop(CommandLineArgs args, const char *argv0) {
 #if ENABLE_P1B_SPIKES
         bool spikeGraphDumpCompleted = false;
 #endif
+        SemanticInstall_setTestFaultStage(args.testFailSemanticInstallStage);
         SaveStateOperation* testControlOperations = nullptr;
         int32_t* testControlBoundaries = nullptr;
+        char* testControlSlots = nullptr;
+        bool* testControlConsumed = nullptr;
+        SaveStatePendingOp* opQueue = nullptr;
         if (testControlRequestCount > 0) {
             testControlOperations = (SaveStateOperation*) safeCalloc((size_t) testControlRequestCount, sizeof(SaveStateOperation));
             testControlBoundaries = (int32_t*) safeCalloc((size_t) testControlRequestCount, sizeof(int32_t));
+            testControlSlots = (char*) safeCalloc((size_t) testControlRequestCount, 64);
+            testControlConsumed = (bool*) safeCalloc((size_t) testControlRequestCount, sizeof(bool));
             repeat(testControlRequestCount, requestIndex) {
                 if (!saveStateParseTestControlRequest(args.testSaveStateControlRequests[requestIndex],
-                        &testControlOperations[requestIndex], &testControlBoundaries[requestIndex])) {
+                        &testControlOperations[requestIndex], &testControlBoundaries[requestIndex],
+                        testControlSlots + (size_t) requestIndex * 64, 64)) {
                     logError("invalid test save-state control request '%s'\n", args.testSaveStateControlRequests[requestIndex]);
                     exit(1);
                 }
             }
         }
+        // The per-iteration op queue replaces the scalar pendingSaveStateOperation
+        // handoff: playback-boundary, handback, and hotkey ops plus every
+        // test-control op sharing one boundary all fire in pinned precedence
+        // order instead of overwriting each other in one scalar slot.
+        opQueue = (SaveStatePendingOp*) safeMalloc(sizeof(SaveStatePendingOp) * (size_t) (3 + (testControlRequestCount > 0 ? testControlRequestCount : 1)));
+        bool captureSemanticFired = false;
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
                 // GameMaker fires the "End of Game" event (Other_3) when the game ends,
@@ -2035,8 +2670,10 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
             if (shieldLiveInput) InputLiveStateSnapshot_restore(&liveInputSnapshot, runner);
 
-            SaveStateOperation pendingSaveStateOperation = saveStateFilterHotkeys(
+            SaveStateOperation hotkeyOperation = saveStateFilterHotkeys(
                 runner, &args, !restoreFastForwardActive, keyboardLastKeyBeforePlatformEvents);
+            SaveStateOperation playbackBoundaryOperation = SAVE_STATE_OPERATION_NONE;
+            SaveStateOperation handbackOperation = SAVE_STATE_OPERATION_NONE;
 
             if (legacyDebugKeysEnabled && RunnerKeyboard_checkPressed(runner->keyboard, VK_F8)) {
                 bool isPaused = Runner_isPaused(runner);
@@ -2075,13 +2712,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 // ordinary playback continuation must still not leave final-frame
                 // playback-held inputs stuck forever after the recording ends.
                 if (inputPlaybackJustEnded && !restoreFastForwardActive) {
-                    SaveStateOperation playbackBoundaryOperation = SAVE_STATE_OPERATION_NONE;
                     if (neutralizeEndedPlaybackInput(runner, &args, &playbackBoundaryOperation)) {
                         shouldWindowClose = true;
                         continue;
-                    }
-                    if (playbackBoundaryOperation != SAVE_STATE_OPERATION_NONE) {
-                        pendingSaveStateOperation = playbackBoundaryOperation;
                     }
                 }
 
@@ -2108,11 +2741,8 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // restoreCompleteHandback performs the first unshielded live
                     // platform pump. F9-F11 arriving in that pump are save-state
                     // control input, never game input or legacy debug input.
-                    SaveStateOperation handbackOperation = saveStateFilterHotkeys(
+                    handbackOperation = saveStateFilterHotkeys(
                         runner, &args, true, VK_NOKEY);
-                    if (handbackOperation != SAVE_STATE_OPERATION_NONE) {
-                        pendingSaveStateOperation = handbackOperation;
-                    }
 
                     if (args.testRestoreIniProbeFile != nullptr) {
                         // Read through the same builtin INI implementation immediately
@@ -2208,7 +2838,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                 if (json != nullptr) {
                     if (args.dumpJsonFilePattern != nullptr) {
                         char filename[512];
-                        snprintf(filename, sizeof(filename), args.dumpJsonFilePattern, runner->frameCount);
+                        if (saveStateCountIntConversions(args.dumpJsonFilePattern) == 2) {
+                            snprintf(filename, sizeof(filename), args.dumpJsonFilePattern,
+                                saveStateGeneration, runner->frameCount);
+                        } else {
+                            snprintf(filename, sizeof(filename), args.dumpJsonFilePattern, runner->frameCount);
+                        }
                         FILE* f = fopen(filename, "wb");
 
                         if (f != nullptr) {
@@ -2338,7 +2973,12 @@ int loop(CommandLineArgs args, const char *argv0) {
                 if (json != nullptr) {
                     if (args.dumpJsonFilePattern != nullptr) {
                         char filename[512];
-                        snprintf(filename, sizeof(filename), args.dumpJsonFilePattern, runner->frameCount);
+                        if (saveStateCountIntConversions(args.dumpJsonFilePattern) == 2) {
+                            snprintf(filename, sizeof(filename), args.dumpJsonFilePattern,
+                                saveStateGeneration, runner->frameCount);
+                        } else {
+                            snprintf(filename, sizeof(filename), args.dumpJsonFilePattern, runner->frameCount);
+                        }
                         FILE* f = fopen(filename, "wb");
 
                         if (f != nullptr) {
@@ -2604,7 +3244,8 @@ int loop(CommandLineArgs args, const char *argv0) {
 #if ENABLE_P1B_SPIKES
             spikeCliWriteDonorSliceAtPostFrameBoundary(runner, vm, &args, &spikeGraphDumpCompleted);
 #endif
-            if (args.captureSemanticPath != nullptr && runner->frameCount == args.captureSemanticFrame) {
+            if (args.captureSemanticPath != nullptr && runner->frameCount == args.captureSemanticFrame
+                && !captureSemanticFired) {
                 CaptureInstancesError captureError = {0};
                 CaptureRequest captureRequest;
                 memset(&captureRequest, 0, sizeof(captureRequest));
@@ -2627,25 +3268,72 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
                 logInfo("Semantic capture wrote %s at frame %d\n", args.captureSemanticPath, runner->frameCount);
                 SemanticSnapshot_free(semanticSnapshot);
+                captureSemanticFired = true;
             }
-            if (shouldStep && !restoreFastForwardActive && pendingSaveStateOperation == SAVE_STATE_OPERATION_NONE) {
+            // Assemble the per-iteration op queue in pinned precedence order:
+            // playback-boundary -> handback -> hotkey -> test-control. Engine
+            // lifecycle transitions complete before external control requests,
+            // and every op observed at a shared boundary fires exactly once
+            // (test-control ops via their consumed[] one-shot flag). A
+            // committing v2 load supersedes the boundary and truncates the
+            // drain, so later ops bound to the old timeline never fire.
+            // Ops are not scanned while fast-forwarding because rewind access
+            // to the recording is not neutralized there; they no longer
+            // require a stepped frame, so ops landing on a paused frame still
+            // fire exactly once.
+            int32_t opQueueCount = 0;
+            if (playbackBoundaryOperation != SAVE_STATE_OPERATION_NONE) {
+                opQueue[opQueueCount].operation = playbackBoundaryOperation;
+                opQueue[opQueueCount].slot[0] = '\0';
+                opQueue[opQueueCount].testControlIndex = -1;
+                opQueueCount++;
+            }
+            if (handbackOperation != SAVE_STATE_OPERATION_NONE) {
+                opQueue[opQueueCount].operation = handbackOperation;
+                opQueue[opQueueCount].slot[0] = '\0';
+                opQueue[opQueueCount].testControlIndex = -1;
+                opQueueCount++;
+            }
+            if (hotkeyOperation != SAVE_STATE_OPERATION_NONE) {
+                opQueue[opQueueCount].operation = hotkeyOperation;
+                opQueue[opQueueCount].slot[0] = '\0';
+                opQueue[opQueueCount].testControlIndex = -1;
+                opQueueCount++;
+            }
+            if (!restoreFastForwardActive) {
                 repeat(testControlRequestCount, requestIndex) {
+                    if (testControlConsumed[requestIndex]) continue;
                     if (testControlBoundaries[requestIndex] == inputFrameCount) {
-                        // This is deliberately a direct control-plane trigger,
-                        // not a keyboard/playback injection. It uses the same
-                        // exact-frame flush/request/wait path as F9-F11 while
-                        // keeping meta keys out of recorded provenance.
-                        pendingSaveStateOperation = testControlOperations[requestIndex];
-                        break;
+                        opQueue[opQueueCount].operation = testControlOperations[requestIndex];
+                        snprintf(opQueue[opQueueCount].slot, sizeof(opQueue[opQueueCount].slot), "%s",
+                            testControlSlots + (size_t) requestIndex * 64);
+                        opQueue[opQueueCount].testControlIndex = (int32_t) requestIndex;
+                        opQueueCount++;
                     }
                 }
             }
-            if (pendingSaveStateOperation != SAVE_STATE_OPERATION_NONE) {
-                if (!saveStateHandlePendingOperation(
-                        runner, &args, pendingSaveStateOperation, inputFrameCount,
-                        &lastFrameStartTime, &lastFrameTime)) {
-                    shouldWindowClose = true;
+            for (int32_t opIndex = 0; opIndex < opQueueCount; opIndex++) {
+                SaveStatePendingOp* op = &opQueue[opIndex];
+                if (op->testControlIndex >= 0) testControlConsumed[op->testControlIndex] = true;
+                bool keepRunning = true;
+                bool committed = false;
+                if (op->operation >= SAVE_STATE_OPERATION_SNAPSHOT) {
+                    SaveStateV2Outcome outcome = saveStateHandleV2Operation(
+                        runner, &args, op->operation,
+                        op->slot[0] != '\0' ? op->slot : nullptr, inputFrameCount,
+                        &lastFrameStartTime, &lastFrameTime);
+                    keepRunning = outcome != SAVE_STATE_V2_CLOSED;
+                    committed = outcome == SAVE_STATE_V2_COMMITTED;
+                } else {
+                    keepRunning = saveStateHandlePendingOperation(
+                        runner, &args, op->operation, inputFrameCount,
+                        &lastFrameStartTime, &lastFrameTime);
                 }
+                if (!keepRunning) {
+                    shouldWindowClose = true;
+                    break;
+                }
+                if (committed) break;
             }
 
             if (args.testOracleFreezeAtFrame > 0 && runner->frameCount >= args.testOracleFreezeAtFrame) {
@@ -2658,6 +3346,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         free(testControlOperations);
         free(testControlBoundaries);
+        free(testControlSlots);
+        free(testControlConsumed);
+        free(opQueue);
 
         saveInputRecording();
 

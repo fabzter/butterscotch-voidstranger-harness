@@ -477,6 +477,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_semantic.c
     src/snapshot/install.c
     src/snapshot/teardown.c
+    src/snapshot/failure_report.c
 )
 target_include_directories(butterscotch_snapshot_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src

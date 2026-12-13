@@ -1866,6 +1866,27 @@ static bool install_prepare_validate_inputs(Runner *runner,
   return true;
 }
 
+/* Test-only fault injection for the restore-handshake stage matrix. The
+ * stage string is process-global because the CLI parse layer and the control
+ * boundary live in different translation units; production runs never set it.
+ * "preflight" and "staging" fail the prepare pipeline at their stage
+ * boundaries; "post-teardown" fails commit at entry, immediately after the
+ * ordered teardown has already destroyed the live semantic world. */
+static char installTestFaultStage[32] = "";
+
+void SemanticInstall_setTestFaultStage(const char *stage) {
+  if (stage == nullptr) {
+    installTestFaultStage[0] = '\0';
+    return;
+  }
+  snprintf(installTestFaultStage, sizeof(installTestFaultStage), "%s", stage);
+}
+
+static bool install_test_fault_active(const char *stage) {
+  return installTestFaultStage[0] != '\0' &&
+         strcmp(installTestFaultStage, stage) == 0;
+}
+
 PreparedSemanticSnapshot *
 Runner_prepareSemanticInstall(Runner *runner, const SemanticSnapshot *snapshot,
                               const InstallPlan *plan,
@@ -1910,6 +1931,13 @@ Runner_prepareSemanticInstall(Runner *runner, const SemanticSnapshot *snapshot,
     return nullptr;
   }
 
+  if (install_test_fault_active("preflight")) {
+    install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                  "injected semantic install fault at stage preflight");
+    PreparedSemanticSnapshot_free(prepared);
+    return nullptr;
+  }
+
   // The object population and role tables are immutable from here onward.
   if (!install_validate_cross_refs(prepared, snapshot, error) ||
       !install_materialize_dscr(prepared, snapshot->dscr, error) ||
@@ -1937,6 +1965,13 @@ Runner_prepareSemanticInstall(Runner *runner, const SemanticSnapshot *snapshot,
   prepared->objectsReleased = true;
   prepared->vm.snapshotOwnedMethodNames =
       GraphDecoder_takeOwnedMethodNames(prepared->decoder);
+
+  if (install_test_fault_active("staging")) {
+    install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                  "injected semantic install fault at stage staging");
+    PreparedSemanticSnapshot_free(prepared);
+    return nullptr;
+  }
 
   if (!install_materialize_file(prepared, snapshot->file, error) ||
       !install_materialize_input(prepared, snapshot->inpt, error) ||
@@ -2147,6 +2182,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     PreparedSemanticSnapshot_free(prepared);
     return install_result(INSTALL_RESULT_INVALID_ARGUMENT,
                           "runner vmContext is null");
+  }
+
+  if (install_test_fault_active("post-teardown")) {
+    // The commit-stage stub: this fires after the ordered teardown destroyed
+    // the live semantic world, so the runner is no longer resumable. The
+    // prepared object is still consumed exactly like any other commit failure.
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(INSTALL_RESULT_BACKEND_FAILURE,
+                          "injected semantic install fault at stage post-teardown");
   }
 
   // The ordered handshake is prepare -> teardown -> commit. By the time this

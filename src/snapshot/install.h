@@ -55,4 +55,10 @@ Runner_commitSemanticInstall(struct Runner *runner,
 /* Failure-path release for a prepared object that was never committed. */
 void PreparedSemanticSnapshot_free(struct PreparedSemanticSnapshot *prepared);
 
+/* Test-only fault injection selector for the handshake stage matrix. The
+ * stage string is one of "preflight", "staging", "post-teardown" (the decode
+ * stage is injected at the vssnap_read_semantic call site); nullptr clears.
+ * Production runs never call this. */
+void SemanticInstall_setTestFaultStage(const char *stage);
+
 #endif /* BUTTERSCOTCH_SNAPSHOT_INSTALL_H */
