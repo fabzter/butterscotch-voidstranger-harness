@@ -709,9 +709,10 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       break;
     case 1029:
       if (strcmp(optarg, "decode") != 0 && strcmp(optarg, "preflight") != 0 &&
-          strcmp(optarg, "staging") != 0 && strcmp(optarg, "post-teardown") != 0) {
+          strcmp(optarg, "staging") != 0 && strcmp(optarg, "post-teardown") != 0 &&
+          strcmp(optarg, "surface-alloc") != 0) {
         logError("Invalid --test-fail-semantic-install-stage value '%s' "
-                 "(expected decode|preflight|staging|post-teardown)\n",
+                 "(expected decode|preflight|staging|post-teardown|surface-alloc)\n",
                  optarg);
         exit(1);
       }

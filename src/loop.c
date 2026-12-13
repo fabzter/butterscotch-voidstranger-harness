@@ -38,6 +38,7 @@
 #include "input_recording.h"
 #include "json_reader.h"
 #include "snapshot/capture_semantic.h"
+#include "snapshot/capture_surfaces_meta.h"
 #include "snapshot/install.h"
 #include "snapshot/teardown.h"
 #include "snapshot/failure_report.h"
@@ -1043,6 +1044,43 @@ static void saveStateWriteDumpJsonArtifact(Runner* runner, const CommandLineArgs
     free(json);
 }
 
+// ====[ v2 semantic restore input neutralization ]====
+// A semantic restore materializes the snapshot's serialized input surface
+// wholesale, including keys/buttons the snapshot reports as held. The host
+// never saw those key-down events, so it will never generate the matching
+// key-up events: without correction every snapshot-held key would stay
+// synthetically stuck forever. The held set is captured FROM THE SERIALIZED
+// INPT STATE at commit time (never the dirty pre-restore live arrays) and the
+// transition runs exactly once on the first stepped frame entering unrecorded
+// live control: neutralize before the live pump, let the pump re-add physical
+// input, then emit truthful release edges for snapshot-held inputs that did
+// not come back.
+static bool pendingSemanticInputNeutralization = false;
+static bool semanticNeutralizeKeyWasDown[GML_KEY_COUNT];
+static bool semanticNeutralizeMouseButtonWasDown[GML_MOUSE_BUTTON_COUNT];
+static bool semanticNeutralizeGamepadButtonWasDown[MAX_GAMEPADS][GP_BUTTON_COUNT];
+
+static void semanticArmInputNeutralization(const VssnapInpt* inpt) {
+    memset(semanticNeutralizeKeyWasDown, 0, sizeof(semanticNeutralizeKeyWasDown));
+    memset(semanticNeutralizeMouseButtonWasDown, 0, sizeof(semanticNeutralizeMouseButtonWasDown));
+    memset(semanticNeutralizeGamepadButtonWasDown, 0, sizeof(semanticNeutralizeGamepadButtonWasDown));
+    if (inpt != nullptr) {
+        repeat(GML_KEY_COUNT, key) {
+            semanticNeutralizeKeyWasDown[key] = inpt->keyboard.keyDown[key] != 0;
+        }
+        repeat(GML_MOUSE_BUTTON_COUNT, button) {
+            semanticNeutralizeMouseButtonWasDown[button] = inpt->mouse.buttonDown[button] != 0;
+        }
+        repeat(MAX_GAMEPADS, slotIndex) {
+            repeat(GP_BUTTON_COUNT, button) {
+                semanticNeutralizeGamepadButtonWasDown[slotIndex][button] =
+                    inpt->gamepads[slotIndex].buttonDown[button] != 0;
+            }
+        }
+    }
+    pendingSemanticInputNeutralization = true;
+}
+
 // Run the REAL engine capture path into the request-scoped staging object.
 // The artifact is produced by Runner_captureSemantic + vssnap_write_semantic
 // (whose temp+rename commit is atomic) so interactive snapshots never bypass
@@ -1055,7 +1093,11 @@ static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLin
     captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
     captureRequest.artifactProvenance = "engine v2 save-state control boundary";
     captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
-    captureRequest.semanticFeatureFlags = 0;
+    // The v2 capture lane always emits the SURF surface-metadata chunk (bit
+    // 0). The legacy --capture-semantic-frame CLI path keeps flags=0 and stays
+    // a 10-chunk artifact; only this control-plane lane is v2.
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    captureRequest.surfaceCallback = capture_surfaces_meta;
     captureRequest.error = &captureError;
     SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
     if (semanticSnapshot == nullptr) {
@@ -1212,13 +1254,15 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     char* semanticObjectPath = nullptr;
     char* planSlotId = nullptr;
     char* checkpointId = nullptr;
+    char* inputRecordingPath = nullptr;
+    char* timeLogPath = nullptr;
     JsonValue* planRoot = planContents != nullptr ? JsonReader_parse(planContents) : nullptr;
     if (planRoot != nullptr) {
         semanticObjectPath = saveStateJsonStringFieldCopy(planRoot, "semantic_object_path");
         planSlotId = saveStateJsonStringFieldCopy(planRoot, "slot_id");
         checkpointId = saveStateJsonStringFieldCopy(planRoot, "checkpoint_id");
-        // input_recording_path/time_log_path are R7 plan fields whose reload
-        // consumers land with the recording rebase in Task 4.
+        inputRecordingPath = saveStateJsonStringFieldCopy(planRoot, "input_recording_path");
+        timeLogPath = saveStateJsonStringFieldCopy(planRoot, "time_log_path");
         JsonReader_free(planRoot);
     }
     free(planContents);
@@ -1246,9 +1290,14 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
                 capture_semantic_last_error());
         }
     }
+    // The surface slot table install is a layer-3 adapter hook injected
+    // through the plan; layer 2 never calls GL directly. install_surfaces_meta
+    // is a no-op for legacy 10-chunk artifacts, so the plan is unconditional.
+    InstallPlan installPlan = {0};
+    installPlan.installSurfaces = install_surfaces_meta;
     if (snapshot != nullptr) {
         CaptureInstancesError prepareError = {0};
-        prepared = Runner_prepareSemanticInstall(runner, snapshot, nullptr, &prepareError);
+        prepared = Runner_prepareSemanticInstall(runner, snapshot, &installPlan, &prepareError);
         if (prepared == nullptr) {
             // Do not substring-match arbitrary backend messages: an unrelated
             // validation error that happens to mention a stage word would be
@@ -1291,6 +1340,8 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         free(semanticObjectPath);
         free(planSlotId);
         free(checkpointId);
+        free(inputRecordingPath);
+        free(timeLogPath);
         free(controlDir);
         return outcome;
     }
@@ -1321,6 +1372,8 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         free(semanticObjectPath);
         free(planSlotId);
         free(checkpointId);
+        free(inputRecordingPath);
+        free(timeLogPath);
         free(controlDir);
         return outcome;
     }
@@ -1329,8 +1382,93 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // teardown the live semantic world is gone: a commit failure here is the
     // D8 post-teardown case and can never resume this continuation.
     Runner_teardownSemanticWorld(runner, nullptr);
-    InstallResult installResult = Runner_commitSemanticInstall(runner, prepared, nullptr);
+    InstallResult installResult = Runner_commitSemanticInstall(runner, prepared, &installPlan);
     if (installResult.code == INSTALL_RESULT_OK) {
+        // Recorder reload reconciliation (R7): the live recordings are
+        // replaced by the checkpoint's exact 0..N-1 prefix (plus the init
+        // TimeFrame) and resume in live-record mode BEFORE the commit is
+        // acknowledged. The reload validates the checkpoint artifacts against
+        // the restored frame count before mutating anything, so a failure
+        // here means the commit cannot produce truthful lineage: like every
+        // other post-teardown failure the live continuation is already gone,
+        // so this shares the D8 shape - suppressed shutdown writes, failure
+        // artifacts for the controller, exit - rather than resuming with a
+        // spliced or foreign-branch recording.
+        bool oracleContinuation = globalTimeRecording != nullptr && globalTimeRecording->deterministicContinuation;
+        bool reloadFailed = false;
+        const char* reloadFailureDetail = nullptr;
+        // v2 restore plans are contractually required to carry the checkpoint
+        // recording paths. A plan missing them while this process actively
+        // records cannot produce truthful lineage, so absence is a refusal,
+        // not a silent skip.
+        if (inputRecordingPath == nullptr && globalInputRecording != nullptr && globalInputRecording->isRecording) {
+            reloadFailed = true;
+            reloadFailureDetail = "restore_plan.json carries no input_recording_path for an actively recording engine";
+        }
+        if (!reloadFailed && timeLogPath == nullptr && globalTimeRecording != nullptr && globalTimeRecording->isRecording) {
+            reloadFailed = true;
+            reloadFailureDetail = "restore_plan.json carries no time_log_path for an actively recording engine";
+        }
+        if (!reloadFailed && inputRecordingPath != nullptr && globalInputRecording != nullptr && globalInputRecording->isRecording) {
+            if (!InputRecording_reloadFromCheckpoint(globalInputRecording, inputRecordingPath,
+                    globalInputRecording->recordFilePath, runner->frameCount, oracleContinuation)) {
+                reloadFailed = true;
+                reloadFailureDetail = "input recording checkpoint reload failed";
+            }
+        }
+        if (!reloadFailed && timeLogPath != nullptr && globalTimeRecording != nullptr && globalTimeRecording->isRecording) {
+            if (!TimeRecording_reloadFromCheckpoint(globalTimeRecording, timeLogPath,
+                    globalTimeRecording->recordFilePath, runner->frameCount, oracleContinuation)) {
+                reloadFailed = true;
+                reloadFailureDetail = "time recording checkpoint reload failed";
+            }
+        }
+        if (reloadFailed) {
+            saveStateSuppressShutdownWrites = true;
+            FailureReport_writeSemanticInstallFailure(args->saveStateDir,
+                planSlotId != nullptr ? planSlotId : "",
+                checkpointId != nullptr ? checkpointId : "",
+                "post-teardown", reloadFailureDetail, BUTTERSCOTCH_COMMIT_HASH,
+                snapshot, semanticObjectPath, nullptr, 0);
+            saveStateWriteV2ControlFile(controlDir, "restore_failed.json", requestId, "load",
+                reloadFailureDetail, "post-teardown");
+            logError("SaveState: v2 load commit aborted after install because the checkpoint recordings "
+                "could not be reloaded: %s - engine exits; the controller owns sandbox rollback\n",
+                reloadFailureDetail);
+            SemanticSnapshot_free(snapshot);
+            free(semanticObjectPath);
+            free(planSlotId);
+            free(checkpointId);
+            free(inputRecordingPath);
+            free(timeLogPath);
+            free(controlDir);
+            exit(1);
+        }
+
+        // Deterministic-continuation oracle lanes consume the runner's virtual
+        // audio table when synthesizing post-restore frames. The install clears
+        // it; re-seed from the checkpoint time log's terminal frame N-1 so the
+        // continuation base matches the uninterrupted lane. Guarded on N > 0:
+        // a paused frame_count==0 restore must not index frame -1.
+        if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording != nullptr &&
+                globalTimeRecording->playbackFrames != nullptr &&
+                globalTimeRecording->playbackFrameCount >= runner->frameCount) {
+            const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
+            arrfree(runner->virtualAudioPositions);
+            runner->virtualAudioPositions = nullptr;
+            repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
+                arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+            }
+            runner->virtualAudioPositionsActive = true;
+        }
+
+        // Held-input neutralization (R5): capture the snapshot-held input set
+        // FROM THE SERIALIZED INPT STATE - never the dirty live arrays, which
+        // no longer exist post-install anyway - and arm the one-shot frame-loop
+        // transition. It fires on the first stepped frame entering unrecorded
+        // live control, never during playback, never on paused idle spins.
+        semanticArmInputNeutralization(snapshot->inpt);
+
         saveStateWriteV2ControlFile(controlDir, "restore_committed.ok", requestId, "load", nullptr, nullptr);
         // The controller publishes the position update and answers response.ok;
         // a terminal error here cannot un-install the world, so the engine
@@ -1361,12 +1499,25 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             runner->audioSystem->vtable->resume != nullptr) {
             runner->audioSystem->vtable->resume(runner->audioSystem);
         }
-        Runner_noteMetaPause(runner, waitEnd - waitStart);
+        // rr2 R6-supersession: a committed restore does NOT run
+        // Runner_noteMetaPause here. noteMetaPause would shift gameStartTime,
+        // metaPauseRealtimeNanos and the virtualTimeRelease anchors forward a
+        // SECOND time by waitEnd - waitStart - the install-time rebase below
+        // is the single logical-time correction, anchored at waitEnd, and the
+        // noteMetaPause double-shift would push gameStartTime past nowNanos()
+        // so Runner_sessionTimeNanos underflows unsigned. The lastFrameStartTime/
+        // lastFrameTime assignments are KEPT: runner->deltaTime derives from
+        // those loop stack locals, which install.c cannot touch, and skipping
+        // them would charge the multi-second handshake stall into frame N+1's
+        // delta_time.
+        SemanticInstall_rebaseVirtualTimeRelease(runner, nowRealtimeNanos(), waitEnd);
         if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
         if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
         free(semanticObjectPath);
         free(planSlotId);
         free(checkpointId);
+        free(inputRecordingPath);
+        free(timeLogPath);
         free(controlDir);
         return closeAfterCommit ? SAVE_STATE_V2_COMMITTED_CLOSED : SAVE_STATE_V2_COMMITTED;
     }
@@ -1393,6 +1544,8 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     free(semanticObjectPath);
     free(planSlotId);
     free(checkpointId);
+    free(inputRecordingPath);
+    free(timeLogPath);
     free(controlDir);
     exit(1);
 }
@@ -1636,6 +1789,70 @@ static void restoreEmitNeutralizedReleases(Runner* runner, const bool keyWasDown
             slot->buttonDownPrev[button] = true;
             slot->buttonPressed[button] = false;
             slot->buttonReleased[button] = !slot->buttonDown[button];
+        }
+    }
+}
+
+// Semantic-restore variant of restoreNeutralizeInput. The shape is the P1a
+// one - clear the down/pressed/released/button arrays so no snapshot-held
+// input stays synthetically stuck - but the semantic boundary PRESERVES
+// keyboard lastKey/lastNonSaveStateKey and mouse lastButton: those are part
+// of the serialized INPT truth the install just materialized, not transient
+// host-pump state. lastChar/string/keyMap are likewise left intact.
+static void semanticNeutralizeInputPreserveMeta(Runner* runner) {
+    memset(runner->keyboard->keyDown, 0, sizeof(runner->keyboard->keyDown));
+    memset(runner->keyboard->keyPressed, 0, sizeof(runner->keyboard->keyPressed));
+    memset(runner->keyboard->keyReleased, 0, sizeof(runner->keyboard->keyReleased));
+    memset(runner->mouse->buttonDown, 0, sizeof(runner->mouse->buttonDown));
+    memset(runner->mouse->buttonPressed, 0, sizeof(runner->mouse->buttonPressed));
+    memset(runner->mouse->buttonReleased, 0, sizeof(runner->mouse->buttonReleased));
+    runner->mouse->currentButton = GML_MB_NONE;
+    runner->mouse->wheelUp = false;
+    runner->mouse->wheelDown = false;
+    repeat(MAX_GAMEPADS, slotIndex) {
+        GamepadSlot* slot = runner->gamepads->slots + slotIndex;
+        memset(slot->buttonDownPrev, 0, sizeof(slot->buttonDownPrev));
+        memset(slot->buttonDown, 0, sizeof(slot->buttonDown));
+        memset(slot->buttonPressed, 0, sizeof(slot->buttonPressed));
+        memset(slot->buttonReleased, 0, sizeof(slot->buttonReleased));
+        memset(slot->buttonValue, 0, sizeof(slot->buttonValue));
+        memset(slot->axisValue, 0, sizeof(slot->axisValue));
+    }
+}
+
+// Surgical release emission for the engine-paused stepping case. The pre-pump
+// neutralize is gated on !runner->paused, so a frame stepped with 'O' while
+// the runner stays paused never neutralized the input surface. The serialized
+// held keys would otherwise remain stuck down with no release edge. Here the
+// live pump already ran, so physical non-meta input must stay intact: only
+// snapshot-held inputs without a fresh physical press edge this frame are
+// forced up with a release edge. This is the documented P1a sacrifice in
+// surgical form - a key physically held since before the restore produces no
+// fresh press edge and therefore still receives the release.
+static void semanticEmitSurgicalReleases(Runner* runner) {
+    repeat(GML_KEY_COUNT, key) {
+        if (!semanticNeutralizeKeyWasDown[key]) continue;
+        if (runner->keyboard->keyDown[key] && !runner->keyboard->keyPressed[key]) {
+            runner->keyboard->keyDown[key] = false;
+            runner->keyboard->keyReleased[key] = true;
+        }
+    }
+    repeat(GML_MOUSE_BUTTON_COUNT, button) {
+        if (!semanticNeutralizeMouseButtonWasDown[button]) continue;
+        if (runner->mouse->buttonDown[button] && !runner->mouse->buttonPressed[button]) {
+            runner->mouse->buttonDown[button] = false;
+            runner->mouse->buttonReleased[button] = true;
+        }
+    }
+    repeat(MAX_GAMEPADS, slotIndex) {
+        GamepadSlot* slot = runner->gamepads->slots + slotIndex;
+        repeat(GP_BUTTON_COUNT, button) {
+            if (!semanticNeutralizeGamepadButtonWasDown[slotIndex][button]) continue;
+            if (!slot->buttonDown[button]) {
+                slot->buttonDownPrev[button] = true;
+                slot->buttonPressed[button] = false;
+                slot->buttonReleased[button] = true;
+            }
         }
     }
 }
@@ -2704,6 +2921,22 @@ int loop(CommandLineArgs args, const char *argv0) {
             RunnerKeyboard_beginFrame(runner->keyboard);
             RunnerGamepad_beginFrame(runner->gamepads);
             RunnerMouse_beginFrame(runner->mouse);
+            // Semantic restore input transition (rr2-P1-1): the one-shot
+            // neutralize runs BEFORE the live platform pump - running it after
+            // would erase every live physical input delivered on this frame,
+            // and SDL never emits KEYUP for an unseen KEYDOWN. The gate is
+            // !runner->paused: F8 pausing keeps the flag armed with the
+            // snapshot held-set preserved, and paused idle spins never enter
+            // the transition. Playback suppression is defensive: the recorder
+            // reload disengages playback at commit, so this only matters if a
+            // foreign playback is somehow still applying frames.
+            bool semanticNeutralizeRanThisFrame = false;
+            bool semanticPlaybackApplying = globalInputRecording != nullptr &&
+                InputRecording_isPlaybackActive(globalInputRecording);
+            if (pendingSemanticInputNeutralization && !runner->paused && !semanticPlaybackApplying) {
+                semanticNeutralizeInputPreserveMeta(runner);
+                semanticNeutralizeRanThisFrame = true;
+            }
             int32_t keyboardLastKeyBeforePlatformEvents = runner->keyboard->lastKey;
             // Restore fast-forward must be input-proof, not merely visually
             // hidden. Platform backends on every supported host pump live
@@ -2720,6 +2953,14 @@ int loop(CommandLineArgs args, const char *argv0) {
                 continue;
             }
             if (shieldLiveInput) InputLiveStateSnapshot_restore(&liveInputSnapshot, runner);
+            // P1a shape capture-neutralize-pump-emit-filter: with the live
+            // pump complete, snapshot-held inputs that did not come back
+            // physically receive exactly one truthful release edge. Physical
+            // input the pump just delivered is untouched.
+            if (semanticNeutralizeRanThisFrame) {
+                restoreEmitNeutralizedReleases(runner, semanticNeutralizeKeyWasDown,
+                    semanticNeutralizeMouseButtonWasDown, semanticNeutralizeGamepadButtonWasDown);
+            }
 
             SaveStateOperation hotkeyOperation = saveStateFilterHotkeys(
                 runner, &args, !restoreFastForwardActive, keyboardLastKeyBeforePlatformEvents);
@@ -2745,6 +2986,22 @@ int loop(CommandLineArgs args, const char *argv0) {
             uint64_t frameStartTime = 0;
 
             if (shouldStep) {
+                // The semantic neutralization transition consumes exactly on
+                // the first stepped frame entering unrecorded live control.
+                // The emission already happened pre-step so the release edges
+                // are part of this frame's recorded input truth. A frame
+                // stepped with 'O' while the runner stays paused could not run
+                // the pre-pump neutralize (gated on !runner->paused), so the
+                // surgical fallback emits releases for snapshot-held inputs
+                // only, leaving every pumped live non-meta key intact.
+                if (pendingSemanticInputNeutralization && !semanticPlaybackApplying) {
+                    if (!semanticNeutralizeRanThisFrame) {
+                        semanticEmitSurgicalReleases(runner);
+                    }
+                    pendingSemanticInputNeutralization = false;
+                    logInfo("Restore: semantic input neutralization transition consumed at input frame %d (runner frame %d)\n",
+                        inputFrameCount, runner->frameCount);
+                }
                 if (args.traceFrames) {
                     frameStartTime = nowNanos();
                     logInfo("Frame %d (Start)\n", runner->frameCount);
@@ -2788,6 +3045,10 @@ int loop(CommandLineArgs args, const char *argv0) {
                 if (restoreFastForwardActive && restorePlaybackExhausted()) {
                     if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime,
                             handbackAudioPositions, (size_t) arrlen(handbackAudioPositions))) exit(1);
+                    // Restore frame-number continuity: the control plane's
+                    // input frame count is the runner frame count from the
+                    // handback boundary forward.
+                    inputFrameCount = runner->frameCount;
 
                     // restoreCompleteHandback performs the first unshielded live
                     // platform pump. F9-F11 arriving in that pump are save-state
@@ -3429,6 +3690,22 @@ int loop(CommandLineArgs args, const char *argv0) {
                     break;
                 }
                 if (committed) {
+                    // Frame-count continuity across the commit: the snapshot
+                    // restored runner->frameCount to the checkpoint's capture
+                    // frame N, and the control plane's input frame numbering
+                    // resumes from exactly that truth. The recording reload
+                    // installed the 0..N-1 prefix, so the next stepped frame
+                    // records at index N. Rewinding inputFrameCount across a
+                    // load boundary must not re-fire the load: consumed[] is
+                    // deliberately NOT cleared here - the truncation pass
+                    // below is the only consumed[] mutation a commit performs.
+                    inputFrameCount = runner->frameCount;
+                    // Pause bookkeeping resyncs against the restored world as
+                    // a fresh edge baseline: a paused restored continuation
+                    // renders its pause overlay once on the first post-commit
+                    // frame even if the pre-restore process was already
+                    // paused, because the world behind the overlay is new.
+                    wasPaused = false;
                     // The committing restore supersedes this boundary. Ops later
                     // in the same drain never fired in the old timeline, so mark
                     // them consumed as truncated rather than leaving them live
