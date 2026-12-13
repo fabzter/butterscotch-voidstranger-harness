@@ -1221,7 +1221,10 @@ static SemanticSnapshot* capture_fixture_err(CompletenessFixture* f, CaptureInst
     request.captureLane = "completeness-test";
     request.artifactProvenance = "test_capture_completeness fixture";
     request.engineCommit = "test-engine-commit";
-    request.semanticFeatureFlags = UINT64_C(0x21);
+    // Bit0 is the post-Phase-1 SURF-metadata feature bit and now requires a
+    // surfaceCallback this fixture does not exercise; 0x20 keeps the original
+    // arbitrary nonzero provenance-flags intent on the legacy no-SURF lane.
+    request.semanticFeatureFlags = UINT64_C(0x20);
     request.error = error;
     SemanticSnapshot* snapshot = Runner_captureSemantic(&f->runner, &request);
     if (snapshot == nullptr) {
