@@ -98,6 +98,10 @@ typedef struct {
   const char *restoreSemanticSnapshotPath;
   const char *semanticSeedInputRecordingPath;
   const char *semanticSeedTimeLogPath;
+  // Optional controller evidence file for semantic cold start. The engine
+  // atomically writes it only after install commit and checkpoint recording
+  // reload have both succeeded.
+  const char *semanticColdStartReadyFilePath;
   // Test-only gate for the Phase 2 automatic autosave trigger. Production
   // defaults keep the trigger off until the Phase 4 product enablement pass.
   bool testEnableAutosaveTrigger;

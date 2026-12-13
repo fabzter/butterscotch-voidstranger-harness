@@ -266,6 +266,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"semantic-seed-input-recording", required_argument, nullptr, 1035},
       {"semantic-seed-time-log", required_argument, nullptr, 1036},
       {"test-enable-autosave-trigger", no_argument, nullptr, 1037},
+      {"semantic-cold-start-ready-file", required_argument, nullptr, 1038},
 #if ENABLE_P1B_SPIKES
       {"spike-graph-dump", required_argument, nullptr, 1022},
       {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -784,6 +785,9 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     case 1035:
       args->semanticSeedInputRecordingPath = optarg;
       break;
+    case 1038:
+      args->semanticColdStartReadyFilePath = optarg;
+      break;
     case 1036:
       args->semanticSeedTimeLogPath = optarg;
       break;
@@ -1051,6 +1055,12 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     semanticColdStartPartCount++;
   if (args->semanticSeedTimeLogPath != nullptr)
     semanticColdStartPartCount++;
+  if (args->semanticColdStartReadyFilePath != nullptr &&
+      semanticColdStartPartCount != 3) {
+    logError("--semantic-cold-start-ready-file requires the complete semantic "
+             "cold-start flag triple\n");
+    exit(1);
+  }
   if (semanticColdStartPartCount != 0 && semanticColdStartPartCount != 3) {
     logError(
         "--restore-semantic-snapshot, --semantic-seed-input-recording, and "
@@ -1063,6 +1073,11 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
         args->semanticSeedTimeLogPath[0] == '\0') {
       logError("semantic cold-start snapshot and seed recording paths must be "
                "nonempty\n");
+      exit(1);
+    }
+    if (args->semanticColdStartReadyFilePath != nullptr &&
+        args->semanticColdStartReadyFilePath[0] == '\0') {
+      logError("--semantic-cold-start-ready-file must be nonempty\n");
       exit(1);
     }
     if (!args->headless) {

@@ -556,6 +556,33 @@ static void saveStateWriteJsonString(FILE* file, const char* value) {
     fputc('"', file);
 }
 
+// Write the semantic cold-start boot contract atomically. This file is the
+// controller's only positive proof that teardown+install commit and both
+// checkpoint recording reloads completed; process spawn alone proves neither.
+static bool saveStateWriteSemanticColdStartReady(const char* path, int32_t frameCount, const char* snapshotPath) {
+    size_t tempLength = strlen(path) + strlen(".tmp") + 1;
+    char* tempPath = (char*) safeMalloc(tempLength);
+    snprintf(tempPath, tempLength, "%s.tmp", path);
+
+    FILE* file = fopen(tempPath, "wb");
+    bool ok = file != nullptr;
+    if (ok) {
+        fputs("{\"version\":1,\"evidence\":", file);
+        saveStateWriteJsonString(file, "semantic-install-and-recording-reload");
+        fprintf(file, ",\"frame_count\":%d,\"snapshot\":", (int) frameCount);
+        saveStateWriteJsonString(file, snapshotPath);
+        fputs("}\n", file);
+        if (fclose(file) != 0) ok = false;
+    }
+    if (ok && rename(tempPath, path) != 0) {
+        remove(path);
+        ok = rename(tempPath, path) == 0;
+    }
+    if (!ok) remove(tempPath);
+    free(tempPath);
+    return ok;
+}
+
 static bool saveStateWriteRequest(const CommandLineArgs* args, const char* operation, const char* requestId, int32_t frameCount, Runner* runner) {
     double virtualTimeBaseMs = Runner_osTimeMs(runner);
     if (!isfinite(virtualTimeBaseMs)) {
@@ -3149,6 +3176,18 @@ int loop(CommandLineArgs args, const char *argv0) {
             inputFrameCount = runner->frameCount;
             SemanticInstall_rebaseVirtualTimeRelease(runner, nowRealtimeNanos(), nowNanos());
             if (!oracleContinuation) Runner_releaseVirtualTimeFrame(runner);
+            bool coldReadyOk = true;
+            if (args.semanticColdStartReadyFilePath != nullptr) {
+                coldReadyOk = saveStateWriteSemanticColdStartReady(
+                    args.semanticColdStartReadyFilePath, runner->frameCount,
+                    args.restoreSemanticSnapshotPath);
+            }
+            if (!coldReadyOk) {
+                logError("Semantic cold start readiness evidence write failed for '%s'\n",
+                    args.semanticColdStartReadyFilePath);
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
             logInfo("Semantic cold start installed frame %d from %s; input recording resumes at frame %d\n",
                 runner->frameCount, args.restoreSemanticSnapshotPath, inputFrameCount);
             SemanticSnapshot_free(coldSnapshot);
@@ -4229,6 +4268,7 @@ void freeCommandLineArgs(CommandLineArgs* args) {
 #endif
     hmfree(args->dumpFrames);
     hmfree(args->dumpJsonFrames);
+    hmfree(args->dumpPostFrameJsonFrames);
 #ifdef ENABLE_VM_TRACING
     shfree(args->varReadsToBeTraced);
     shfree(args->varWritesToBeTraced);
