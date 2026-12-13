@@ -25,6 +25,25 @@ static void printOsTypeNames(FILE *out) {
   }
 }
 
+static bool validGenerationFramePattern(const char *pattern) {
+  if (pattern == nullptr || pattern[0] == '\0')
+    return false;
+  int conversions = 0;
+  for (const char *cursor = pattern; *cursor != '\0'; cursor++) {
+    if (*cursor != '%')
+      continue;
+    if (cursor[1] == '%') {
+      cursor++;
+      continue;
+    }
+    if (cursor[1] != 'd')
+      return false;
+    conversions++;
+    cursor++;
+  }
+  return conversions == 2;
+}
+
 static void printUsage(const char *argv0) {
   logInfo(
       "Usage: %s <path to data.win or game.unx>\n"
@@ -238,7 +257,15 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"capture-semantic-frame", required_argument, nullptr, 1027},
       {"save-state-protocol", required_argument, nullptr, 1028},
       {"test-fail-semantic-install-stage", required_argument, nullptr, 1029},
-      {"test-fail-save-state-flush-operation", required_argument, nullptr, 1030},
+      {"test-fail-save-state-flush-operation", required_argument, nullptr,
+       1030},
+      {"restore-semantic-snapshot", required_argument, nullptr, 1031},
+      {"dump-post-frame-json", required_argument, nullptr, 1032},
+      {"dump-post-frame-json-file", required_argument, nullptr, 1033},
+      {"dump-post-frame-digs-file", required_argument, nullptr, 1034},
+      {"semantic-seed-input-recording", required_argument, nullptr, 1035},
+      {"semantic-seed-time-log", required_argument, nullptr, 1036},
+      {"test-enable-autosave-trigger", no_argument, nullptr, 1037},
 #if ENABLE_P1B_SPIKES
       {"spike-graph-dump", required_argument, nullptr, 1022},
       {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -703,17 +730,21 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       } else if (strcmp(optarg, "v2") == 0) {
         args->saveStateProtocolVersion = 2;
       } else {
-        logError("Invalid --save-state-protocol value '%s' (expected v1 or v2)\n", optarg);
+        logError(
+            "Invalid --save-state-protocol value '%s' (expected v1 or v2)\n",
+            optarg);
         exit(1);
       }
       break;
     case 1029:
       if (strcmp(optarg, "decode") != 0 && strcmp(optarg, "preflight") != 0 &&
-          strcmp(optarg, "staging") != 0 && strcmp(optarg, "post-teardown") != 0 &&
+          strcmp(optarg, "staging") != 0 &&
+          strcmp(optarg, "post-teardown") != 0 &&
           strcmp(optarg, "surface-alloc") != 0) {
-        logError("Invalid --test-fail-semantic-install-stage value '%s' "
-                 "(expected decode|preflight|staging|post-teardown|surface-alloc)\n",
-                 optarg);
+        logError(
+            "Invalid --test-fail-semantic-install-stage value '%s' "
+            "(expected decode|preflight|staging|post-teardown|surface-alloc)\n",
+            optarg);
         exit(1);
       }
       args->testFailSemanticInstallStage = optarg;
@@ -727,6 +758,37 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
         exit(1);
       }
       args->testFailSaveStateFlushOperation = optarg;
+      break;
+    case 1031:
+      args->restoreSemanticSnapshotPath = optarg;
+      break;
+    case 1032: {
+      char *endPtr;
+      long frame = strtol(optarg, &endPtr, 10);
+      if (*endPtr != '\0' || frame < 0 || frame > INT32_MAX) {
+        logError(
+            "Invalid frame '%s' for --dump-post-frame-json (expected 0..%d)\n",
+            optarg, INT32_MAX);
+        exit(1);
+      }
+      int32_t dumpPostFrame = (int32_t)frame;
+      hmput(args->dumpPostFrameJsonFrames, dumpPostFrame, true);
+      break;
+    }
+    case 1033:
+      args->dumpPostFrameJsonFilePattern = optarg;
+      break;
+    case 1034:
+      args->dumpPostFrameDigsFilePattern = optarg;
+      break;
+    case 1035:
+      args->semanticSeedInputRecordingPath = optarg;
+      break;
+    case 1036:
+      args->semanticSeedTimeLogPath = optarg;
+      break;
+    case 1037:
+      args->testEnableAutosaveTrigger = true;
       break;
 #if ENABLE_P1B_SPIKES
     case 1022:
@@ -958,16 +1020,94 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     exit(1);
   }
 #endif
+  if (hmlen(args->dumpPostFrameJsonFrames) == 0 &&
+      (args->dumpPostFrameJsonFilePattern != nullptr ||
+       args->dumpPostFrameDigsFilePattern != nullptr)) {
+    logError("post-frame dump file patterns require at least one "
+             "--dump-post-frame-json frame\n");
+    exit(1);
+  }
+  if (args->dumpPostFrameJsonFilePattern != nullptr &&
+      !validGenerationFramePattern(args->dumpPostFrameJsonFilePattern)) {
+    logError(
+        "--dump-post-frame-json-file must contain exactly two %%d conversions "
+        "in generation,frame order and no other percent conversions except "
+        "%%\n");
+    exit(1);
+  }
+  if (args->dumpPostFrameDigsFilePattern != nullptr &&
+      !validGenerationFramePattern(args->dumpPostFrameDigsFilePattern)) {
+    logError(
+        "--dump-post-frame-digs-file must contain exactly two %%d conversions "
+        "in generation,frame order and no other percent conversions except "
+        "%%\n");
+    exit(1);
+  }
 
+  int semanticColdStartPartCount = 0;
+  if (args->restoreSemanticSnapshotPath != nullptr)
+    semanticColdStartPartCount++;
+  if (args->semanticSeedInputRecordingPath != nullptr)
+    semanticColdStartPartCount++;
+  if (args->semanticSeedTimeLogPath != nullptr)
+    semanticColdStartPartCount++;
+  if (semanticColdStartPartCount != 0 && semanticColdStartPartCount != 3) {
+    logError(
+        "--restore-semantic-snapshot, --semantic-seed-input-recording, and "
+        "--semantic-seed-time-log must be used together\n");
+    exit(1);
+  }
+  if (semanticColdStartPartCount == 3) {
+    if (args->restoreSemanticSnapshotPath[0] == '\0' ||
+        args->semanticSeedInputRecordingPath[0] == '\0' ||
+        args->semanticSeedTimeLogPath[0] == '\0') {
+      logError("semantic cold-start snapshot and seed recording paths must be "
+               "nonempty\n");
+      exit(1);
+    }
+    if (!args->headless) {
+      logError("--restore-semantic-snapshot is supported only in "
+               "headless/NoopAudioSystem Phase 2 lanes\n");
+      exit(1);
+    }
+    if (args->playbackInputsPath != nullptr) {
+      logError("--restore-semantic-snapshot must not be combined with "
+               "--playback-inputs; "
+               "use the explicit semantic seed artifacts\n");
+      exit(1);
+    }
+    if (args->restoreSlot >= 0) {
+      logError("--restore-semantic-snapshot must not be combined with "
+               "--restore-slot\n");
+      exit(1);
+    }
+    if (args->saveStateDir == nullptr || args->saveStateProtocolVersion != 2) {
+      logError("--restore-semantic-snapshot requires the v2 save-state control "
+               "plane\n");
+      exit(1);
+    }
+  }
+  if (args->testEnableAutosaveTrigger &&
+      !(args->saveStateDir != nullptr && args->saveStateProtocolVersion == 2)) {
+    logError("--test-enable-autosave-trigger requires the v2 save-state "
+             "control plane\n");
+    exit(1);
+  }
+
+  bool semanticColdStart = args->restoreSemanticSnapshotPath != nullptr;
   if (args->testDeterministicContinuationTime &&
-      (args->playbackInputsPath == nullptr || args->timeLogPath == nullptr)) {
-    logError("--test-deterministic-continuation-time requires "
-             "--playback-inputs and --time-log\n");
+      !(args->playbackInputsPath != nullptr && args->timeLogPath != nullptr) &&
+      !(semanticColdStart && args->semanticSeedInputRecordingPath != nullptr &&
+        args->semanticSeedTimeLogPath != nullptr)) {
+    logError("--test-deterministic-continuation-time requires either "
+             "--playback-inputs and --time-log or the semantic cold-start seed "
+             "pair\n");
     exit(1);
   }
   if (args->testOracleFreezeAtFrame > 0 &&
-      args->playbackInputsPath == nullptr) {
-    logError("--test-oracle-freeze-at-frame requires --playback-inputs\n");
+      args->playbackInputsPath == nullptr && !semanticColdStart) {
+    logError("--test-oracle-freeze-at-frame requires --playback-inputs or "
+             "semantic cold-start\n");
     exit(1);
   }
   if (args->saveStateDir != nullptr) {
@@ -995,7 +1135,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     if (at != nullptr && strchr(at + 1, '@') == nullptr) {
       operationLength = (size_t)(at - request);
       const char *colon = memchr(request, ':', operationLength);
-      size_t opNameLength = colon != nullptr ? (size_t)(colon - request) : operationLength;
+      size_t opNameLength =
+          colon != nullptr ? (size_t)(colon - request) : operationLength;
       shapeValid = opNameLength > 0;
       if (shapeValid && colon != nullptr) {
         size_t slotLength = operationLength - opNameLength - 1;
@@ -1011,16 +1152,25 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       if (shapeValid) {
         if (args->saveStateProtocolVersion == 2) {
           operationValid =
-              (opNameLength == strlen("snapshot") && strncmp(request, "snapshot", opNameLength) == 0) ||
-              (opNameLength == strlen("load") && strncmp(request, "load", opNameLength) == 0) ||
-              (opNameLength == strlen("select") && strncmp(request, "select", opNameLength) == 0) ||
-              (opNameLength == strlen("autosave") && strncmp(request, "autosave", opNameLength) == 0) ||
-              (colon == nullptr && opNameLength == strlen("pause") && strncmp(request, "pause", opNameLength) == 0);
+              (opNameLength == strlen("snapshot") &&
+               strncmp(request, "snapshot", opNameLength) == 0) ||
+              (opNameLength == strlen("load") &&
+               strncmp(request, "load", opNameLength) == 0) ||
+              (opNameLength == strlen("select") &&
+               strncmp(request, "select", opNameLength) == 0) ||
+              (opNameLength == strlen("autosave") &&
+               strncmp(request, "autosave", opNameLength) == 0) ||
+              (colon == nullptr && opNameLength == strlen("pause") &&
+               strncmp(request, "pause", opNameLength) == 0);
         } else {
-          operationValid = colon == nullptr &&
-              ((opNameLength == strlen("quicksave") && strncmp(request, "quicksave", opNameLength) == 0) ||
-               (opNameLength == strlen("quickload") && strncmp(request, "quickload", opNameLength) == 0) ||
-               (opNameLength == strlen("rewind") && strncmp(request, "rewind", opNameLength) == 0));
+          operationValid =
+              colon == nullptr &&
+              ((opNameLength == strlen("quicksave") &&
+                strncmp(request, "quicksave", opNameLength) == 0) ||
+               (opNameLength == strlen("quickload") &&
+                strncmp(request, "quickload", opNameLength) == 0) ||
+               (opNameLength == strlen("rewind") &&
+                strncmp(request, "rewind", opNameLength) == 0));
         }
       }
     }
@@ -1029,9 +1179,11 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     long minimumBoundary = args->saveStateProtocolVersion == 2 ? 0 : 1;
     if (!operationValid || !slotValid || endPtr == at + 1 || *endPtr != '\0' ||
         boundary < minimumBoundary || boundary > 1000000L) {
-      logError("Invalid test save-state control request '%s' for --save-state-protocol v%d "
+      logError("Invalid test save-state control request '%s' for "
+               "--save-state-protocol v%d "
                "(v1: quicksave|quickload|rewind@input-frame-count 1..1000000; "
-               "v2: snapshot|load|select|autosave[:slot]@input-frame-count 0..1000000 "
+               "v2: snapshot|load|select|autosave[:slot]@input-frame-count "
+               "0..1000000 "
                "or harness-only pause@input-frame-count)\n",
                request, args->saveStateProtocolVersion);
       exit(1);
@@ -1042,13 +1194,16 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     }
   }
 
-  if (args->testFailSemanticInstallStage != nullptr && args->saveStateDir == nullptr) {
+  if (args->testFailSemanticInstallStage != nullptr &&
+      args->saveStateDir == nullptr) {
     logError("--test-fail-semantic-install-stage requires --save-state-dir\n");
     exit(1);
   }
 
-  if (args->testFailSaveStateFlushOperation != nullptr && args->saveStateDir == nullptr) {
-    logError("--test-fail-save-state-flush-operation requires --save-state-dir\n");
+  if (args->testFailSaveStateFlushOperation != nullptr &&
+      args->saveStateDir == nullptr) {
+    logError(
+        "--test-fail-save-state-flush-operation requires --save-state-dir\n");
     exit(1);
   }
 

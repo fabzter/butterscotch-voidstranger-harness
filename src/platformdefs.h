@@ -85,6 +85,22 @@ typedef struct {
   FrameSetEntry *dumpFrames;
   FrameSetEntry *dumpJsonFrames;
   const char *dumpJsonFilePattern;
+  // P1b Phase 2 post-full-frame oracle artifacts. dumpPostFrameJsonFrames is
+  // the frame set; the JSON pattern and DIGS pattern both use exactly two
+  // integer conversions in generation,frame order. The SURF sidecar path is
+  // derived from the formatted DIGS path rather than having a separate flag.
+  FrameSetEntry *dumpPostFrameJsonFrames;
+  const char *dumpPostFrameJsonFilePattern;
+  const char *dumpPostFrameDigsFilePattern;
+  // P1b Phase 2 cold-start semantic install. The snapshot is installed after
+  // Runner_create instead of Runner_initFirstRoom; the explicit seed artifacts
+  // reload the checkpoint recording prefix without any recorder coupling.
+  const char *restoreSemanticSnapshotPath;
+  const char *semanticSeedInputRecordingPath;
+  const char *semanticSeedTimeLogPath;
+  // Test-only gate for the Phase 2 automatic autosave trigger. Production
+  // defaults keep the trigger off until the Phase 4 product enablement pass.
+  bool testEnableAutosaveTrigger;
 #ifdef ENABLE_VM_TRACING
   StringBooleanEntry *varReadsToBeTraced;
   StringBooleanEntry *varWritesToBeTraced;

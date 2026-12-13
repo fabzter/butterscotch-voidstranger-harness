@@ -1044,6 +1044,159 @@ static void saveStateWriteDumpJsonArtifact(Runner* runner, const CommandLineArgs
     free(json);
 }
 
+// ====[ P1b Phase 2 post-full-frame oracle artifacts ]====
+// These artifacts are emitted only after TimeRecording_finishFrame at the
+// canonical quiescent boundary, never from the P1a pre-draw dump site. Their
+// patterns were strictly validated in args.c as generation,frame integer
+// conversions with no other percent conversion except %%.
+static bool saveStateFormatPostFramePath(char* out, size_t outSize, const char* pattern, int32_t generation, int32_t frameCount) {
+    int written = snprintf(out, outSize, pattern, (int) generation, (int) frameCount);
+    return written >= 0 && (size_t) written < outSize;
+}
+
+static void saveStateWriteHexDigest(FILE* file, const uint8_t digest[32]) {
+    for (int index = 0; index < 32; index++) fprintf(file, "%02x", digest[index]);
+}
+
+static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandLineArgs* args, int32_t generation, const char* digsPath) {
+    CaptureInstancesError captureError = {0};
+    CaptureRequest captureRequest;
+    memset(&captureRequest, 0, sizeof(captureRequest));
+    captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
+    captureRequest.artifactProvenance = "engine post-full-frame DIGS/SURF sidecar";
+    captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
+    captureRequest.surfaceCallback = capture_surfaces_meta;
+    captureRequest.error = &captureError;
+    SemanticSnapshot* snapshot = Runner_captureSemantic(runner, &captureRequest);
+    if (snapshot == nullptr) {
+        logError("Post-frame DIGS capture failed at frame %d: %s\n", runner->frameCount, captureError.message);
+        return false;
+    }
+    if (snapshot->digs == nullptr) {
+        logError("Post-frame DIGS capture at frame %d produced no digest table\n", runner->frameCount);
+        SemanticSnapshot_free(snapshot);
+        return false;
+    }
+    if ((snapshot->digs->presentMask & VSSNAP_DIGS_CHANNEL_PHASE1_MASK) != VSSNAP_DIGS_CHANNEL_PHASE1_MASK) {
+        logError("Post-frame DIGS capture at frame %d has mask 0x%x instead of the required 13-channel mask 0x1fff\n",
+            runner->frameCount, snapshot->digs->presentMask);
+        SemanticSnapshot_free(snapshot);
+        return false;
+    }
+
+    saveStateMkdirs(digsPath);
+    FILE* digsFile = fopen(digsPath, "wb");
+    if (digsFile == nullptr) {
+        logError("Could not write post-frame DIGS sidecar '%s'\n", digsPath);
+        SemanticSnapshot_free(snapshot);
+        return false;
+    }
+    static const char* channelNames[13] = {
+        "graph_objects", "statics", "ds_pools", "buffers", "mp_grids", "rng", "ini",
+        "input", "room_layers", "persistent_rooms", "inst_core", "time_base", "vspc"
+    };
+    fprintf(digsFile, "{\n  \"schema\": \"vssnap-digs-sidecar-v1\",\n  \"artifact\": \"digs\",\n");
+    fprintf(digsFile, "  \"generation\": %d,\n  \"frame\": %d,\n  \"present_mask\": \"0x%08x\",\n  \"digests\": {\n",
+        (int) generation, runner->frameCount, snapshot->digs->presentMask);
+    for (int channel = 0; channel < 13; channel++) {
+        fprintf(digsFile, "    \"%s\": \"", channelNames[channel]);
+        saveStateWriteHexDigest(digsFile, snapshot->digs->digests[channel]);
+        fprintf(digsFile, "\"%s\n", channel == 12 ? "" : ",");
+    }
+    fprintf(digsFile, "  }\n}\n");
+    fclose(digsFile);
+
+    char surfacePath[512];
+    size_t digsLength = strlen(digsPath);
+    const char* jsonSuffix = ".json";
+    size_t jsonSuffixLength = strlen(jsonSuffix);
+    if (digsLength >= jsonSuffixLength && strcmp(digsPath + digsLength - jsonSuffixLength, jsonSuffix) == 0) {
+        size_t prefixLength = digsLength - jsonSuffixLength;
+        if (prefixLength + strlen(".surf.json") + 1 > sizeof(surfacePath)) {
+            logError("Post-frame surface sidecar path is too long for '%s'\n", digsPath);
+            SemanticSnapshot_free(snapshot);
+            return false;
+        }
+        memcpy(surfacePath, digsPath, prefixLength);
+        strcpy(surfacePath + prefixLength, ".surf.json");
+    } else {
+        if (digsLength + strlen(".surf.json") + 1 > sizeof(surfacePath)) {
+            logError("Post-frame surface sidecar path is too long for '%s'\n", digsPath);
+            SemanticSnapshot_free(snapshot);
+            return false;
+        }
+        memcpy(surfacePath, digsPath, digsLength);
+        strcpy(surfacePath + digsLength, ".surf.json");
+    }
+    saveStateMkdirs(surfacePath);
+    FILE* surfaceFile = fopen(surfacePath, "wb");
+    if (surfaceFile == nullptr) {
+        logError("Could not write post-frame surface sidecar '%s'\n", surfacePath);
+        SemanticSnapshot_free(snapshot);
+        return false;
+    }
+    VssnapSurf* surf = snapshot->surf;
+    fprintf(surfaceFile, "{\n  \"schema\": \"vssnap-surface-projection-v1\",\n  \"artifact\": \"surface\",\n");
+    fprintf(surfaceFile, "  \"generation\": %d,\n  \"frame\": %d,\n  \"application_surface_id\": %d,\n  \"slots\": [\n",
+        (int) generation, runner->frameCount, surf != nullptr ? surf->applicationSurfaceId : -1);
+    uint32_t slotCount = surf != nullptr ? surf->slotCount : 0;
+    for (uint32_t slot = 0; slot < slotCount; slot++) {
+        VssnapSurfSlot* entry = &surf->slots[slot];
+        fprintf(surfaceFile,
+            "    {\"slot\": %u, \"surface_id\": %u, \"width\": %u, \"height\": %u, \"present\": %s, \"tombstone\": %s}%s\n",
+            slot, entry->surfaceId, entry->width, entry->height,
+            entry->present ? "true" : "false", entry->present ? "false" : "true",
+            slot + 1 == slotCount ? "" : ",");
+    }
+    fprintf(surfaceFile, "  ]\n}\n");
+    fclose(surfaceFile);
+    SemanticSnapshot_free(snapshot);
+    return true;
+}
+
+static void saveStateWritePostFrameArtifacts(Runner* runner, const CommandLineArgs* args, int32_t generation) {
+    FrameSetEntry* postFramesProbe = (FrameSetEntry*) (void*) args->dumpPostFrameJsonFrames;
+    if (!hmget(postFramesProbe, runner->frameCount)) return;
+
+    bool hasStatePath = args->dumpPostFrameJsonFilePattern != nullptr;
+    char statePath[512];
+    if (hasStatePath && !saveStateFormatPostFramePath(statePath, sizeof(statePath), args->dumpPostFrameJsonFilePattern, generation, runner->frameCount)) {
+        logError("Post-frame state path is too long for pattern '%s'\n", args->dumpPostFrameJsonFilePattern);
+        exit(1);
+    }
+    char* json = Runner_dumpStateJson(runner);
+    if (json == nullptr) {
+        logError("Post-frame state dump failed at frame %d\n", runner->frameCount);
+        exit(1);
+    }
+    if (hasStatePath) {
+        saveStateMkdirs(statePath);
+        FILE* stateFile = fopen(statePath, "wb");
+        if (stateFile == nullptr || fwrite(json, 1, strlen(json), stateFile) != strlen(json)) {
+            logError("Could not write post-frame state dump '%s'\n", statePath);
+            if (stateFile != nullptr) fclose(stateFile);
+            free(json);
+            exit(1);
+        }
+        fputc('\n', stateFile);
+        fclose(stateFile);
+    } else {
+        logInfo("%s\n", json);
+    }
+    free(json);
+
+    if (args->dumpPostFrameDigsFilePattern != nullptr) {
+        char digsPath[512];
+        if (!saveStateFormatPostFramePath(digsPath, sizeof(digsPath), args->dumpPostFrameDigsFilePattern, generation, runner->frameCount)) {
+            logError("Post-frame DIGS path is too long for pattern '%s'\n", args->dumpPostFrameDigsFilePattern);
+            exit(1);
+        }
+        if (!saveStateWriteDigsAndSurfaceArtifacts(runner, args, generation, digsPath)) exit(1);
+    }
+    logInfo("Post-frame artifacts written at frame %d (generation %d)\n", runner->frameCount, (int) generation);
+}
+
 // ====[ v2 semantic restore input neutralization ]====
 // A semantic restore materializes the snapshot's serialized input surface
 // wholesale, including keys/buttons the snapshot reports as held. The host
@@ -1488,6 +1641,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         // continuation oracle keeps time virtualized.
         saveStateGeneration++;
         saveStateWriteDumpJsonArtifact(runner, args, saveStateGeneration);
+        saveStateWritePostFrameArtifacts(runner, args, saveStateGeneration);
         if (globalTimeRecording == nullptr || !globalTimeRecording->deterministicContinuation) {
             Runner_releaseVirtualTimeFrame(runner);
         }
@@ -2192,6 +2346,7 @@ int loop(CommandLineArgs args, const char *argv0) {
 
     bool platformInitialized = false;
     int32_t inputFrameCount = 0;
+    bool semanticColdStartPending = args.restoreSemanticSnapshotPath != nullptr;
 #if ENABLE_P1B_SPIKES
     bool spikeBuiltinInventoryCompleted = false;
 #endif
@@ -2845,10 +3000,81 @@ int loop(CommandLineArgs args, const char *argv0) {
         // Initialize the first room and fire Game Start / Room Start events.
         // Time playback must own the environment before global init scripts and
         // Game/Room Start execute: obj_game creates and randomizes during this
-        // phase, outside stepped frame zero.
-        TimeRecording_prepareInit(globalTimeRecording, runner);
-        Runner_initFirstRoom(runner);
-        TimeRecording_finishInit(globalTimeRecording, runner);
+        // phase, outside stepped frame zero. A semantic cold start installs the
+        // already-initialized checkpoint world instead: no Create events and no
+        // init-time capture/apply sequence rerun. The checkpoint's own recording
+        // artifacts are then reloaded through the explicit seed flags, including
+        // their init TimeFrame and boot RNG provenance.
+        if (semanticColdStartPending) {
+            semanticColdStartPending = false;
+            SemanticSnapshot* coldSnapshot = vssnap_read_semantic(args.restoreSemanticSnapshotPath, runner->dataWin);
+            if (coldSnapshot == nullptr) {
+                logError("Semantic cold start decode failed for '%s': %s\n",
+                    args.restoreSemanticSnapshotPath, capture_semantic_last_error());
+                exit(1);
+            }
+            InstallPlan coldInstallPlan = {0};
+            coldInstallPlan.installSurfaces = install_surfaces_meta;
+            CaptureInstancesError prepareError = {0};
+            struct PreparedSemanticSnapshot* coldPrepared = Runner_prepareSemanticInstall(
+                runner, coldSnapshot, &coldInstallPlan, &prepareError);
+            if (coldPrepared == nullptr) {
+                logError("Semantic cold start prevalidate/prepare failed: %s\n", prepareError.message);
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
+            Runner_teardownSemanticWorld(runner, nullptr);
+            InstallResult coldInstallResult = Runner_commitSemanticInstall(runner, coldPrepared, &coldInstallPlan);
+            if (coldInstallResult.code != INSTALL_RESULT_OK) {
+                logError("Semantic cold start install commit failed: %s\n", coldInstallResult.message);
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
+            bool oracleContinuation = globalTimeRecording != nullptr && globalTimeRecording->deterministicContinuation;
+            if (globalInputRecording == nullptr || !globalInputRecording->isRecording ||
+                globalTimeRecording == nullptr || !globalTimeRecording->isRecording) {
+                logError("Semantic cold start requires live --record-inputs and --time-log recorders for the continuation\n");
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
+            if (!InputRecording_reloadFromCheckpoint(globalInputRecording,
+                    args.semanticSeedInputRecordingPath, globalInputRecording->recordFilePath,
+                    runner->frameCount, oracleContinuation)) {
+                logError("Semantic cold start input recording seed reload failed\n");
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
+            if (!TimeRecording_reloadFromCheckpoint(globalTimeRecording,
+                    args.semanticSeedTimeLogPath, globalTimeRecording->recordFilePath,
+                    runner->frameCount, oracleContinuation)) {
+                logError("Semantic cold start time recording seed reload failed\n");
+                SemanticSnapshot_free(coldSnapshot);
+                exit(1);
+            }
+            if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording->playbackFrames != nullptr &&
+                globalTimeRecording->playbackFrameCount >= runner->frameCount) {
+                const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
+                arrfree(runner->virtualAudioPositions);
+                runner->virtualAudioPositions = nullptr;
+                repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
+                    arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+                }
+                runner->virtualAudioPositionsActive = true;
+            }
+            runner->timeEventRecordingEnabled = globalTimeRecording->isRecording;
+            Runner_clearObservedRandomizeSeeds(runner);
+            semanticArmInputNeutralization(coldSnapshot->inpt);
+            inputFrameCount = runner->frameCount;
+            SemanticInstall_rebaseVirtualTimeRelease(runner, nowRealtimeNanos(), nowNanos());
+            if (!oracleContinuation) Runner_releaseVirtualTimeFrame(runner);
+            logInfo("Semantic cold start installed frame %d from %s; input recording resumes at frame %d\n",
+                runner->frameCount, args.restoreSemanticSnapshotPath, inputFrameCount);
+            SemanticSnapshot_free(coldSnapshot);
+        } else {
+            TimeRecording_prepareInit(globalTimeRecording, runner);
+            Runner_initFirstRoom(runner);
+            TimeRecording_finishInit(globalTimeRecording, runner);
+        }
 
         // Main loop
         const bool legacyDebugKeysEnabled = runner->debugMode || args.testLegacyDebugKeys;
@@ -2893,8 +3119,10 @@ int loop(CommandLineArgs args, const char *argv0) {
         // handoff: playback-boundary, handback, and hotkey ops plus every
         // test-control op sharing one boundary all fire in pinned precedence
         // order instead of overwriting each other in one scalar slot.
-        opQueue = (SaveStatePendingOp*) safeMalloc(sizeof(SaveStatePendingOp) * (size_t) (3 + (testControlRequestCount > 0 ? testControlRequestCount : 1)));
+        opQueue = (SaveStatePendingOp*) safeMalloc(sizeof(SaveStatePendingOp) * (size_t) (4 + (testControlRequestCount > 0 ? testControlRequestCount : 1)));
         bool captureSemanticFired = false;
+        int64_t autosaveSteppedMicros = 0;
+        int32_t autosaveLastRoomIndex = runner->currentRoomIndex;
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
                 // GameMaker fires the "End of Game" event (Other_3) when the game ends,
@@ -3552,6 +3780,23 @@ int loop(CommandLineArgs args, const char *argv0) {
 #if ENABLE_P1B_SPIKES
             spikeCliWriteDonorSliceAtPostFrameBoundary(runner, vm, &args, &spikeGraphDumpCompleted);
 #endif
+            saveStateWritePostFrameArtifacts(runner, &args, saveStateGeneration);
+            bool automaticAutosavePending = false;
+            if (args.testEnableAutosaveTrigger && shouldStep && !restoreFastForwardActive) {
+                if (runner->deltaTime > 0) autosaveSteppedMicros += runner->deltaTime;
+                if (runner->currentRoomIndex != autosaveLastRoomIndex) {
+                    automaticAutosavePending = true;
+                    autosaveLastRoomIndex = runner->currentRoomIndex;
+                    autosaveSteppedMicros = 0;
+                    logInfo("SaveState: automatic autosave trigger fired on room transition to %d at frame %d\n",
+                        runner->currentRoomIndex, runner->frameCount);
+                } else if (autosaveSteppedMicros >= 60000000LL) {
+                    automaticAutosavePending = true;
+                    autosaveSteppedMicros = 0;
+                    logInfo("SaveState: automatic autosave trigger fired after 60 seconds of stepped play at frame %d\n",
+                        runner->frameCount);
+                }
+            }
             if (args.captureSemanticPath != nullptr && runner->frameCount == args.captureSemanticFrame
                 && !captureSemanticFired) {
                 CaptureInstancesError captureError = {0};
@@ -3605,6 +3850,12 @@ int loop(CommandLineArgs args, const char *argv0) {
             if (hotkeyOperation != SAVE_STATE_OPERATION_NONE) {
                 opQueue[opQueueCount].operation = hotkeyOperation;
                 opQueue[opQueueCount].slot[0] = '\0';
+                opQueue[opQueueCount].testControlIndex = -1;
+                opQueueCount++;
+            }
+            if (automaticAutosavePending) {
+                opQueue[opQueueCount].operation = SAVE_STATE_OPERATION_AUTOSAVE;
+                snprintf(opQueue[opQueueCount].slot, sizeof(opQueue[opQueueCount].slot), "autosave");
                 opQueue[opQueueCount].testControlIndex = -1;
                 opQueueCount++;
             }
@@ -3696,6 +3947,8 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // deliberately NOT cleared here - the truncation pass
                     // below is the only consumed[] mutation a commit performs.
                     inputFrameCount = runner->frameCount;
+                    autosaveSteppedMicros = 0;
+                    autosaveLastRoomIndex = runner->currentRoomIndex;
                     // The semantic commit is also a live-control handback:
                     // mark the recording frame the continuation resumes at so
                     // the post-handback input probe can inject physical input
