@@ -670,6 +670,42 @@ int main(void) {
     }
     if (continuationVerify != nullptr) InputRecording_free(continuationVerify);
 
+    // Second rewind at the checkpoint's full length over the played-on
+    // branch, in the same live object: the buffer now holds [checkpoint
+    // 0..49][continuation 50..59]. Reloading at N=100 must install checkpoint
+    // frames 0..99 wholesale; a truncation regression would strand the buffer
+    // at 60 frames, and a splice regression would keep the 5000-series
+    // continuation lineage at frames 50..59 instead of checkpoint frames.
+    CHECK_TRUE(InputRecording_reloadFromCheckpoint(liveRecording, reloadCheckpointPath, reloadLivePath, 100, false),
+        "second interactive reload at the full checkpoint length succeeds");
+    CHECK_TRUE(arrlen(liveRecording->recordedFrames) == 100,
+        "second reload installs exactly the full 0..99 checkpoint prefix");
+    if (arrlen(liveRecording->recordedFrames) == 100) {
+        bool fullPrefixOk = true;
+        for (int i = 0; i < 100; i++) {
+            if (liveRecording->recordedFrames[i].mouseScreenX != 1000.0 + i) fullPrefixOk = false;
+        }
+        CHECK_TRUE(fullPrefixOk, "second reload replaces played-on continuation frames with checkpoint lineage");
+    }
+    for (int i = 0; i < 5; i++) {
+        reloadLive.mouse->screenX = 7000.0 + i;
+        InputRecording_captureFrame(liveRecording, &reloadLive);
+    }
+    CHECK_TRUE(arrlen(liveRecording->recordedFrames) == 105, "live capture appends after the full checkpoint prefix");
+    CHECK_TRUE(InputRecording_save(liveRecording), "second-reload continuation saves densely");
+    InputRecording* secondVerify = InputRecording_tryCreatePlayer(reloadLivePath, nullptr);
+    CHECK_TRUE(secondVerify != nullptr && secondVerify->playbackFrameCount == 105,
+        "second-reload saved log parses at exactly 105 dense frames");
+    if (secondVerify != nullptr && secondVerify->playbackFrameCount == 105) {
+        bool secondDense = true;
+        for (int i = 0; i < 105; i++) {
+            double expected = i < 100 ? 1000.0 + i : 7000.0 + (i - 100);
+            if (secondVerify->playbackFrames[i].mouseScreenX != expected) secondDense = false;
+        }
+        CHECK_TRUE(secondDense, "second-reload saved log is full checkpoint prefix then live frames with no splice");
+    }
+    if (secondVerify != nullptr) InputRecording_free(secondVerify);
+
     // The loop's just-ended detector (wasEnded -> apply -> justEnded) can
     // never fire after an interactive reload because playback is disengaged.
     Runner interactiveDest;
