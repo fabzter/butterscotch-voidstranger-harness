@@ -728,6 +728,28 @@ static bool write_semantic_variant_artifact(const char* path, const SemanticSnap
     return ok && commitError == VSSNAP_OK;
 }
 
+static bool write_semantic_grph_before_surf_artifact(const char* path, const SemanticSnapshot* snapshot,
+                                                     uint64_t featureFlags) {
+    VssnapMeta meta = snapshot->meta;
+    meta.semanticFeatureFlags = featureFlags;
+    VssnapWriter* writer = vssnap_writer_create(path, &meta);
+    if (writer == nullptr) return false;
+    bool ok = add_variant_chunk(writer, "INST", snapshot->instBytes, snapshot->instLen) &&
+        add_variant_chunk(writer, "DSCR", snapshot->dscrBytes, snapshot->dscrLen) &&
+        add_variant_chunk(writer, "FILE", snapshot->fileBytes, snapshot->fileLen) &&
+        add_variant_chunk(writer, "TIME", snapshot->timeBytes, snapshot->timeLen) &&
+        add_variant_chunk(writer, "INPT", snapshot->inptBytes, snapshot->inptLen) &&
+        add_variant_chunk(writer, "ROOM", snapshot->roomBytes, snapshot->roomLen) &&
+        add_variant_chunk(writer, "VSPC", snapshot->vspcBytes, snapshot->vspcLen) &&
+        add_variant_chunk(writer, "DIGS", snapshot->digsBytes, snapshot->digsLen) &&
+        add_variant_chunk(writer, "GRPH", snapshot->grphBytes, snapshot->grphLen) &&
+        add_variant_chunk(writer, "SURF", snapshot->surfBytes, snapshot->surfLen);
+    VssnapError commitError = VSSNAP_OK;
+    if (ok) commitError = vssnap_writer_commit(writer);
+    vssnap_writer_free(writer);
+    return ok && commitError == VSSNAP_OK;
+}
+
 static bool expect_semantic_read_reject(const char* path, const DataWin* donor, const char* needle) {
     SemanticSnapshot* decoded = vssnap_read_semantic(path, donor);
     if (decoded != nullptr) SemanticSnapshot_free(decoded);
@@ -930,10 +952,12 @@ static bool test_surf_artifact_coherence(void) {
     char clearWithSurfPath[4096];
     char setWithoutSurfPath[4096];
     char elevenWithoutSurfPath[4096];
+    char grphBeforeSurfPath[4096];
     snprintf(mismatchPath, sizeof(mismatchPath), "%s/mismatch.vssnap", dir);
     snprintf(clearWithSurfPath, sizeof(clearWithSurfPath), "%s/clear-with-surf.vssnap", dir);
     snprintf(setWithoutSurfPath, sizeof(setWithoutSurfPath), "%s/set-without-surf.vssnap", dir);
     snprintf(elevenWithoutSurfPath, sizeof(elevenWithoutSurfPath), "%s/eleven-without-surf.vssnap", dir);
+    snprintf(grphBeforeSurfPath, sizeof(grphBeforeSurfPath), "%s/grph-before-surf.vssnap", dir);
 
     CHECK(write_semantic_variant_artifact(mismatchPath, snapshot, surfFlags, true, true, false),
         "failed to write SURF applicationSurfaceId mismatch artifact");
@@ -955,11 +979,17 @@ static bool test_surf_artifact_coherence(void) {
     CHECK(expect_semantic_read_reject(elevenWithoutSurfPath, &fixture.dw, "SURF"),
         "eleven-chunk artifact without SURF was not rejected");
 
+    CHECK(write_semantic_grph_before_surf_artifact(grphBeforeSurfPath, snapshot, surfFlags),
+        "failed to write GRPH-before-SURF artifact");
+    CHECK(expect_semantic_read_reject(grphBeforeSurfPath, &fixture.dw, "GRPH is not physically final"),
+        "GRPH-before-SURF artifact was not rejected");
+
     SemanticSnapshot_free(snapshot);
     unlink(mismatchPath);
     unlink(clearWithSurfPath);
     unlink(setWithoutSurfPath);
     unlink(elevenWithoutSurfPath);
+    unlink(grphBeforeSurfPath);
     rmdir(dir);
     fixture_free(&fixture);
     return true;

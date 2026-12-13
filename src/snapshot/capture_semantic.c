@@ -718,6 +718,14 @@ SemanticSnapshot* vssnap_read_semantic(const char* path, const DataWin* donor) {
         vssnap_reader_close(reader);
         return nullptr;
     }
+    VssnapChunkInfo finalInfo;
+    if (!vssnap_reader_chunk_info_at(reader, chunkCount - 1, &finalInfo) ||
+        memcmp(finalInfo.fourcc, "GRPH", 4) != 0) {
+        semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+            "semantic VSSNAP physical order violation: GRPH is not physically final");
+        vssnap_reader_close(reader);
+        return nullptr;
+    }
 
     SemanticSnapshot* snapshot = (SemanticSnapshot*) calloc(1, sizeof(SemanticSnapshot));
     if (snapshot == nullptr) {
