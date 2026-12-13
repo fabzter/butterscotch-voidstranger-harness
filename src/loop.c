@@ -3045,10 +3045,6 @@ int loop(CommandLineArgs args, const char *argv0) {
                 if (restoreFastForwardActive && restorePlaybackExhausted()) {
                     if (!restoreCompleteHandback(runner, &args, &lastFrameStartTime,
                             handbackAudioPositions, (size_t) arrlen(handbackAudioPositions))) exit(1);
-                    // Restore frame-number continuity: the control plane's
-                    // input frame count is the runner frame count from the
-                    // handback boundary forward.
-                    inputFrameCount = runner->frameCount;
 
                     // restoreCompleteHandback performs the first unshielded live
                     // platform pump. F9-F11 arriving in that pump are save-state
@@ -3700,6 +3696,11 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // deliberately NOT cleared here - the truncation pass
                     // below is the only consumed[] mutation a commit performs.
                     inputFrameCount = runner->frameCount;
+                    // The semantic commit is also a live-control handback:
+                    // mark the recording frame the continuation resumes at so
+                    // the post-handback input probe can inject physical input
+                    // events relative to it exactly like the v1 handback lane.
+                    restoreHandbackRecordingFrame = inputFrameCount;
                     // Pause bookkeeping resyncs against the restored world as
                     // a fresh edge baseline: a paused restored continuation
                     // renders its pause overlay once on the first post-commit
