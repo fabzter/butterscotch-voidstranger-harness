@@ -20,6 +20,9 @@
 #include <sys/stat.h>
 
 #ifndef _WIN32
+#include <dirent.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -1152,6 +1155,16 @@ static bool test_firmlink_vnode_identity(void) {
   CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
         "firmlink-spelled disjoint roots wrongly refused");
   OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // Fixture cleanup: the fixture lives in the genuinely shared /Users/Shared
+  // scratch, so repeated runs must not accumulate litter there. The fixture
+  // only ever holds these empty directories.
+  char cleanupPath[4096];
+  snprintf(cleanupPath, sizeof(cleanupPath), "%s/bundle", root);
+  rmdir(cleanupPath);
+  snprintf(cleanupPath, sizeof(cleanupPath), "%s/saveroot", root);
+  rmdir(cleanupPath);
+  rmdir(root);
 #endif
 
   return true;
@@ -1253,6 +1266,292 @@ static bool test_binary_readwrite_copy_on_write(void) {
 }
 
 
+
+#ifndef _WIN32
+// R7-F0 (rereview6): POSIX hardlinks alias one inode under several pathnames,
+// so disjoint roots do not imply disjoint file objects. A save file
+// hardlinked to a bundle file is the same mutable vnode, and every mutable
+// write surface must copy-break the alias before mutation: the write
+// succeeds, the save file becomes an independent inode, and the bundle bytes
+// stay pristine. Probes the truncating surfaces (writeFileText, binaryOpen
+// WRITE), the in-place surface (binaryOpen READWRITE on an existing save
+// copy) and binaryRewrite through a read handle, plus the over-refusal
+// control: ordinary single-link save files must keep being written in place
+// (same inode, no spurious copy).
+static bool test_hardlink_copy_break(void) {
+  char dirTemplate[] = "/tmp/overlay-hardlink-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "hardlink fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+  join(path, sizeof(path), root, "bundle");
+  CHECK(make_dir(path), "hardlink bundle mkdir failed");
+  join(path, sizeof(path), root, "save");
+  CHECK(make_dir(path), "hardlink save mkdir failed");
+  join(file, sizeof(file), root, "bundle/inc.txt");
+  CHECK(write_file(file, "bundle-original"), "seed hardlink include failed");
+  join(file, sizeof(file), root, "bundle/inc2.txt");
+  CHECK(write_file(file, "second-include"), "seed inc2 failed");
+
+  char bundleInc[4096];
+  char saveInc[4096];
+  join(bundleInc, sizeof(bundleInc), root, "bundle/inc.txt");
+  join(saveInc, sizeof(saveInc), root, "save/inc.txt");
+  CHECK(link(bundleInc, saveInc) == 0, "hardlink fixture link() failed");
+
+  OverlayFileSystem *overlay = OverlayFileSystem_create(
+      (join(path, sizeof(path), root, "bundle"), path),
+      (join(file, sizeof(file), root, "save"), file));
+  char *includes[] = {"inc.txt", "inc2.txt"};
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 2),
+        "hardlink fixture configuration refused");
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  struct stat bundleBefore;
+  struct stat saveBefore;
+  CHECK(stat(bundleInc, &bundleBefore) == 0 && stat(saveInc, &saveBefore) == 0,
+        "hardlink fixture stat failed");
+  CHECK(bundleBefore.st_ino == saveBefore.st_ino &&
+            bundleBefore.st_dev == saveBefore.st_dev,
+        "hardlink fixture precondition: not the same vnode");
+  CHECK(saveBefore.st_nlink == 2, "hardlink fixture precondition: nlink != 2");
+
+  // Surface 1: writeFileText (truncating write).
+  CHECK(vt->writeFileText(fs, "inc.txt", "save-mutation"),
+        "hardlink: writeFileText through save alias failed");
+  FILE *probe = fopen(bundleInc, "rb");
+  CHECK(probe != NULL, "hardlink: bundle file missing");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "bundle-original") == 0,
+          "hardlink: bundle content mutated through writeFileText "
+          "(rereview6 hole)");
+  }
+  probe = fopen(saveInc, "rb");
+  CHECK(probe != NULL, "hardlink: save copy missing after write");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "save-mutation") == 0,
+          "hardlink: write did not land in the save copy");
+  }
+  struct stat bundleAfter;
+  struct stat saveAfter;
+  CHECK(stat(bundleInc, &bundleAfter) == 0 && stat(saveInc, &saveAfter) == 0,
+        "hardlink: post-write stat failed");
+  CHECK(bundleAfter.st_ino == bundleBefore.st_ino,
+        "hardlink: bundle inode itself was replaced (unexpected)");
+  CHECK(saveAfter.st_ino != bundleBefore.st_ino,
+        "hardlink: save alias was not copy-broken to an independent inode");
+
+  // Surface 2: binaryOpen READWRITE on an existing save-resident hardlink
+  // (the reviewer's exact repro path).
+  remove(saveInc);
+  CHECK(link(bundleInc, saveInc) == 0, "hardlink relink for READWRITE failed");
+  void *handle = vt->binaryOpen(fs, "inc.txt", GML_FILE_BIN_READWRITE);
+  CHECK(handle != NULL, "hardlink: READWRITE open through save alias failed");
+  if (handle != NULL) {
+    CHECK(vt->binaryWrite(fs, handle, "XY", 2) == 2,
+          "hardlink: binaryWrite failed");
+    vt->binaryClose(fs, handle);
+  }
+  probe = fopen(bundleInc, "rb");
+  CHECK(probe != NULL, "hardlink: bundle file missing after READWRITE");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "bundle-original") == 0,
+          "hardlink: bundle content mutated through binary READWRITE "
+          "(rereview6 hole)");
+  }
+  CHECK(stat(saveInc, &saveAfter) == 0 &&
+            saveAfter.st_ino != bundleBefore.st_ino,
+        "hardlink: READWRITE did not copy-break the save alias");
+
+  // Surface 3: binaryOpen WRITE (truncating).
+  remove(saveInc);
+  CHECK(link(bundleInc, saveInc) == 0, "hardlink relink for WRITE failed");
+  handle = vt->binaryOpen(fs, "inc.txt", GML_FILE_BIN_WRITE);
+  CHECK(handle != NULL, "hardlink: WRITE open through save alias failed");
+  if (handle != NULL) {
+    vt->binaryWrite(fs, handle, "zz", 2);
+    vt->binaryClose(fs, handle);
+  }
+  probe = fopen(bundleInc, "rb");
+  CHECK(probe != NULL, "hardlink: bundle file missing after WRITE");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "bundle-original") == 0,
+          "hardlink: bundle content mutated through binary WRITE "
+          "(rereview6 hole)");
+  }
+
+  // Surface 4: binaryRewrite on a READ handle whose backing is the bundle
+  // copy itself (no save copy exists for inc2.txt): truncation is a
+  // mutation, so it must create an empty save-area file and leave the
+  // bundle byte-identical - never open the bundle path "wb+".
+  char bundleInc2[4096];
+  char saveInc2[4096];
+  join(bundleInc2, sizeof(bundleInc2), root, "bundle/inc2.txt");
+  join(saveInc2, sizeof(saveInc2), root, "save/inc2.txt");
+  handle = vt->binaryOpen(fs, "inc2.txt", GML_FILE_BIN_READ);
+  CHECK(handle != NULL, "hardlink: READ open of inc2 failed");
+  if (handle != NULL) {
+    vt->binaryRewrite(fs, handle);
+    vt->binaryWrite(fs, handle, "rw", 2);
+    vt->binaryClose(fs, handle);
+  }
+  probe = fopen(bundleInc2, "rb");
+  CHECK(probe != NULL, "hardlink: inc2 bundle file missing after rewrite");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "second-include") == 0,
+          "hardlink: bundle content truncated by rewrite through read handle");
+  }
+  probe = fopen(saveInc2, "rb");
+  CHECK(probe != NULL,
+        "hardlink: rewrite did not land in the save area at all");
+  if (probe != NULL) {
+    char buf[8] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "rw") == 0,
+          "hardlink: rewrite+write content wrong in save area");
+  }
+
+  // Over-refusal control: an ordinary single-link save file must be written
+  // in place - same inode, no spurious copy.
+  char savePlain[4096];
+  join(savePlain, sizeof(savePlain), root, "save/plain.txt");
+  CHECK(write_file(savePlain, "first"), "seed plain save file failed");
+  struct stat plainBefore;
+  CHECK(stat(savePlain, &plainBefore) == 0, "plain stat failed");
+  CHECK(vt->writeFileText(fs, "plain.txt", "second"),
+        "hardlink: ordinary writeFileText failed");
+  struct stat plainAfter;
+  CHECK(stat(savePlain, &plainAfter) == 0, "plain post-stat failed");
+  CHECK(plainAfter.st_ino == plainBefore.st_ino,
+        "hardlink: ordinary single-link save file was unnecessarily copied");
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+  return true;
+}
+
+// R7-F1 (rereview6): the copy-on-write shadow install must be atomic. A
+// failed copy - here forced by a process file-size limit mid-copy - must
+// leave NO file at the save path and no temporary residue, because
+// save-first precedence treats mere existence as authoritative and a
+// truncated shadow would silently become the readable content. Subsequent
+// reads must still observe the bundle bytes.
+static bool test_cow_atomic_install(void) {
+  char dirTemplate[] = "/tmp/overlay-cowatomic-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "cowatomic fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+  join(path, sizeof(path), root, "bundle");
+  CHECK(make_dir(path), "cowatomic bundle mkdir failed");
+  join(path, sizeof(path), root, "save");
+  CHECK(make_dir(path), "cowatomic save mkdir failed");
+
+  // 16 KiB include, larger than the 4096-byte write limit below.
+  char big[16385];
+  memset(big, 'A', 16384);
+  big[16384] = '\0';
+  join(file, sizeof(file), root, "bundle/inc.txt");
+  CHECK(write_file(file, big), "cowatomic seed include failed");
+
+  OverlayFileSystem *overlay = OverlayFileSystem_create(
+      (join(path, sizeof(path), root, "bundle"), path),
+      (join(file, sizeof(file), root, "save"), file));
+  char *includes[] = {"inc.txt"};
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "cowatomic fixture configuration refused");
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  struct rlimit savedLimit;
+  CHECK(getrlimit(RLIMIT_FSIZE, &savedLimit) == 0, "getrlimit failed");
+  struct rlimit tight = savedLimit;
+  tight.rlim_cur = 4096;
+  signal(SIGXFSZ, SIG_IGN);
+  CHECK(setrlimit(RLIMIT_FSIZE, &tight) == 0, "setrlimit tight failed");
+  void *handle = vt->binaryOpen(fs, "inc.txt", GML_FILE_BIN_READWRITE);
+  struct rlimit restore = savedLimit;
+  setrlimit(RLIMIT_FSIZE, &restore);
+  CHECK(handle == NULL,
+        "cowatomic: faulted copy open should fail, got a handle");
+  if (handle != NULL)
+    vt->binaryClose(fs, handle);
+
+  // No authoritative truncated shadow: nothing at the save path at all.
+  char saveInc[4096];
+  join(saveInc, sizeof(saveInc), root, "save/inc.txt");
+  struct stat probe;
+  CHECK(stat(saveInc, &probe) != 0,
+        "cowatomic: failed copy left a truncated authoritative save file "
+        "(rereview6 hole)");
+
+  // No temporary residue either: the save directory must be empty.
+  char saveDir[4096];
+  join(saveDir, sizeof(saveDir), root, "save");
+  DIR *dir = opendir(saveDir);
+  CHECK(dir != NULL, "cowatomic: save dir unreadable");
+  int entries = 0;
+  if (dir != NULL) {
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+      if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+        entries++;
+    }
+    closedir(dir);
+  }
+  CHECK(entries == 0, "cowatomic: failed copy left temporary residue");
+
+  // Reads still observe the complete bundle bytes.
+  char *contents = vt->readFileText(fs, "inc.txt");
+  CHECK(contents != NULL && strlen(contents) == 16384,
+        "cowatomic: post-failure reads do not observe the bundle content");
+  free(contents);
+
+  // Control: with the limit lifted the shadow install succeeds completely.
+  handle = vt->binaryOpen(fs, "inc.txt", GML_FILE_BIN_READWRITE);
+  CHECK(handle != NULL, "cowatomic: unfaulted open failed");
+  if (handle != NULL) {
+    char initial[4] = {0};
+    CHECK(vt->binaryRead(fs, handle, initial, 3) == 3 &&
+              strcmp(initial, "AAA") == 0,
+          "cowatomic: shadow initial content wrong");
+    vt->binaryClose(fs, handle);
+  }
+  CHECK(stat(saveInc, &probe) == 0 && probe.st_size == 16384,
+        "cowatomic: successful copy did not install the complete shadow");
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+  return true;
+}
+#endif // _WIN32
+
+#ifdef _WIN32
+static bool test_hardlink_copy_break(void) { return true; }
+static bool test_cow_atomic_install(void) { return true; }
+#endif
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -1267,6 +1566,8 @@ int main(void) {
   ok = test_overlap_root_validation() && ok;
   ok = test_firmlink_vnode_identity() && ok;
   ok = test_binary_readwrite_copy_on_write() && ok;
+  ok = test_hardlink_copy_break() && ok;
+  ok = test_cow_atomic_install() && ok;
 
   if (!ok)
     return 1;

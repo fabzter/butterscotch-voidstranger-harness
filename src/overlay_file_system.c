@@ -10,6 +10,7 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #include <windows.h>
 #define overlayMkdir(path) _mkdir(path)
 #define overlayRmdir(path) _rmdir(path)
@@ -473,6 +474,128 @@ static void ensureParentDir(const char *fullPath) {
   overlayMkdir(buf);
 }
 
+// Stream-copy srcPath's bytes to a temporary sibling of dstPath and
+// atomically rename the result over dstPath. Observers never see a partially
+// copied file at the destination: a failed copy (write error, read error,
+// close error, process kill) leaves either the previous destination or no
+// destination at all, never a truncated one, and the partial temporary is
+// unlinked on every failure path. This atomicity is load-bearing because
+// save-first precedence treats the mere existence of a save copy as
+// authoritative: a truncated shadow left behind by a failed copy would
+// silently become the readable content. srcPath may equal dstPath (the
+// hardlink copy-break below copies a file over its own directory entry):
+// the source bytes are fully streamed into the sibling before the rename
+// replaces the entry.
+static bool copyFileBytesAtomic(const char *srcPath, const char *dstPath) {
+  struct stat srcStat;
+  if (stat(srcPath, &srcStat) != 0)
+    return false;
+
+  size_t dstLen = strlen(dstPath);
+  char *tempPath = (char *)safeMalloc(dstLen + 32);
+  memcpy(tempPath, dstPath, dstLen);
+  memcpy(tempPath + dstLen, ".cowtmp.XXXXXX", 15);
+
+  FILE *in = fopen(srcPath, "rb");
+  if (in == nullptr) {
+    free(tempPath);
+    return false;
+  }
+
+  FILE *out = nullptr;
+#ifdef _WIN32
+  // Best-effort fallback: no mkstemp/fchmod on Windows. _mktemp does not
+  // create the file, so the fopen below is the creation point.
+  if (_mktemp(tempPath) != nullptr)
+    out = fopen(tempPath, "wb");
+#else
+  int tempFd = mkstemp(tempPath);
+  if (tempFd >= 0) {
+    // The shadow must stay owner-writable (it is opened r+b and mutated in
+    // place) even when the source was read-only; other bits follow the source.
+    fchmod(tempFd, (srcStat.st_mode & 0777) | 0600);
+    out = fdopen(tempFd, "wb");
+    if (out == nullptr)
+      close(tempFd);
+  }
+#endif
+  if (out == nullptr) {
+    fclose(in);
+    remove(tempPath);
+    free(tempPath);
+    return false;
+  }
+
+  char buffer[8192];
+  bool ok = true;
+  while (true) {
+    size_t n = fread(buffer, 1, sizeof(buffer), in);
+    if (n > 0 && fwrite(buffer, 1, n, out) != n) {
+      ok = false;
+      break;
+    }
+    if (n < sizeof(buffer)) {
+      if (ferror(in))
+        ok = false;
+      break;
+    }
+  }
+  if (fclose(out) != 0)
+    ok = false;
+  fclose(in);
+  if (!ok) {
+    remove(tempPath);
+    free(tempPath);
+    return false;
+  }
+
+#ifdef _WIN32
+  bool renamed = MoveFileExA(tempPath, dstPath, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+  // rename(2) within one directory is atomic, so observers only ever see the
+  // complete copy or the prior state.
+  bool renamed = rename(tempPath, dstPath) == 0;
+#endif
+  if (!renamed) {
+    remove(tempPath);
+    free(tempPath);
+    return false;
+  }
+  free(tempPath);
+  return true;
+}
+
+// POSIX hardlinks alias one inode under several pathnames, so root
+// disjointness does NOT imply file-object disjointness: a save-area file
+// hardlinked to a bundle file is the same mutable vnode, and any in-place
+// mutation through the save alias - a truncating "wb" open just as much as
+// an "r+b" write - rewrites bundle-visible content. Before any mutable
+// surface touches a save file in place, a multi-linked file is therefore
+// copy-broken: atomically replaced by an independent inode holding the same
+// bytes, so the write succeeds while physical isolation is preserved. The
+// check is deliberately conservative (st_nlink > 1 rather than proving
+// sharing with bundle content, which has no distinguishable target text)
+// because hardlink aliasing is as illegitimate inside the save area as the
+// symlink aliasing the resolver already refuses. Returns true when the path
+// is safe to mutate in place: absent (creation always makes a fresh inode),
+// single-linked, or successfully broken; false - a loud write refusal -
+// when the break itself fails.
+static bool breakHardlinkAlias(const char *path) {
+  struct stat probe;
+  if (stat(path, &probe) != 0)
+    return true;
+  if (!S_ISREG(probe.st_mode) || probe.st_nlink <= 1)
+    return true;
+  if (copyFileBytesAtomic(path, path))
+    return true;
+  logWarn("save-area write refused: '%s' is hardlinked (st_nlink=%ld) and "
+          "copy-breaking it failed; mutating it in place could rewrite "
+          "content shared outside the save area\n",
+          path, (long)probe.st_nlink);
+  return false;
+}
+
+
 // ===[ Vtable Implementations ]===
 
 // Resolves a path in the "working_directory" convention (That is, it uses the
@@ -589,6 +712,10 @@ static bool overlayWriteFileText(FileSystem *fs, const char *relativePath,
   if (fullPath == nullptr)
     return false;
   ensureParentDir(fullPath);
+  if (!breakHardlinkAlias(fullPath)) {
+    free(fullPath);
+    return false;
+  }
   FILE *f = fopen(fullPath, "wb");
   free(fullPath);
   if (f == nullptr)
@@ -653,6 +780,10 @@ static bool overlayWriteFileBinary(FileSystem *fs, const char *relativePath,
   if (fullPath == nullptr)
     return false;
   ensureParentDir(fullPath);
+  if (!breakHardlinkAlias(fullPath)) {
+    free(fullPath);
+    return false;
+  }
   FILE *f = fopen(fullPath, "wb");
   free(fullPath);
   if (f == nullptr)
@@ -664,53 +795,28 @@ static bool overlayWriteFileBinary(FileSystem *fs, const char *relativePath,
 }
 
 // ===[ Streaming Binary I/O ]===
-// Handle wraps the FILE* plus the resolved on-disk path
+// Handle wraps the FILE* plus the save-area write resolution for mutations
 
 typedef struct {
   FILE *fp;
-  char *fullPath; // already-resolved absolute path used at open time
+  // Save-area write resolution of the opened relative path, computed at open
+  // time for every mode. binaryRewrite truncates content, which is a
+  // mutation, so it must operate on this resolution and never on the path
+  // backing the open FILE*: for a read-mode handle that backing may be
+  // bundle-resident, and opening it "wb+" would destroy shipped content
+  // outright. nullptr when the write resolution itself is refused (the
+  // rewrite then becomes a loud no-op rather than a bundle mutation).
+  char *writePath;
 } OverlayBinaryHandle;
 
 static OverlayBinaryHandle *overlayBinaryHandleNew(FILE *fp,
-                                                   char *fullPathTaken) {
+                                                   char *writePathTaken) {
   OverlayBinaryHandle *h =
       (OverlayBinaryHandle *)safeMalloc(sizeof(OverlayBinaryHandle));
   h->fp = fp;
-  h->fullPath = fullPathTaken; // takes ownership
+  h->writePath = writePathTaken; // takes ownership
   return h;
 }
-
-// Stream-copy a file's bytes for copy-on-write shadowing. Returns true when
-// the destination holds the complete source content.
-static bool copyFileBytes(const char *srcPath, const char *dstPath) {
-  FILE *in = fopen(srcPath, "rb");
-  if (in == nullptr)
-    return false;
-  FILE *out = fopen(dstPath, "wb");
-  if (out == nullptr) {
-    fclose(in);
-    return false;
-  }
-  char buffer[8192];
-  bool ok = true;
-  while (true) {
-    size_t n = fread(buffer, 1, sizeof(buffer), in);
-    if (n > 0 && fwrite(buffer, 1, n, out) != n) {
-      ok = false;
-      break;
-    }
-    if (n < sizeof(buffer)) {
-      if (ferror(in))
-        ok = false;
-      break;
-    }
-  }
-  if (fclose(out) != 0)
-    ok = false;
-  fclose(in);
-  return ok;
-}
-
 
 static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
                                int32_t mode) {
@@ -720,23 +826,26 @@ static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
     if (path == nullptr)
       return nullptr;
     FILE *f = fopen(path, "rb");
-    if (f == nullptr) {
-      free(path);
+    free(path);
+    if (f == nullptr)
       return nullptr;
-    }
-    return overlayBinaryHandleNew(f, path);
+    return overlayBinaryHandleNew(f, resolveForWrite(ofs, relativePath));
   }
   if (mode == GML_FILE_BIN_WRITE) {
     char *path = resolveForWrite(ofs, relativePath);
     if (path == nullptr)
       return nullptr;
     ensureParentDir(path);
+    if (!breakHardlinkAlias(path)) {
+      free(path);
+      return nullptr;
+    }
     FILE *f = fopen(path, "wb");
     if (f == nullptr) {
       free(path);
       return nullptr;
     }
-    return overlayBinaryHandleNew(f, path);
+    return overlayBinaryHandleNew(f, path); // ownership moves to the handle
   }
   // GML_FILE_BIN_READWRITE: preserve existing contents, but NEVER mutate
   // bundle content. The GameMaker filesystem sandbox forbids writing back to
@@ -752,10 +861,16 @@ static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
   ensureParentDir(writePath);
   struct stat writeProbe;
   if (stat(writePath, &writeProbe) == 0) {
-    // A save-resident copy already exists: open it in place.
+    // A save-resident copy already exists: open it in place - after
+    // copy-breaking any hardlink alias, since in-place mutation of a shared
+    // inode would rewrite whatever other namespace links it.
+    if (!breakHardlinkAlias(writePath)) {
+      free(writePath);
+      return nullptr;
+    }
     FILE *f = fopen(writePath, "r+b");
     if (f != nullptr)
-      return overlayBinaryHandleNew(f, writePath);
+      return overlayBinaryHandleNew(f, writePath); // ownership moves
     free(writePath);
     return nullptr;
   }
@@ -764,7 +879,7 @@ static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
     // The content exists only outside the save area (a bundle copy in
     // either mode, or a declared include in hermetic mode): shadow it into
     // the save area before handing out a writable handle.
-    if (!copyFileBytes(readPath, writePath)) {
+    if (!copyFileBytesAtomic(readPath, writePath)) {
       free(readPath);
       free(writePath);
       return nullptr;
@@ -780,7 +895,7 @@ static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
     free(writePath);
     return nullptr;
   }
-  return overlayBinaryHandleNew(f, writePath);
+  return overlayBinaryHandleNew(f, writePath); // ownership moves
 }
 
 static void overlayBinaryClose(MAYBE_UNUSED FileSystem *fs, void *handle) {
@@ -789,40 +904,42 @@ static void overlayBinaryClose(MAYBE_UNUSED FileSystem *fs, void *handle) {
   OverlayBinaryHandle *h = (OverlayBinaryHandle *)handle;
   if (h->fp != nullptr)
     fclose(h->fp);
-  free(h->fullPath);
+  free(h->writePath);
   free(h);
 }
 
 static int32_t overlayBinaryRead(MAYBE_UNUSED FileSystem *fs, void *handle,
                                  void *dst, int32_t n) {
-  if (handle == nullptr || 0 >= n)
+  if (handle == nullptr || 0 >= n ||
+      ((OverlayBinaryHandle *)handle)->fp == nullptr)
     return 0;
   return (int32_t)fread(dst, 1, (size_t)n, ((OverlayBinaryHandle *)handle)->fp);
 }
 
 static int32_t overlayBinaryWrite(MAYBE_UNUSED FileSystem *fs, void *handle,
                                   const void *src, int32_t n) {
-  if (handle == nullptr || 0 >= n)
+  if (handle == nullptr || 0 >= n ||
+      ((OverlayBinaryHandle *)handle)->fp == nullptr)
     return 0;
   return (int32_t)fwrite(src, 1, (size_t)n,
                          ((OverlayBinaryHandle *)handle)->fp);
 }
 
 static int32_t overlayBinaryTell(MAYBE_UNUSED FileSystem *fs, void *handle) {
-  if (handle == nullptr)
+  if (handle == nullptr || ((OverlayBinaryHandle *)handle)->fp == nullptr)
     return 0;
   return (int32_t)ftell(((OverlayBinaryHandle *)handle)->fp);
 }
 
 static bool overlayBinarySeek(MAYBE_UNUSED FileSystem *fs, void *handle,
                               int32_t pos) {
-  if (handle == nullptr)
+  if (handle == nullptr || ((OverlayBinaryHandle *)handle)->fp == nullptr)
     return false;
   return fseek(((OverlayBinaryHandle *)handle)->fp, pos, SEEK_SET) == 0;
 }
 
 static int32_t overlayBinarySize(MAYBE_UNUSED FileSystem *fs, void *handle) {
-  if (handle == nullptr)
+  if (handle == nullptr || ((OverlayBinaryHandle *)handle)->fp == nullptr)
     return 0;
   FILE *f = ((OverlayBinaryHandle *)handle)->fp;
   long saved = ftell(f);
@@ -836,11 +953,21 @@ static void overlayBinaryRewrite(MAYBE_UNUSED FileSystem *fs, void *handle) {
   if (handle == nullptr)
     return;
   OverlayBinaryHandle *h = (OverlayBinaryHandle *)handle;
-  if (h->fp != nullptr)
+  if (h->fp != nullptr) {
     fclose(h->fp);
-  // "wb+" truncates the existing file (or creates it if it vanished since open)
-  // and gives back read+write
-  h->fp = fopen(h->fullPath, "wb+");
+    h->fp = nullptr;
+  }
+  // Truncation is a mutation, so it operates on the save-area write
+  // resolution captured at open time - never on the read backing, which for
+  // a read-mode handle may be bundle-resident. Truncating means zero initial
+  // content, so no copy-on-write shadow is needed; hardlink copy-breaking
+  // still applies because "wb+" truncates an existing inode in place.
+  if (h->writePath == nullptr)
+    return;
+  ensureParentDir(h->writePath);
+  if (!breakHardlinkAlias(h->writePath))
+    return;
+  h->fp = fopen(h->writePath, "wb+");
 }
 
 static bool overlayDirectoryExists(FileSystem *fs, const char *relativePath) {
@@ -1193,6 +1320,23 @@ static int canonicalTailRelation(const char *parentTail, const char *childTail) 
 // resolves through stat. Windows has no portable inode identity in this
 // codebase and already documents lexical-only containment, so it degrades
 // to the lexical comparison.
+//
+// Two honesty limits of this proof, neither a live operational bypass for a
+// bootable bundle tree. First, validation is a point-in-time property of
+// pathnames: it proves the roots are physically separable AT CONFIGURATION
+// TIME, while later rearrangement of the tree (renames, replaced
+// components, mount changes) can invalidate the separation because
+// resolution continues through the stored path strings rather than pinned
+// directory file descriptors. Second, the not-yet-existing tail below the
+// anchor vnode is compared lexically, not by filesystem-equivalence rules:
+// on case-insensitive or normalization-insensitive volumes a purely
+// predictive configuration - both sides of the would-be overlap absent at
+// validation time - can miss a collision between tail spellings that the
+// volume would later fold into one object. For a bootable game the bundle
+// root already exists, so any save prefix physically containing it resolves
+// through the existing directory and anchors there regardless of case or
+// normalization spelling; the missed shape requires both sides absent and
+// is a future-creation invalidation, not a live alias.
 static int physicalOverlapRelation(const char *saveCanonical,
                                    const char *bundleCanonical) {
 #ifdef _WIN32
