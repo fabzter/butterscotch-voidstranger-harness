@@ -116,6 +116,46 @@ static char *canonicalizeRelativePath(const char *normalized) {
   return result;
 }
 
+
+static bool isAbsolute(const char *path);
+
+// Canonical comparison key for an overlay root, or nullptr when the fast path
+// can never fire for it: absolute roots (every candidate reaching the fast
+// path is relative and can never canonically sit inside an absolute root) and
+// roots whose own lexical form escapes upward (a canonical input never carries
+// leading traversal, so such a root can never match either). Dot roots key to
+// the empty string, which the matcher treats as no-match. The key has no
+// trailing slash.
+static char *canonicalRootKey(const char *rootWithTrailingSlash) {
+  if (isAbsolute(rootWithTrailingSlash))
+    return nullptr;
+  char *copy = safeStrdup(rootWithTrailingSlash);
+  size_t len = strlen(copy);
+  while (len > 0 && copy[len - 1] == '/')
+    copy[--len] = '\0';
+  char *canonical = canonicalizeRelativePath(copy);
+  free(copy);
+  return canonical;
+}
+
+// When a canonicalized relative candidate canonically sits inside a canonical
+// root, returns a heap-allocated copy of the REMAINDER after the root prefix
+// (the empty string when the candidate is the root itself). Otherwise nullptr.
+// The comparison is component-boundary exact: root "relsave" matches
+// "relsave/x" but never "relsave-other/x".
+static char *matchCanonicalRoot(const char *canonical,
+                                const char *canonicalRoot) {
+  if (canonicalRoot == nullptr || canonicalRoot[0] == '\0')
+    return nullptr;
+  size_t rootLen = strlen(canonicalRoot);
+  if (strcmp(canonical, canonicalRoot) == 0)
+    return safeStrdup("");
+  if (strncmp(canonical, canonicalRoot, rootLen) == 0 &&
+      canonical[rootLen] == '/')
+    return safeStrdup(canonical + rootLen + 1);
+  return nullptr;
+}
+
 // Save-side symlink containment. The save area is a harness- or user-controlled
 // mutable-state root that never legitimately contains symlinks, while the
 // bundle side deliberately MAY (verified-donor staging symlinks the pinned
@@ -212,16 +252,27 @@ static char *resolveForRead(OverlayFileSystem *ofs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  // Check if the path is already resolved
-  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
-    return normalized;
-  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
-    return normalized;
-
   char *canonical = canonicalizeRelativePath(normalized);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
+
+  // Already-resolved round-trips: resolution output for a RELATIVE root is
+  // itself relative and re-enters here as input. Recognize it by canonical
+  // containment, never by raw lexical prefix: canonicalization runs first,
+  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
+  // through to ordinary logical containment instead of being trusted.
+  // Stripping the root and re-resolving the remainder as a logical path
+  // applies save-side symlink containment and hermetic positive-list
+  // filtering uniformly to round-tripped paths.
+  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  if (remainder == nullptr)
+    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+  if (remainder != nullptr) {
+    free(canonical);
+    canonical = remainder;
+  }
 
   char *saveFull = joinPath(ofs->savePath, canonical);
   if (saveSideSymlinkEscape(ofs->savePath, saveFull)) {
@@ -276,16 +327,27 @@ static char *resolveForWrite(OverlayFileSystem *ofs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  // Check if the path is already resolved
-  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
-    return normalized;
-  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
-    return normalized;
-
   char *canonical = canonicalizeRelativePath(normalized);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
+
+  // Already-resolved round-trips: resolution output for a RELATIVE root is
+  // itself relative and re-enters here as input. Recognize it by canonical
+  // containment, never by raw lexical prefix: canonicalization runs first,
+  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
+  // through to ordinary logical containment instead of being trusted.
+  // Stripping the root and re-resolving the remainder as a logical path
+  // applies save-side symlink containment and hermetic positive-list
+  // filtering uniformly to round-tripped paths.
+  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  if (remainder == nullptr)
+    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+  if (remainder != nullptr) {
+    free(canonical);
+    canonical = remainder;
+  }
 
   char *full = joinPath(ofs->savePath, canonical);
   free(canonical);
@@ -334,16 +396,27 @@ static char *overlayResolvePath(FileSystem *fs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  // Check if the path is already resolved
-  if (strncmp(normalized, ofs->savePath, strlen(ofs->savePath)) == 0)
-    return normalized;
-  if (strncmp(normalized, ofs->bundlePath, strlen(ofs->bundlePath)) == 0)
-    return normalized;
-
   char *canonical = canonicalizeRelativePath(normalized);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
+
+  // Already-resolved round-trips: resolution output for a RELATIVE root is
+  // itself relative and re-enters here as input. Recognize it by canonical
+  // containment, never by raw lexical prefix: canonicalization runs first,
+  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
+  // through to ordinary logical containment instead of being trusted.
+  // Stripping the root and re-resolving the remainder as a logical path
+  // applies save-side symlink containment and hermetic positive-list
+  // filtering uniformly to round-tripped paths.
+  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  if (remainder == nullptr)
+    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+  if (remainder != nullptr) {
+    free(canonical);
+    canonical = remainder;
+  }
 
   if (!ofs->hermeticSaveReads) {
     char *full = joinPath(ofs->bundlePath, canonical);
@@ -823,6 +896,8 @@ OverlayFileSystem *OverlayFileSystem_create(const char *bundlePath,
   overlayFileSystemVtable.listDirectory = overlayListDirectory;
   fs->bundlePath = withTrailingSlash(bundlePath);
   fs->savePath = withTrailingSlash(savePath);
+  fs->bundleCanonicalRoot = canonicalRootKey(fs->bundlePath);
+  fs->saveCanonicalRoot = canonicalRootKey(fs->savePath);
   // stb_ds shput does not copy string keys; only strdup-mode tables do.
   // Both hermetic tables are keyed by short-lived normalized path buffers,
   // so they must own their keys. strdup-mode tables free their keys in
@@ -886,5 +961,7 @@ void OverlayFileSystem_destroy(OverlayFileSystem *fs) {
   shfree(fs->hermeticWarnedPaths);
   free(fs->bundlePath);
   free(fs->savePath);
+  free(fs->bundleCanonicalRoot);
+  free(fs->saveCanonicalRoot);
   free(fs);
 }

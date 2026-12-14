@@ -35,6 +35,14 @@ typedef struct {
     // stb_ds string-keyed set of relative paths whose bundle copy has already been
     // reported as hidden by hermetic reads (once-per-path warnings).
     StringBooleanEntry* hermeticWarnedPaths;
+    // Canonical relative comparison keys for the already-resolved round-trip fast path,
+    // computed once at creation. NULL for absolute roots (the fast path can never fire
+    // for them: every candidate reaching it is relative) and for roots whose own lexical
+    // form escapes upward; the empty string for dot roots, which never matches. This is
+    // what lets canonicalized round-trip inputs be recognized without trusting raw
+    // lexical prefixes (the R2-F1 relative-root traversal escape).
+    char* bundleCanonicalRoot;
+    char* saveCanonicalRoot;
 } OverlayFileSystem;
 
 OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath);

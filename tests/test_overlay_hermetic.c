@@ -459,6 +459,122 @@ static bool test_traversal_and_symlink_containment(void) {
   return true;
 }
 
+
+// R2-F1: already-resolved prefix matching must not bypass containment when
+// overlay roots are RELATIVE. The pre-fix fast path trusted any input
+// lexically starting with the root prefix BEFORE canonicalization, so
+// "relsave/../relbundle/loose.txt" was misclassified as already-resolved and
+// escaped both containment and positive-list filtering. Every probe here
+// reproduces the reviewer's evidence shape.
+static bool test_relative_root_prefix_containment(void) {
+  // Sandbox root holds relsave/, relbundle/ and outside/; the overlay is
+  // constructed with RELATIVE root strings exactly like the reviewer's probe.
+  char dirTemplate[] = "/tmp/overlay-relroot-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "relroot fixture mkdtemp failed");
+  char path[4096];
+  join(path, sizeof(path), root, "relsave");
+  CHECK(make_dir(path), "relsave mkdir failed");
+  join(path, sizeof(path), root, "relbundle");
+  CHECK(make_dir(path), "relbundle mkdir failed");
+  join(path, sizeof(path), root, "outside");
+  CHECK(make_dir(path), "outside mkdir failed");
+
+  char file[4096];
+  join(file, sizeof(file), root, "relbundle/loose.txt");
+  CHECK(write_file(file, "relative-bundle-secret"), "seed loose.txt failed");
+  join(file, sizeof(file), root, "relbundle/voidstranger_data.csv");
+  CHECK(write_file(file, "csv-bytes"), "seed csv failed");
+  join(file, sizeof(file), root, "relsave/round.txt");
+  CHECK(write_file(file, "roundtrip-contents"), "seed round.txt failed");
+
+  // Resolution of relative roots happens against the process cwd, so the
+  // probe must run from the sandbox root. Save and restore the cwd.
+  char originalCwd[4096];
+  CHECK(getcwd(originalCwd, sizeof(originalCwd)) != NULL, "getcwd failed");
+  CHECK(chdir(root) == 0, "chdir into sandbox failed");
+
+  OverlayFileSystem *overlay = OverlayFileSystem_create("relbundle", "relsave");
+  char *includes[] = {"voidstranger_data.csv"};
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  // 1. The reviewer's read escape: root-prefix-disguised traversal must not
+  //    read bundle content, exactly like the plain escape.
+  char *contents = vt->readFileText(fs, "relsave/../relbundle/loose.txt");
+  CHECK(contents == NULL,
+        "relative-root prefix-disguised read escaped into the bundle");
+  free(contents);
+  contents = vt->readFileText(fs, "../relbundle/loose.txt");
+  CHECK(contents == NULL, "plain escaping read must stay refused (control)");
+  free(contents);
+
+  // 2. The reviewer's write escape: the write may report success only if the
+  //    bytes land INSIDE the save root; nothing may appear outside it.
+  bool writeOk = vt->writeFileText(fs, "relsave/../outside/w.txt", "escaped-write");
+  join(file, sizeof(file), root, "outside/w.txt");
+  FILE *hostProbe = fopen(file, "rb");
+  CHECK(hostProbe == NULL,
+        "prefix-disguised write escaped both roots onto the host");
+  if (hostProbe != NULL)
+    fclose(hostProbe);
+  if (writeOk) {
+    join(file, sizeof(file), root, "relsave/outside/w.txt");
+    hostProbe = fopen(file, "rb");
+    CHECK(hostProbe != NULL,
+          "contained write did not land inside the save root");
+    if (hostProbe != NULL)
+      fclose(hostProbe);
+  }
+
+  // 3. resolvePath on the disguised input must not reproduce the escape:
+  //    the canonical form collapses into the bundle prefix, gets stripped as
+  //    a round-trip and re-resolves under the positive list, so an undeclared
+  //    file resolves to a save-side nonexistent path.
+  char *resolved = vt->resolvePath(fs, "relsave/../relbundle/loose.txt");
+  CHECK(resolved == NULL || strstr(resolved, "relbundle") == NULL,
+        "resolvePath reproduced the prefix-disguised escape");
+  free(resolved);
+
+  // 4. Round-trip preservation (non-regression): legitimate resolution output
+  //    must still re-enter correctly. Save-resident file round-trip.
+  resolved = vt->resolvePath(fs, "round.txt");
+  CHECK(resolved != NULL, "resolvePath refused a save-resident file");
+  if (resolved != NULL) {
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "roundtrip-contents") == 0,
+          "save-side round-trip resolution broken");
+    free(contents);
+  }
+  free(resolved);
+
+  // 5. Declared include round-trip through the bundle root.
+  resolved = vt->resolvePath(fs, "voidstranger_data.csv");
+  CHECK(resolved != NULL, "resolvePath refused a declared include");
+  if (resolved != NULL) {
+    CHECK(strstr(resolved, "relbundle") != NULL,
+          "declared include must keep resolving to the bundle copy");
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "csv-bytes") == 0,
+          "declared bundle round-trip resolution broken");
+    free(contents);
+  }
+  free(resolved);
+
+  // 6. Positive-list filtering applies to root-disguised inputs exactly like
+  //    logical ones: undeclared bundle content stays hidden even when spelled
+  //    as a bundle round-trip.
+  contents = vt->readFileText(fs, "relbundle/loose.txt");
+  CHECK(contents == NULL,
+        "bundle-prefixed spelling of undeclared content bypassed the positive list");
+  free(contents);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+  CHECK(chdir(originalCwd) == 0, "failed to restore cwd");
+  return true;
+}
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -467,6 +583,7 @@ int main(void) {
   ok = test_hermetic_listing_filtered() && ok;
   ok = test_hermetic_writes_and_absolute() && ok;
   ok = test_traversal_and_symlink_containment() && ok;
+  ok = test_relative_root_prefix_containment() && ok;
 
   if (!ok)
     return 1;
