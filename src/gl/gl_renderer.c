@@ -3220,24 +3220,39 @@ static int32_t glGpuGetBlendMode(Renderer* renderer) {
     return gl->currentBlendMode;
 }
 
+static int32_t glGpuGetBlendEquation(Renderer* renderer) {
+    GLRenderer* gl = (GLRenderer*) renderer;
+    return gl->currentBlendEquation;
+}
+
 static void glGpuSetBlendMode(Renderer* renderer, int32_t mode) {
     GLRenderer* gl = (GLRenderer*) renderer;
     if (mode == gl->currentBlendMode) return;
     flushBatch(gl);
 
     gl->currentBlendMode = mode;
+    gl->currentBlendEquation = GLCommon_blendModeToEquation(mode);
     gl->currentSFactor = GLCommon_blendModeToSFactor(mode);
     gl->currentDFactor = GLCommon_blendModeToDFactor(mode);
     gl->currentSFactorAlpha = gl->currentSFactor;
     gl->currentDFactorAlpha = gl->currentDFactor;
 
-    glBlendEquation(GLCommon_blendModeToEquation(mode));
-    glBlendFunc(gl->currentSFactor, gl->currentDFactor);
+    glBlendEquation(GLCommon_blendEquationToGL(gl->currentBlendEquation));
+    glBlendFunc(GLCommon_blendFactorToGL(gl->currentSFactor), GLCommon_blendFactorToGL(gl->currentDFactor));
+}
+
+static void glGpuSetBlendEquation(Renderer* renderer, int32_t equation) {
+    GLRenderer* gl = (GLRenderer*) renderer;
+    if (equation == gl->currentBlendEquation) return;
+    flushBatch(gl);
+    gl->currentBlendEquation = equation;
+    glBlendEquation(GLCommon_blendEquationToGL(equation));
 }
 
 static void glGpuSetBlendModeExt(Renderer* renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha) {
     GLRenderer* gl = (GLRenderer*) renderer;
-    if (sfactor == gl->currentSFactor && dfactor == gl->currentDFactor && \
+    if (gl->currentBlendMode == bm_complex &&
+            sfactor == gl->currentSFactor && dfactor == gl->currentDFactor &&
             sfactor_alpha == gl->currentSFactorAlpha && dfactor_alpha == gl->currentDFactorAlpha) return;
     flushBatch(gl);
     gl->currentBlendMode = bm_complex;
@@ -3656,7 +3671,9 @@ Renderer* GLRenderer_create(void) {
     glVtable.deleteSprite = glDeleteSprite;
     glVtable.gpuGetBlendFactors = glGpuGetBlendFactors;
     glVtable.gpuGetBlendMode = glGpuGetBlendMode;
+    glVtable.gpuGetBlendEquation = glGpuGetBlendEquation;
     glVtable.gpuSetBlendMode = glGpuSetBlendMode;
+    glVtable.gpuSetBlendEquation = glGpuSetBlendEquation;
     glVtable.gpuSetBlendModeExt = glGpuSetBlendModeExt;
     glVtable.gpuSetBlendEnable = glGpuSetBlendEnable;
     glVtable.gpuSetTexFilter = glGpuSetTexFilter;

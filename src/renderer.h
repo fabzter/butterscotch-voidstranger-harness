@@ -19,6 +19,13 @@
 #define bm_min 4
 #define bm_reverse_subtract 5
 
+// GameMaker blend-equation constants intentionally alias the simple blend-mode values.
+#define bm_eq_add bm_add
+#define bm_eq_max bm_max
+#define bm_eq_subtract bm_subtract
+#define bm_eq_min bm_min
+#define bm_eq_reverse_subtract bm_reverse_subtract
+
 #define bm_zero 1
 #define bm_one 2
 #define bm_src_color 3
@@ -185,7 +192,9 @@ typedef struct {
     void (*deleteSprite)(Renderer* renderer, int32_t spriteIndex);
     BlendFactors (*gpuGetBlendFactors)(Renderer* renderer);
     int32_t (*gpuGetBlendMode)(Renderer* renderer);
+    int32_t (*gpuGetBlendEquation)(Renderer* renderer);
     void (*gpuSetBlendMode)(Renderer* renderer, int32_t mode);
+    void (*gpuSetBlendEquation)(Renderer* renderer, int32_t equation);
     void (*gpuSetBlendModeExt)(Renderer* renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha);
     void (*gpuSetBlendEnable)(Renderer* renderer, bool enable);
     void (*gpuSetTexFilter)(Renderer* renderer, bool enable);

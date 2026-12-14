@@ -106,14 +106,18 @@ void GLCommon_surfaceUploadPixels(Renderer* renderer, int32_t surfaceId, int32_t
 // Maps a bm_* factor constant (bm_zero, bm_src_alpha, etc.) to a GL blend factor.
 GLenum GLCommon_blendFactorToGL(int factor);
 
-// Maps a bm_* mode constant (bm_normal, bm_add, bm_subtract, ...) to a GL blend equation.
-GLenum GLCommon_blendModeToEquation(int mode);
+// Maps a bm_* mode constant (bm_normal, bm_add, bm_subtract, ...) to the
+// canonical bm_eq_* equation produced by that simple mode in this engine.
+int32_t GLCommon_blendModeToEquation(int mode);
 
-// Maps a bm_* mode constant to its conventional source blend factor.
-GLenum GLCommon_blendModeToSFactor(int mode);
+// Maps a bm_* mode constant to its canonical GML source blend factor.
+int32_t GLCommon_blendModeToSFactor(int mode);
 
-// Maps a bm_* mode constant to its conventional destination blend factor.
-GLenum GLCommon_blendModeToDFactor(int mode);
+// Maps a bm_* mode constant to its canonical GML destination blend factor.
+int32_t GLCommon_blendModeToDFactor(int mode);
+
+// Maps a canonical bm_eq_* equation constant to a GL blend equation.
+GLenum GLCommon_blendEquationToGL(int equation);
 
 #ifndef PLATFORM_PS3
 
@@ -231,6 +235,7 @@ struct GLRenderer {
     // Blending mode + factors
     bool blendEnable;
     int32_t currentBlendMode;
+    int32_t currentBlendEquation;
     int32_t currentSFactor;
     int32_t currentDFactor;
     int32_t currentSFactorAlpha;

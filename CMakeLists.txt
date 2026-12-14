@@ -1467,6 +1467,38 @@ if(PLATFORM STREQUAL "cli")
             target_link_libraries(test_surface_restore PRIVATE m)
         endif()
         add_test(NAME surface_restore COMMAND test_surface_restore)
+
+        add_executable(test_render_state
+            tests/test_render_state.c
+            src/gl/gl_renderer.c
+            src/gl_common/gl_common.c
+            src/noop_renderer.c
+            src/snapshot/sha256.c
+            src/backends/sdl2.c
+            src/default_font/default_font.c
+            src/default_font/jetbrains_mono_extrabold_font.c
+            src/log.c
+            src/gettime.c
+        )
+        target_include_directories(test_render_state PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gl
+            ${CMAKE_SOURCE_DIR}/src/gl_common
+            ${CMAKE_SOURCE_DIR}/src/image
+            ${CMAKE_SOURCE_DIR}/vendor/glad/include
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/image
+            ${SDL2_INCLUDE_DIRS}
+        )
+        target_link_directories(test_render_state PRIVATE ${SDL2_LIBRARY_DIRS})
+        target_link_libraries(test_render_state PRIVATE glad ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(TARGET butterscotch_asan_opts)
+            target_link_libraries(test_render_state PRIVATE butterscotch_asan_opts)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(test_render_state PRIVATE m)
+        endif()
+        add_test(NAME render_state COMMAND test_render_state)
     endif()
 
     # rr2-C-P1-10: compile every install/teardown workload translation unit

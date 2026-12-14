@@ -88,9 +88,16 @@ void GLCommon_init(Renderer* renderer) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); //I believe the old way this was done was wrong
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
-    // Enable blending
+    // Enable blending. Renderer-owned state is canonical GML bm_* even though
+    // GL receives converted GLenum values.
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gl->currentBlendMode = bm_normal;
+    gl->currentBlendEquation = bm_eq_add;
+    gl->currentSFactor = bm_src_alpha;
+    gl->currentDFactor = bm_inv_src_alpha;
+    gl->currentSFactorAlpha = bm_src_alpha;
+    gl->currentDFactorAlpha = bm_inv_src_alpha;
+    glBlendFunc(GLCommon_blendFactorToGL(gl->currentSFactor), GLCommon_blendFactorToGL(gl->currentDFactor));
     gl->blendEnable = true;
 
     // Save original counts so we know which slots are from data.win vs dynamic
@@ -754,39 +761,52 @@ GLenum GLCommon_blendFactorToGL(int factor) {
     }
 }
 
-GLenum GLCommon_blendModeToEquation(int mode) {
+int32_t GLCommon_blendModeToEquation(int mode) {
+    // Preserve the legacy simple-mode GL mapping exactly. In particular,
+    // bm_max historically uses the add equation in this engine.
     switch (mode) {
         default:
-        case bm_normal:           return GL_FUNC_ADD;
-        case bm_add:              return GL_FUNC_ADD;
-        case bm_subtract:         return GL_FUNC_ADD;
-        case bm_reverse_subtract: return GL_FUNC_REVERSE_SUBTRACT;
-        case bm_min:              return GL_MIN;
-        case bm_max:              return GL_FUNC_ADD;
+        case bm_normal:           return bm_eq_add;
+        case bm_add:              return bm_eq_add;
+        case bm_subtract:         return bm_eq_add;
+        case bm_reverse_subtract: return bm_eq_reverse_subtract;
+        case bm_min:              return bm_eq_min;
+        case bm_max:              return bm_eq_add;
     }
 }
 
-GLenum GLCommon_blendModeToSFactor(int mode) {
+int32_t GLCommon_blendModeToSFactor(int mode) {
     switch (mode) {
         default:
-        case bm_normal:           return GL_SRC_ALPHA;
-        case bm_add:              return GL_SRC_ALPHA;
-        case bm_subtract:         return GL_ZERO;
-        case bm_reverse_subtract: return GL_SRC_ALPHA;
-        case bm_min:              return GL_ONE;
-        case bm_max:              return GL_SRC_ALPHA;
+        case bm_normal:           return bm_src_alpha;
+        case bm_add:              return bm_src_alpha;
+        case bm_subtract:         return bm_zero;
+        case bm_reverse_subtract: return bm_src_alpha;
+        case bm_min:              return bm_one;
+        case bm_max:              return bm_src_alpha;
     }
 }
 
-GLenum GLCommon_blendModeToDFactor(int mode) {
+int32_t GLCommon_blendModeToDFactor(int mode) {
     switch (mode) {
         default:
-        case bm_normal:           return GL_ONE_MINUS_SRC_ALPHA;
-        case bm_add:              return GL_ONE;
-        case bm_subtract:         return GL_ONE_MINUS_SRC_COLOR;
-        case bm_reverse_subtract: return GL_ONE;
-        case bm_min:              return GL_ONE;
-        case bm_max:              return GL_ONE_MINUS_SRC_COLOR;
+        case bm_normal:           return bm_inv_src_alpha;
+        case bm_add:              return bm_one;
+        case bm_subtract:         return bm_inv_src_color;
+        case bm_reverse_subtract: return bm_one;
+        case bm_min:              return bm_one;
+        case bm_max:              return bm_inv_src_color;
+    }
+}
+
+GLenum GLCommon_blendEquationToGL(int equation) {
+    switch (equation) {
+        default:
+        case bm_eq_add:              return GL_FUNC_ADD;
+        case bm_eq_subtract:         return GL_FUNC_SUBTRACT;
+        case bm_eq_reverse_subtract: return GL_FUNC_REVERSE_SUBTRACT;
+        case bm_eq_min:              return GL_MIN;
+        case bm_eq_max:              return GL_MAX;
     }
 }
 

@@ -32,6 +32,7 @@ typedef struct {
     // GPU state shadows (returned by getters, mutated by setters)
     bool blendEnable;
     int32_t blendMode;
+    int32_t blendEquation;
     BlendFactors blendFactors;
     bool alphaTestEnable;
     uint8_t alphaTestRef;
@@ -41,6 +42,51 @@ typedef struct {
 } NoopRenderer;
 
 // Helpers
+static int32_t noopBlendModeToEquation(int32_t mode) {
+    switch (mode) {
+        default:
+        case bm_normal:
+        case bm_add:
+        case bm_subtract:
+        case bm_max:
+            return bm_eq_add;
+        case bm_reverse_subtract:
+            return bm_eq_reverse_subtract;
+        case bm_min:
+            return bm_eq_min;
+    }
+}
+
+static int32_t noopBlendModeToSFactor(int32_t mode) {
+    switch (mode) {
+        default:
+        case bm_normal:
+        case bm_add:
+        case bm_reverse_subtract:
+        case bm_max:
+            return bm_src_alpha;
+        case bm_subtract:
+            return bm_zero;
+        case bm_min:
+            return bm_one;
+    }
+}
+
+static int32_t noopBlendModeToDFactor(int32_t mode) {
+    switch (mode) {
+        default:
+        case bm_normal:
+            return bm_inv_src_alpha;
+        case bm_add:
+        case bm_reverse_subtract:
+        case bm_min:
+            return bm_one;
+        case bm_subtract:
+        case bm_max:
+            return bm_inv_src_color;
+    }
+}
+
 static void noopEnsureSurfaceCapacity(NoopRenderer *noop, uint32_t needed) {
     if (needed <= noop->surfaceCapacity) return;
     uint32_t newCap = noop->surfaceCapacity ? noop->surfaceCapacity * 2 : 16;
@@ -155,12 +201,26 @@ static int32_t noopGpuGetBlendMode(Renderer *renderer) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     return noop->blendMode;
 }
+static int32_t noopGpuGetBlendEquation(Renderer *renderer) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    return noop->blendEquation;
+}
 static void noopGpuSetBlendMode(Renderer *renderer, int32_t mode) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     noop->blendMode = mode;
+    noop->blendEquation = noopBlendModeToEquation(mode);
+    noop->blendFactors.src = noopBlendModeToSFactor(mode);
+    noop->blendFactors.dst = noopBlendModeToDFactor(mode);
+    noop->blendFactors.srcAlpha = noop->blendFactors.src;
+    noop->blendFactors.dstAlpha = noop->blendFactors.dst;
+}
+static void noopGpuSetBlendEquation(Renderer *renderer, int32_t equation) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    noop->blendEquation = equation;
 }
 static void noopGpuSetBlendModeExt(Renderer *renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
+    noop->blendMode = bm_complex;
     noop->blendFactors.src = sfactor;
     noop->blendFactors.dst = dfactor;
     noop->blendFactors.srcAlpha = sfactor_alpha;
@@ -495,7 +555,9 @@ Renderer* NoopRenderer_create(void) {
     noopVtable.deleteSprite = noopDeleteSprite;
     noopVtable.gpuGetBlendFactors = noopGpuGetBlendFactors;
     noopVtable.gpuGetBlendMode = noopGpuGetBlendMode;
+    noopVtable.gpuGetBlendEquation = noopGpuGetBlendEquation;
     noopVtable.gpuSetBlendMode = noopGpuSetBlendMode;
+    noopVtable.gpuSetBlendEquation = noopGpuSetBlendEquation;
     noopVtable.gpuSetBlendModeExt = noopGpuSetBlendModeExt;
     noopVtable.gpuSetBlendEnable = noopGpuSetBlendEnable;
     noopVtable.gpuSetAlphaTestEnable = noopGpuSetAlphaTestEnable;
@@ -556,6 +618,7 @@ Renderer* NoopRenderer_create(void) {
     Matrix4f_identity(&noop->base.gmlMatrices[MATRIX_WORLD]);
     noop->blendEnable = true;
     noop->blendMode = bm_normal;
+    noop->blendEquation = bm_eq_add;
     noop->blendFactors.src = bm_src_alpha;
     noop->blendFactors.dst = bm_inv_src_alpha;
     noop->blendFactors.srcAlpha = bm_src_alpha;
