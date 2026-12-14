@@ -1206,6 +1206,33 @@ static void remove_save_folder(const char* path) {
     rmdir(path);
 }
 
+
+// Scans a run log for a needle; used to pin that hermetic save-area reads
+// never hid donor-faithful data during the lane (the positive-list splice is
+// load-bearing, not decorative).
+static bool log_contains(const char* path, const char* needle) {
+    FILE* f = fopen(path, "rb");
+    if (f == nullptr) return false;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 64 * 1024 * 1024) {
+        fclose(f);
+        return false;
+    }
+    char* buf = (char*) malloc((size_t) size + 1);
+    if (buf == nullptr) {
+        fclose(f);
+        return false;
+    }
+    size_t got = fread(buf, 1, (size_t) size, f);
+    fclose(f);
+    buf[got] = '\0';
+    bool found = strstr(buf, needle) != nullptr;
+    free(buf);
+    return found;
+}
+
 static int spawn_donor_capture(const char* artifactPath, const char* saveFolder, const char* runLogPath) {
     unlink(runLogPath);
     int logFd = open(runLogPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1231,6 +1258,13 @@ static int spawn_donor_capture(const char* artifactPath, const char* saveFolder,
             (char*) "--capture-semantic", (char*) artifactPath,
             (char*) "--capture-semantic-frame", (char*) "996",
             (char*) "--save-folder", (char*) saveFolder,
+            // Donor-faithful positive inventory: every shipped read-only Included
+            // File must stay readable or hermetic save-area reads hide it.
+            // Mirrored from session/donor.py DONOR_BUNDLE_INCLUDE_FILES;
+            // test_donor_inventory.py pins this splice against drift.
+            (char*) "--bundle-include-file", (char*) "voidstranger_data.csv",
+            (char*) "--bundle-include-file", (char*) "audiogroup1.dat",
+            (char*) "--bundle-include-file", (char*) "audiogroup2.dat",
             nullptr
         };
         execv(CAPTURE_SEMANTIC_ENGINE_BIN, argv);
@@ -1316,6 +1350,11 @@ static bool test_donor_end_to_end(void) {
     CHECK(saveFolder != nullptr, "donor save-folder mkdtemp failed");
     int exitCode = spawn_donor_capture(artifactPath, saveFolder, runLogPath);
     CHECK(exitCode == 0, "donor capture child exit code %d (see %s)", exitCode, runLogPath);
+    CHECK(!log_contains(runLogPath, "hiding bundle file"),
+          "donor capture run hid bundle files the game reads - the "
+          "--bundle-include-file positive-list splice is missing or incomplete "
+          "(see %s)",
+          runLogPath);
     remove_save_folder(saveFolder);
     CHECK(file_exists(artifactPath), "donor capture artifact missing (see %s)", runLogPath);
 

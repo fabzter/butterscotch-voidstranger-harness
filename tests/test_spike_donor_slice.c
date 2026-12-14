@@ -261,6 +261,33 @@ static uint8_t* readWholeFile(const char* path, size_t* outLength) {
 // Runs the Release engine replaying the mid-battle corpus route. Returns the
 // child exit code, or -1 on spawn failure / timeout. stdout+stderr of the
 // child are captured to SPIKE_RUN_LOG for digest cross-checking and triage.
+
+// Scans a run log for a needle; used to pin that hermetic save-area reads
+// never hid donor-faithful data during the lane (the positive-list splice is
+// load-bearing, not decorative).
+static bool logContains(const char* path, const char* needle) {
+    FILE* f = fopen(path, "rb");
+    if (f == nullptr) return false;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0 || size > 64 * 1024 * 1024) {
+        fclose(f);
+        return false;
+    }
+    char* buf = (char*) malloc((size_t) size + 1);
+    if (buf == nullptr) {
+        fclose(f);
+        return false;
+    }
+    size_t got = fread(buf, 1, (size_t) size, f);
+    fclose(f);
+    buf[got] = '\0';
+    bool found = strstr(buf, needle) != nullptr;
+    free(buf);
+    return found;
+}
+
 static int spawnEngineDump(const char* saveFolder) {
     unlink(SPIKE_RUN_LOG);
     int logFd = open(SPIKE_RUN_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -293,6 +320,13 @@ static int spawnEngineDump(const char* saveFolder) {
             (char*) "--spike-graph-dump", (char*) SPIKE_DUMP_PATH,
             (char*) "--spike-graph-dump-frame", frameArg,
             (char*) "--save-folder", (char*) saveFolder,
+            // Donor-faithful positive inventory: every shipped read-only Included
+            // File must stay readable or hermetic save-area reads hide it.
+            // Mirrored from session/donor.py DONOR_BUNDLE_INCLUDE_FILES;
+            // test_donor_inventory.py pins this splice against drift.
+            (char*) "--bundle-include-file", (char*) "voidstranger_data.csv",
+            (char*) "--bundle-include-file", (char*) "audiogroup1.dat",
+            (char*) "--bundle-include-file", (char*) "audiogroup2.dat",
             nullptr
         };
         execv(SPIKE_ENGINE_BIN, argv);
@@ -771,6 +805,9 @@ int main(void) {
 
     int exitCode = spawnEngineDump(saveFolder);
     CHECK_TRUE(exitCode == 0, "engine child did not exit cleanly");
+    CHECK_TRUE(!logContains(SPIKE_RUN_LOG, "hiding bundle file"),
+               "spike donor run hid bundle files the game reads - the "
+               "--bundle-include-file positive-list splice is missing or incomplete");
     fprintf(stderr, "engine child exit code: %d\n", exitCode);
     removeSaveFolder(saveFolder);
 

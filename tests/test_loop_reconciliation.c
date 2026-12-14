@@ -479,6 +479,34 @@ static void controller_stop(ControllerState *state) {
 
 /* ====[ engine child driver ]==== */
 
+
+// Scans a run log for a needle; used to pin that hermetic save-area reads
+// never hid donor-faithful data during the lane (the positive-list splice is
+// load-bearing, not decorative).
+static bool log_contains(const char *path, const char *needle) {
+  FILE *f = fopen(path, "rb");
+  if (f == nullptr)
+    return false;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size <= 0 || size > 64 * 1024 * 1024) {
+    fclose(f);
+    return false;
+  }
+  char *buf = (char *)malloc((size_t)size + 1);
+  if (buf == nullptr) {
+    fclose(f);
+    return false;
+  }
+  size_t got = fread(buf, 1, (size_t)size, f);
+  fclose(f);
+  buf[got] = ' ';
+  bool found = strstr(buf, needle) != nullptr;
+  free(buf);
+  return found;
+}
+
 typedef struct {
   const char *argv[64];
   int argc;
@@ -671,6 +699,16 @@ static bool test_cross_branch_rewind(void) {
   engine_arg(&args, "v2");
   engine_arg(&args, "--save-folder");
   engine_arg(&args, saveFolder);
+  // Donor-faithful positive inventory: every shipped read-only Included File
+  // must stay readable or hermetic save-area reads hide it. Mirrored from
+  // session/donor.py DONOR_BUNDLE_INCLUDE_FILES; test_donor_inventory.py
+  // pins this splice against drift.
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "voidstranger_data.csv");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup1.dat");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup2.dat");
   engine_arg(&args, "--test-save-state-control-request");
   engine_arg(&args, "snapshot:slotB@50");
   engine_arg(&args, "--test-save-state-control-request");
@@ -690,6 +728,11 @@ static bool test_cross_branch_rewind(void) {
   CHECK(exitCode == 0, "scenario A engine exit code %d (see %s)", exitCode,
         runLog);
   CHECK(!controller.failed, "scenario A controller flagged failure (see %s)",
+        runLog);
+  CHECK(!log_contains(runLog, "hiding bundle file"),
+        "scenario A run hid bundle files the game reads - the "
+        "--bundle-include-file positive-list splice is missing or incomplete "
+        "(see %s)",
         runLog);
 
   CHECK(controller_count_op(&controller, "snapshot", "slotB") == 1,
@@ -836,6 +879,16 @@ static bool test_held_input_neutralization(void) {
   engine_arg(&args, "v2");
   engine_arg(&args, "--save-folder");
   engine_arg(&args, saveFolder);
+  // Donor-faithful positive inventory: every shipped read-only Included File
+  // must stay readable or hermetic save-area reads hide it. Mirrored from
+  // session/donor.py DONOR_BUNDLE_INCLUDE_FILES; test_donor_inventory.py
+  // pins this splice against drift.
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "voidstranger_data.csv");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup1.dat");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup2.dat");
   engine_arg(&args, "--test-save-state-control-request");
   engine_arg(&args, "snapshot:slotA@100");
   engine_arg(&args, "--test-save-state-control-request");
@@ -859,6 +912,11 @@ static bool test_held_input_neutralization(void) {
   CHECK(exitCode == 0, "scenario B engine exit code %d (see %s)", exitCode,
         runLog);
   CHECK(!controller.failed, "scenario B controller flagged failure (see %s)",
+        runLog);
+  CHECK(!log_contains(runLog, "hiding bundle file"),
+        "scenario B run hid bundle files the game reads - the "
+        "--bundle-include-file positive-list splice is missing or incomplete "
+        "(see %s)",
         runLog);
   CHECK(controller_count_op(&controller, "load", "slotA") == 1,
         "scenario B load slotA fired %d times",
