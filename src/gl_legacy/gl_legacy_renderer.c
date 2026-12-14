@@ -2455,6 +2455,7 @@ Renderer* GLLegacyRenderer_create(void) {
     glVtable.surfaceResize = glLegacySurfaceResize;
     glVtable.surfaceFree = glLegacySurfaceFree;
     glVtable.surfaceCopy = glLegacySurfaceCopy;
+    glVtable.validateStaticAssetCounts = GLCommon_validateStaticAssetCounts;
     glVtable.surfaceGetPixels = glLegacySurfaceGetPixels;
     glVtable.surfaceSetPixels = GLCommon_surfaceSetPixels;
     glVtable.surfaceUploadPixels = GLCommon_surfaceUploadPixels;

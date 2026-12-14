@@ -416,11 +416,8 @@ static void write_rndr(JsonOut* json, const VssnapRndr* rndr) {
 }
 
 static void write_digs(JsonOut* json, const VssnapDigs* digs) {
-    static const char* names[VSSNAP_DIGS_CHANNEL_COUNT] = {
-        "graph_objects", "statics", "ds_pools", "buffers", "mp_grids", "rng",
-        "ini", "input", "room_layers", "persistent_rooms", "inst_core",
-        "time_base", "vspc", "surface_future", "audio_future", "renderer_future"
-    };
+    // Channel names come from the canonical table in digs.c so snapdump and
+    // the engine post-frame sidecar writer can never drift apart.
     bool first = true;
     jo_char(json, '{');
     JFIELD_U32(json, &first, "present_mask", digs->presentMask);
@@ -428,7 +425,7 @@ static void write_digs(JsonOut* json, const VssnapDigs* digs) {
     jo_char(json, '{');
     bool digestFirst = true;
     for (uint32_t i = 0; i < VSSNAP_DIGS_CHANNEL_COUNT; i++) {
-        jo_key(json, &digestFirst, names[i]);
+        jo_key(json, &digestFirst, vssnap_digs_channel_name(i));
         jo_hex(json, digs->digests[i], 32);
     }
     jo_char(json, '}');

@@ -947,6 +947,7 @@ struct DataWin {
     Txtr txtr;
     uint32_t tginOffset;
     Audo audo;
+    uint32_t originalFontCount; // FONT inventory count captured at successful parse completion
 
     DetectedFormat detectedFormat;
 

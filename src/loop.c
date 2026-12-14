@@ -38,7 +38,8 @@
 #include "input_recording.h"
 #include "json_reader.h"
 #include "snapshot/capture_semantic.h"
-#include "snapshot/capture_surfaces_meta.h"
+#include "snapshot/capture_surfaces.h"
+#include "snapshot/sha256.h"
 #include "snapshot/install.h"
 #include "snapshot/teardown.h"
 #include "snapshot/failure_report.h"
@@ -1106,8 +1107,8 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
     captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
     captureRequest.artifactProvenance = "engine post-full-frame DIGS/SURF sidecar";
     captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
-    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
-    captureRequest.surfaceCallback = capture_surfaces_meta;
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA | VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS;
+    captureRequest.surfaceCallback = capture_surfaces;
     captureRequest.error = &captureError;
     SemanticSnapshot* snapshot = Runner_captureSemantic(runner, &captureRequest);
     if (snapshot == nullptr) {
@@ -1133,17 +1134,22 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         SemanticSnapshot_free(snapshot);
         return false;
     }
-    static const char* channelNames[13] = {
-        "graph_objects", "statics", "ds_pools", "buffers", "mp_grids", "rng", "ini",
-        "input", "room_layers", "persistent_rooms", "inst_core", "time_base", "vspc"
-    };
+    // Emit exactly the channels whose presentMask bit is set, keyed by the
+    // canonical channel-name table shared with the snapdump JSON renderer.
+    // The pixel era adds channel 13, so hardcoding the 13 phase-1 names here
+    // would silently drop the SURF digest the semantic comparator reads.
+    int lastChannel = -1;
+    for (int channel = 0; channel < (int) VSSNAP_DIGS_CHANNEL_COUNT; channel++) {
+        if ((snapshot->digs->presentMask & (UINT32_C(1) << channel)) != 0) lastChannel = channel;
+    }
     fprintf(digsFile, "{\n  \"schema\": \"vssnap-digs-sidecar-v1\",\n  \"artifact\": \"digs\",\n");
     fprintf(digsFile, "  \"generation\": %d,\n  \"frame\": %d,\n  \"present_mask\": \"0x%08x\",\n  \"digests\": {\n",
         (int) generation, runner->frameCount, snapshot->digs->presentMask);
-    for (int channel = 0; channel < 13; channel++) {
-        fprintf(digsFile, "    \"%s\": \"", channelNames[channel]);
+    for (int channel = 0; channel < (int) VSSNAP_DIGS_CHANNEL_COUNT; channel++) {
+        if ((snapshot->digs->presentMask & (UINT32_C(1) << channel)) == 0) continue;
+        fprintf(digsFile, "    \"%s\": \"", vssnap_digs_channel_name((uint32_t) channel));
         saveStateWriteHexDigest(digsFile, snapshot->digs->digests[channel]);
-        fprintf(digsFile, "\"%s\n", channel == 12 ? "" : ",");
+        fprintf(digsFile, "\"%s\n", channel == lastChannel ? "" : ",");
     }
     fprintf(digsFile, "  }\n}\n");
     fclose(digsFile);
@@ -1185,10 +1191,23 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
     for (uint32_t slot = 0; slot < slotCount; slot++) {
         VssnapSurfSlot* entry = &surf->slots[slot];
         fprintf(surfaceFile,
-            "    {\"slot\": %u, \"surface_id\": %u, \"width\": %u, \"height\": %u, \"present\": %s, \"tombstone\": %s}%s\n",
+            "    {\"slot\": %u, \"surface_id\": %u, \"width\": %u, \"height\": %u, \"present\": %s, \"tombstone\": %s",
             slot, entry->surfaceId, entry->width, entry->height,
-            entry->present ? "true" : "false", entry->present ? "false" : "true",
-            slot + 1 == slotCount ? "" : ",");
+            entry->present ? "true" : "false", entry->present ? "false" : "true");
+        // Live slots carry their pixel hash as oracle evidence: the semantic
+        // comparator diffs slots exactly across generations, so a restore that
+        // diverges by even one pixel fails the surface projection comparison.
+        if (entry->present) {
+            fprintf(surfaceFile, ", \"has_pixels\": %s", entry->hasPixels ? "true" : "false");
+            if (entry->hasPixels && entry->pixels != nullptr) {
+                uint8_t pixelDigest[32];
+                sha256(entry->pixels, (size_t) entry->pixelPayloadLength, pixelDigest);
+                fprintf(surfaceFile, ", \"pixel_sha256\": \"");
+                saveStateWriteHexDigest(surfaceFile, pixelDigest);
+                fprintf(surfaceFile, "\"");
+            }
+        }
+        fprintf(surfaceFile, "}%s\n", slot + 1 == slotCount ? "" : ",");
     }
     fprintf(surfaceFile, "  ]\n}\n");
     fclose(surfaceFile);
@@ -1347,11 +1366,12 @@ static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLin
     captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
     captureRequest.artifactProvenance = "engine v2 save-state control boundary";
     captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
-    // The v2 capture lane always emits the SURF surface-metadata chunk (bit
-    // 0). The legacy --capture-semantic-frame CLI path keeps flags=0 and stays
+    // The v2 capture lane emits the pixel-bearing SURF chunk (bits 0+1) so a
+    // restore reproduces surface contents exactly, not just their dimensions.
+    // The legacy --capture-semantic-frame CLI path keeps flags=0 and stays
     // a 10-chunk artifact; only this control-plane lane is v2.
-    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA;
-    captureRequest.surfaceCallback = capture_surfaces_meta;
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA | VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS;
+    captureRequest.surfaceCallback = capture_surfaces;
     captureRequest.error = &captureError;
     SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
     if (semanticSnapshot == nullptr) {
@@ -1545,10 +1565,11 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         }
     }
     // The surface slot table install is a layer-3 adapter hook injected
-    // through the plan; layer 2 never calls GL directly. install_surfaces_meta
-    // is a no-op for legacy 10-chunk artifacts, so the plan is unconditional.
+    // through the plan; layer 2 never calls GL directly. install_surfaces
+    // accepts both legacy mode-0 and pixel-bearing mode-1 wire shapes and is
+    // a no-op for legacy 10-chunk artifacts, so the plan is unconditional.
     InstallPlan installPlan = {0};
-    installPlan.installSurfaces = install_surfaces_meta;
+    installPlan.installSurfaces = install_surfaces;
     if (snapshot != nullptr) {
         CaptureInstancesError prepareError = {0};
         prepared = Runner_prepareSemanticInstall(runner, snapshot, &installPlan, &prepareError);
@@ -3143,7 +3164,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                 exit(1);
             }
             InstallPlan coldInstallPlan = {0};
-            coldInstallPlan.installSurfaces = install_surfaces_meta;
+            coldInstallPlan.installSurfaces = install_surfaces;
             CaptureInstancesError prepareError = {0};
             struct PreparedSemanticSnapshot* coldPrepared = Runner_prepareSemanticInstall(
                 runner, coldSnapshot, &coldInstallPlan, &prepareError);

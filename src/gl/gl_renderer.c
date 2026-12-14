@@ -2660,6 +2660,26 @@ static bool glModernCreateSurfaceDepth(int32_t width, int32_t height, GLuint* ou
     glBindRenderbuffer(GL_RENDERBUFFER, depth);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+
+    GLboolean previousDepthMask = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthMask);
+    GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__) || defined(__SWITCH__)
+    glClearDepthf(1.0f);
+#else
+    GLVer version = GLCommon_getGLVersion();
+    if (version.isGLES) {
+        glClearDepthf(1.0f);
+    } else {
+        glClearDepth(1.0);
+    }
+#endif
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthMask(previousDepthMask);
+    if (scissorEnabled) glEnable(GL_SCISSOR_TEST);
+
     *outDepth = depth;
     return true;
 }
@@ -3655,6 +3675,7 @@ Renderer* GLRenderer_create(void) {
     glVtable.ensureApplicationSurface = glEnsureApplicationSurface;
     glVtable.surfaceSlotCount = glSurfaceSlotCount;
     glVtable.installSurfaceTable = glInstallSurfaceTable;
+    glVtable.validateStaticAssetCounts = GLCommon_validateStaticAssetCounts;
     glVtable.surfaceCopy = glSurfaceCopy;
     glVtable.surfaceGetPixels = glSurfaceGetPixels;
     glVtable.surfaceSetPixels = GLCommon_surfaceSetPixels;

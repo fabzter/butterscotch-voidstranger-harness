@@ -474,6 +474,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_input.c
     src/snapshot/capture_layers.c
     src/snapshot/capture_vspc.c
+    src/snapshot/capture_surfaces.c
     src/snapshot/capture_surfaces_meta.c
     src/snapshot/capture_semantic.c
     src/snapshot/install.c
@@ -1401,6 +1402,7 @@ if(PLATFORM STREQUAL "cli")
             tests/test_install_surface_natural_failure.c
             src/gl/gl_renderer.c
             src/gl_common/gl_common.c
+            src/snapshot/capture_surfaces.c
             src/snapshot/capture_surfaces_meta.c
             src/snapshot/vssnap.c
             src/snapshot/vssnap_chunks.c
@@ -1423,10 +1425,48 @@ if(PLATFORM STREQUAL "cli")
         )
         target_link_directories(test_install_surface_natural_failure PRIVATE ${SDL2_LIBRARY_DIRS})
         target_link_libraries(test_install_surface_natural_failure PRIVATE glad butterscotch_miniz ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(TARGET butterscotch_asan_opts)
+            target_link_libraries(test_install_surface_natural_failure PRIVATE butterscotch_asan_opts)
+        endif()
         if(NOT MSVC)
             target_link_libraries(test_install_surface_natural_failure PRIVATE m)
         endif()
         add_test(NAME install_surface_natural_failure COMMAND test_install_surface_natural_failure)
+        add_executable(test_surface_restore
+            tests/test_surface_restore.c
+            src/gl/gl_renderer.c
+            src/gl_common/gl_common.c
+            src/noop_renderer.c
+            src/snapshot/capture_surfaces.c
+            src/snapshot/capture_surfaces_meta.c
+            src/snapshot/vssnap.c
+            src/snapshot/vssnap_chunks.c
+            src/snapshot/sha256.c
+            src/backends/sdl2.c
+            src/default_font/default_font.c
+            src/default_font/jetbrains_mono_extrabold_font.c
+            src/log.c
+            src/gettime.c
+        )
+        target_include_directories(test_surface_restore PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gl
+            ${CMAKE_SOURCE_DIR}/src/gl_common
+            ${CMAKE_SOURCE_DIR}/src/image
+            ${CMAKE_SOURCE_DIR}/vendor/glad/include
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/image
+            ${SDL2_INCLUDE_DIRS}
+        )
+        target_link_directories(test_surface_restore PRIVATE ${SDL2_LIBRARY_DIRS})
+        target_link_libraries(test_surface_restore PRIVATE glad butterscotch_miniz ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(TARGET butterscotch_asan_opts)
+            target_link_libraries(test_surface_restore PRIVATE butterscotch_asan_opts)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(test_surface_restore PRIVATE m)
+        endif()
+        add_test(NAME surface_restore COMMAND test_surface_restore)
     endif()
 
     # rr2-C-P1-10: compile every install/teardown workload translation unit
@@ -1450,6 +1490,7 @@ if(PLATFORM STREQUAL "cli")
         src/snapshot/capture_input.c
         src/snapshot/capture_layers.c
         src/snapshot/capture_vspc.c
+        src/snapshot/capture_surfaces.c
         src/snapshot/capture_surfaces_meta.c
         src/snapshot/capture_semantic.c
         src/snapshot/install.c

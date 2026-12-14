@@ -3156,6 +3156,8 @@ DataWin* DataWin_parse(const char* filePath, DataWinParserOptions options) {
         }
     }
 
+    dw->originalFontCount = dw->font.count;
+
     // If lazy-loading rooms, keep the file handle open for DataWin_loadRoomPayload, otherwise close it now
     dw->lazyLoadRooms = options.lazyLoadRooms;
     dw->hasOriginalRoomMeta = options.parseRoom;

@@ -70,11 +70,15 @@ typedef struct Runner Runner;
 
 // Logical surface-table slot used by the optional atomic install hook.
 // present == false requires width == height == 0 and preserves an append-only
-// tombstone position; present == true requires positive dimensions.
+// tombstone position; present == true requires positive dimensions. pixels is
+// an optional transient top-down RGBA8 payload owned by the caller; when it is
+// non-null, pixelLength must be exactly width * height * 4.
 typedef struct {
     bool present;
     int32_t width;
     int32_t height;
+    const uint8_t* pixels;
+    uint64_t pixelLength;
 } RendererSurfaceInstallSlot;
 
 typedef struct {
@@ -216,6 +220,10 @@ typedef struct {
     // guessing backend-private state.
     uint32_t (*surfaceSlotCount)(Renderer* renderer);
     bool (*installSurfaceTable)(Renderer* renderer, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char** outError);
+    // Optional static asset-count validator for semantic surface capture.
+    // It fails closed when renderer or data.win texture page, TPAG, or sprite
+    // inventory counts have diverged from their parse-time originals.
+    bool (*validateStaticAssetCounts)(Renderer* renderer, const char** outError);
     float (*getSurfaceWidth)(Renderer* renderer, int32_t surfaceID);
     float (*getSurfaceHeight)(Renderer* renderer, int32_t surfaceID);
     void (*drawSurface)(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha);

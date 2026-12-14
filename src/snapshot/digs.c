@@ -295,6 +295,19 @@ bool vssnap_digs_compute(const VssnapDigsSource *source, VssnapDigs *outDigs) {
   return true;
 }
 
+const char *vssnap_digs_channel_name(uint32_t channel) {
+  /* Canonical DIGS channel-name table. These names are oracle contract keys
+   * shared by the snapdump JSON renderer and the engine post-frame sidecar
+   * writer; the python oracle tests pin them exactly, era slots included. */
+  static const char *const names[VSSNAP_DIGS_CHANNEL_COUNT] = {
+      "graph_objects", "statics", "ds_pools", "buffers", "mp_grids", "rng",
+      "ini", "input", "room_layers", "persistent_rooms", "inst_core",
+      "time_base", "vspc", "surface_future", "audio_future", "renderer_future"};
+  if (channel >= VSSNAP_DIGS_CHANNEL_COUNT)
+    return NULL;
+  return names[channel];
+}
+
 const char *vssnap_digs_validate_wire_shape(const VssnapDigs *digs) {
   if (digs == NULL)
     return "DIGS object is null";

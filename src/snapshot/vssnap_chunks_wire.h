@@ -700,6 +700,11 @@ bool vssnap_digs_decode_wire_ex(const uint8_t *bytes, size_t len,
 void vssnap_digs_free(VssnapDigs *digs);
 bool vssnap_digs_compute(const VssnapDigsSource *source, VssnapDigs *outDigs);
 
+/* Canonical DIGS channel names shared by the snapdump JSON renderer and the
+ * engine post-frame sidecar writer. Returns NULL outside the 16-slot table.
+ * The names are oracle contract keys; python tests pin them exactly. */
+const char *vssnap_digs_channel_name(uint32_t channel);
+
 #ifdef __cplusplus
 }
 #endif

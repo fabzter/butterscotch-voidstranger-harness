@@ -105,6 +105,37 @@ void GLCommon_init(Renderer* renderer) {
     gl->surfaceCount = 0;
 }
 
+bool GLCommon_validateStaticAssetCounts(Renderer* renderer, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (renderer == nullptr) {
+        if (outError != nullptr) *outError = "static asset validation requires a renderer";
+        return false;
+    }
+    GLRenderer* gl = (GLRenderer*)renderer;
+    DataWin* dataWin = renderer->dataWin;
+    if (dataWin == nullptr) {
+        if (outError != nullptr) *outError = "static asset validation requires data.win inventory";
+        return false;
+    }
+    if (gl->textureCount != gl->originalTexturePageCount) {
+        if (outError != nullptr) *outError = "renderer texture page count diverged from data.win original";
+        return false;
+    }
+    if (dataWin->txtr.count != gl->originalTexturePageCount) {
+        if (outError != nullptr) *outError = "data.win TXTR count diverged from original texture page count";
+        return false;
+    }
+    if (dataWin->tpag.count != gl->originalTpagCount) {
+        if (outError != nullptr) *outError = "data.win TPAG count diverged from original";
+        return false;
+    }
+    if (dataWin->sprt.count != gl->originalSpriteCount) {
+        if (outError != nullptr) *outError = "data.win SPRT count diverged from original";
+        return false;
+    }
+    return true;
+}
+
 void GLCommon_destroy(Renderer* renderer) {
     GLRenderer* gl = (GLRenderer*)renderer;
     VMBuiltins_resetD3D(renderer);
@@ -356,6 +387,37 @@ static void glCommon_freeSurfaceArrays(GLuint* surfaces, GLuint* surfaceTexture,
     free(surfaceDepth);
 }
 
+bool glCommon_uploadSurfaceRgbaTopDown(GLuint texture, int32_t width, int32_t height, const uint8_t* rgba) {
+    if (texture == 0 || width <= 0 || height <= 0 || rgba == nullptr) return false;
+    uint64_t rowBytes64 = (uint64_t)(uint32_t)width * UINT64_C(4);
+    uint64_t totalBytes64 = rowBytes64 * (uint64_t)(uint32_t)height;
+    if (totalBytes64 == 0 || totalBytes64 > SIZE_MAX) return false;
+    size_t rowBytes = (size_t)rowBytes64;
+    size_t totalBytes = (size_t)totalBytes64;
+    uint8_t* flipped = (uint8_t*)malloc(totalBytes);
+    if (flipped == nullptr) return false;
+    for (int32_t y = 0; y < height; y++) {
+        memcpy(flipped + (size_t)y * rowBytes,
+               rgba + (size_t)(height - 1 - y) * rowBytes,
+               rowBytes);
+    }
+
+    GLint previousTexture = 0;
+    GLint previousUnpackAlignment = 4;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &previousUnpackAlignment);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    while (glGetError() != GL_NO_ERROR) {
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
+    GLenum uploadError = glGetError();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, previousUnpackAlignment);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+    free(flipped);
+    return uploadError == GL_NO_ERROR;
+}
+
 bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError) {
     if (outError != nullptr) *outError = nullptr;
     if (gl == nullptr || (slots == nullptr && slotCount != 0u))
@@ -367,8 +429,19 @@ bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSl
         if (!slots[i].present) {
             if (slots[i].width != 0 || slots[i].height != 0)
                 return glCommon_surfaceInstallError(outError, "gl surface install tombstone dimensions must be zero");
-        } else if (slots[i].width <= 0 || slots[i].height <= 0) {
-            return glCommon_surfaceInstallError(outError, "gl surface install live slot dimensions must be positive");
+            if (slots[i].pixels != nullptr || slots[i].pixelLength != 0)
+                return glCommon_surfaceInstallError(outError, "gl surface install tombstone pixel payload must be empty");
+        } else {
+            if (slots[i].width <= 0 || slots[i].height <= 0)
+                return glCommon_surfaceInstallError(outError, "gl surface install live slot dimensions must be positive");
+            bool hasPixels = slots[i].pixels != nullptr || slots[i].pixelLength != 0;
+            if (hasPixels) {
+                if (slots[i].pixels == nullptr || slots[i].pixelLength == 0)
+                    return glCommon_surfaceInstallError(outError, "gl surface install pixel payload is incomplete");
+                uint64_t expectedLength = (uint64_t)(uint32_t)slots[i].width * (uint64_t)(uint32_t)slots[i].height * UINT64_C(4);
+                if (slots[i].pixelLength != expectedLength)
+                    return glCommon_surfaceInstallError(outError, "gl surface install pixel payload length mismatch");
+            }
         }
     }
     if (serializedApplicationSurfaceId != APPLICATION_SURFACE_ID) {
@@ -452,6 +525,11 @@ bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSl
         }
         newSurfaceWidth[i] = width;
         newSurfaceHeight[i] = height;
+        if (slots[i].pixels != nullptr &&
+            !glCommon_uploadSurfaceRgbaTopDown(newSurfaceTexture[i], width, height, slots[i].pixels)) {
+            failureMessage = "gl surface install pixel upload failed";
+            break;
+        }
     }
 
     if (failureMessage != nullptr) {
@@ -624,24 +702,7 @@ bool GLCommon_surfaceSetPixels(Renderer* renderer, int32_t surfaceId, const uint
 
     // Complete queued draws before replacing the pixels of their render target.
     renderer->vtable->flush(renderer);
-
-    size_t rowBytes = (size_t)w * 4;
-    uint8_t* flipped = (uint8_t*)safeMalloc(rowBytes * (size_t)h);
-    for (int32_t y = 0; y < h; y++) {
-        memcpy(flipped + (size_t)y * rowBytes, rgba + (size_t)(h - 1 - y) * rowBytes, rowBytes);
-    }
-
-    GLint previousTexture = 0;
-    GLint previousUnpackAlignment = 4;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &previousUnpackAlignment);
-    glBindTexture(GL_TEXTURE_2D, gl->surfaceTexture[surfaceId]);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, previousUnpackAlignment);
-    glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
-    free(flipped);
-    return true;
+    return glCommon_uploadSurfaceRgbaTopDown(gl->surfaceTexture[surfaceId], w, h, rgba);
 }
 
 void GLCommon_surfaceUploadPixels(Renderer* renderer, int32_t surfaceId, int32_t w, int32_t h, const uint8_t* rgba) {

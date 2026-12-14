@@ -69,6 +69,15 @@ typedef void (*GLCommonSurfaceDepthDeleteFunc)(GLuint depth);
 // parallel array is kept synchronized through the depth callbacks.
 bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError);
 
+// Validates that renderer and data.win static asset inventories still match
+// the counts captured during renderer initialization.
+bool GLCommon_validateStaticAssetCounts(Renderer* renderer, const char** outError);
+
+// Uploads one top-down RGBA8 logical image to an existing texture using the
+// bottom-up row order required by GL. Returns false when allocation or the GL
+// upload itself fails; texture binding and unpack alignment are restored.
+bool glCommon_uploadSurfaceRgbaTopDown(GLuint texture, int32_t width, int32_t height, const uint8_t* rgba);
+
 #if ENABLE_P1B_SPIKES
 // Spike-only save-state seam: deletes every surface FBO/color texture and resets the
 // common parallel surface arrays to empty. Backend-specific resources (for example

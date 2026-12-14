@@ -20,8 +20,14 @@ typedef struct {
     int32_t *surfaceWidths;
     int32_t *surfaceHeights;
     bool *surfaceExistsFlag;
+    uint8_t **surfacePixels;
+    size_t *surfacePixelLengths;
     uint32_t surfaceCount;
     uint32_t surfaceCapacity;
+
+    uint32_t originalTexturePageCount;
+    uint32_t originalTpagCount;
+    uint32_t originalSpriteCount;
 
     // GPU state shadows (returned by getters, mutated by setters)
     bool blendEnable;
@@ -42,10 +48,14 @@ static void noopEnsureSurfaceCapacity(NoopRenderer *noop, uint32_t needed) {
     noop->surfaceWidths = (int32_t *)safeRealloc(noop->surfaceWidths, newCap * sizeof(int32_t));
     noop->surfaceHeights = (int32_t *)safeRealloc(noop->surfaceHeights, newCap * sizeof(int32_t));
     noop->surfaceExistsFlag = (bool *)safeRealloc(noop->surfaceExistsFlag, newCap * sizeof(bool));
+    noop->surfacePixels = (uint8_t **)safeRealloc(noop->surfacePixels, newCap * sizeof(uint8_t *));
+    noop->surfacePixelLengths = (size_t *)safeRealloc(noop->surfacePixelLengths, newCap * sizeof(size_t));
     for (uint32_t i = noop->surfaceCapacity; i < newCap; i++) {
         noop->surfaceWidths[i] = 0;
         noop->surfaceHeights[i] = 0;
         noop->surfaceExistsFlag[i] = false;
+        noop->surfacePixels[i] = nullptr;
+        noop->surfacePixelLengths[i] = 0;
     }
     noop->surfaceCapacity = newCap;
     if (needed > noop->surfaceCount) noop->surfaceCount = needed;
@@ -55,6 +65,12 @@ static void noopEnsureSurfaceCapacity(NoopRenderer *noop, uint32_t needed) {
 
 static void noopInit(Renderer *renderer, DataWin *dataWin) {
     renderer->dataWin = dataWin;
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (dataWin != nullptr) {
+        noop->originalTexturePageCount = dataWin->txtr.count;
+        noop->originalTpagCount = dataWin->tpag.count;
+        noop->originalSpriteCount = dataWin->sprt.count;
+    }
     Matrix4f world;
     Matrix4f_identity(&world);
     renderer->gmlMatrices[MATRIX_WORLD] = world;
@@ -64,10 +80,42 @@ static void noopInit(Renderer *renderer, DataWin *dataWin) {
 static void noopDestroy(Renderer *renderer) {
     VMBuiltins_resetD3D(renderer);
     NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (noop->surfacePixels != nullptr) {
+        for (uint32_t i = 0; i < noop->surfaceCapacity; i++) free(noop->surfacePixels[i]);
+    }
+    free(noop->surfacePixels);
+    free(noop->surfacePixelLengths);
     free(noop->surfaceWidths);
     free(noop->surfaceHeights);
     free(noop->surfaceExistsFlag);
     free(noop);
+}
+
+static bool noopValidateStaticAssetCounts(Renderer *renderer, const char **outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (renderer == nullptr) {
+        if (outError != nullptr) *outError = "noop static asset validation requires a renderer";
+        return false;
+    }
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    DataWin *dataWin = renderer->dataWin;
+    if (dataWin == nullptr) {
+        if (outError != nullptr) *outError = "noop static asset validation requires data.win inventory";
+        return false;
+    }
+    if (dataWin->txtr.count != noop->originalTexturePageCount) {
+        if (outError != nullptr) *outError = "data.win TXTR count diverged from original texture page count";
+        return false;
+    }
+    if (dataWin->tpag.count != noop->originalTpagCount) {
+        if (outError != nullptr) *outError = "data.win TPAG count diverged from original";
+        return false;
+    }
+    if (dataWin->sprt.count != noop->originalSpriteCount) {
+        if (outError != nullptr) *outError = "data.win SPRT count diverged from original";
+        return false;
+    }
+    return true;
 }
 
 static void noopBeginFrame(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t gameW, MAYBE_UNUSED int32_t gameH, MAYBE_UNUSED int32_t windowW, MAYBE_UNUSED int32_t windowH) {}
@@ -168,6 +216,17 @@ static int32_t noopCreateSurface(Renderer *renderer, int32_t width, int32_t heig
     noop->surfaceWidths[id] = width;
     noop->surfaceHeights[id] = height;
     noop->surfaceExistsFlag[id] = true;
+    free(noop->surfacePixels[id]);
+    noop->surfacePixels[id] = nullptr;
+    noop->surfacePixelLengths[id] = 0;
+    if (width > 0 && height > 0) {
+        uint64_t length64 = (uint64_t)(uint32_t)width * (uint64_t)(uint32_t)height * UINT64_C(4);
+        if (length64 <= SIZE_MAX) {
+            size_t length = (size_t)length64;
+            noop->surfacePixels[id] = (uint8_t *)safeCalloc(1, length);
+            noop->surfacePixelLengths[id] = length;
+        }
+    }
     return (int32_t)id;
 }
 static bool noopSurfaceExists(Renderer *renderer, int32_t surfaceID) {
@@ -186,6 +245,11 @@ static uint32_t noopSurfaceSlotCount(Renderer *renderer) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     return noop == nullptr ? 0u : noop->surfaceCount;
 }
+static void noopFreeSurfacePixelSlots(uint8_t **pixels, uint32_t count) {
+    if (pixels == nullptr) return;
+    for (uint32_t i = 0; i < count; i++) free(pixels[i]);
+}
+
 static bool noopInstallSurfaceTable(Renderer *renderer, const RendererSurfaceInstallSlot *slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char **outError) {
     if (outError != nullptr) *outError = nullptr;
     NoopRenderer *noop = (NoopRenderer *)renderer;
@@ -199,9 +263,27 @@ static bool noopInstallSurfaceTable(Renderer *renderer, const RendererSurfaceIns
                 if (outError != nullptr) *outError = "noop surface install tombstone dimensions must be zero";
                 return false;
             }
-        } else if (slots[i].width <= 0 || slots[i].height <= 0) {
-            if (outError != nullptr) *outError = "noop surface install live slot dimensions must be positive";
-            return false;
+            if (slots[i].pixels != nullptr || slots[i].pixelLength != 0) {
+                if (outError != nullptr) *outError = "noop surface install tombstone pixel payload must be empty";
+                return false;
+            }
+        } else {
+            if (slots[i].width <= 0 || slots[i].height <= 0) {
+                if (outError != nullptr) *outError = "noop surface install live slot dimensions must be positive";
+                return false;
+            }
+            bool hasPixels = slots[i].pixels != nullptr || slots[i].pixelLength != 0;
+            if (hasPixels) {
+                if (slots[i].pixels == nullptr || slots[i].pixelLength == 0) {
+                    if (outError != nullptr) *outError = "noop surface install pixel payload is incomplete";
+                    return false;
+                }
+                uint64_t expectedLength = (uint64_t)(uint32_t)slots[i].width * (uint64_t)(uint32_t)slots[i].height * UINT64_C(4);
+                if (slots[i].pixelLength != expectedLength) {
+                    if (outError != nullptr) *outError = "noop surface install pixel payload length mismatch";
+                    return false;
+                }
+            }
         }
     }
     if (serializedApplicationSurfaceId != APPLICATION_SURFACE_ID) {
@@ -217,14 +299,20 @@ static bool noopInstallSurfaceTable(Renderer *renderer, const RendererSurfaceIns
     int32_t *widths = nullptr;
     int32_t *heights = nullptr;
     bool *exists = nullptr;
+    uint8_t **pixels = nullptr;
+    size_t *pixelLengths = nullptr;
     if (slotCount != 0u) {
         widths = (int32_t *)calloc((size_t)slotCount, sizeof(int32_t));
         heights = (int32_t *)calloc((size_t)slotCount, sizeof(int32_t));
         exists = (bool *)calloc((size_t)slotCount, sizeof(bool));
-        if (widths == nullptr || heights == nullptr || exists == nullptr) {
+        pixels = (uint8_t **)calloc((size_t)slotCount, sizeof(uint8_t *));
+        pixelLengths = (size_t *)calloc((size_t)slotCount, sizeof(size_t));
+        if (widths == nullptr || heights == nullptr || exists == nullptr || pixels == nullptr || pixelLengths == nullptr) {
             free(widths);
             free(heights);
             free(exists);
+            free(pixels);
+            free(pixelLengths);
             if (outError != nullptr) *outError = "noop surface install allocation failed";
             return false;
         }
@@ -232,15 +320,46 @@ static bool noopInstallSurfaceTable(Renderer *renderer, const RendererSurfaceIns
             widths[i] = slots[i].present ? slots[i].width : 0;
             heights[i] = slots[i].present ? slots[i].height : 0;
             exists[i] = slots[i].present;
+            if (!slots[i].present) continue;
+            uint64_t length64 = (uint64_t)(uint32_t)slots[i].width * (uint64_t)(uint32_t)slots[i].height * UINT64_C(4);
+            if (length64 == 0 || length64 > SIZE_MAX) {
+                noopFreeSurfacePixelSlots(pixels, slotCount);
+                free(widths);
+                free(heights);
+                free(exists);
+                free(pixels);
+                free(pixelLengths);
+                if (outError != nullptr) *outError = "noop surface install pixel payload exceeds host range";
+                return false;
+            }
+            size_t length = (size_t)length64;
+            pixels[i] = (uint8_t *)calloc(1, length);
+            if (pixels[i] == nullptr) {
+                noopFreeSurfacePixelSlots(pixels, slotCount);
+                free(widths);
+                free(heights);
+                free(exists);
+                free(pixels);
+                free(pixelLengths);
+                if (outError != nullptr) *outError = "noop surface install allocation failed";
+                return false;
+            }
+            if (slots[i].pixels != nullptr) memcpy(pixels[i], slots[i].pixels, length);
+            pixelLengths[i] = length;
         }
     }
 
+    noopFreeSurfacePixelSlots(noop->surfacePixels, noop->surfaceCapacity);
+    free(noop->surfacePixels);
+    free(noop->surfacePixelLengths);
     free(noop->surfaceWidths);
     free(noop->surfaceHeights);
     free(noop->surfaceExistsFlag);
     noop->surfaceWidths = widths;
     noop->surfaceHeights = heights;
     noop->surfaceExistsFlag = exists;
+    noop->surfacePixels = pixels;
+    noop->surfacePixelLengths = pixelLengths;
     noop->surfaceCount = slotCount;
     noop->surfaceCapacity = slotCount;
     return true;
@@ -266,6 +385,17 @@ static void noopSurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t wid
     if (!noop->surfaceExistsFlag[surfaceID]) return;
     noop->surfaceWidths[surfaceID] = width;
     noop->surfaceHeights[surfaceID] = height;
+    free(noop->surfacePixels[surfaceID]);
+    noop->surfacePixels[surfaceID] = nullptr;
+    noop->surfacePixelLengths[surfaceID] = 0;
+    if (width > 0 && height > 0) {
+        uint64_t length64 = (uint64_t)(uint32_t)width * (uint64_t)(uint32_t)height * UINT64_C(4);
+        if (length64 <= SIZE_MAX) {
+            size_t length = (size_t)length64;
+            noop->surfacePixels[surfaceID] = (uint8_t *)safeCalloc(1, length);
+            noop->surfacePixelLengths[surfaceID] = length;
+        }
+    }
 }
 static void noopSurfaceFree(Renderer *renderer, int32_t surfaceID) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
@@ -273,10 +403,19 @@ static void noopSurfaceFree(Renderer *renderer, int32_t surfaceID) {
     noop->surfaceExistsFlag[surfaceID] = false;
     noop->surfaceWidths[surfaceID] = 0;
     noop->surfaceHeights[surfaceID] = 0;
+    free(noop->surfacePixels[surfaceID]);
+    noop->surfacePixels[surfaceID] = nullptr;
+    noop->surfacePixelLengths[surfaceID] = 0;
 }
 static void noopSurfaceCopy(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t destSurfaceID, MAYBE_UNUSED int32_t destX, MAYBE_UNUSED int32_t destY, MAYBE_UNUSED int32_t srcSurfaceID, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED bool part) {}
-static bool noopSurfaceGetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED uint8_t *outRGBA) {
-    return false;
+static bool noopSurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t *outRGBA) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (noop == nullptr || outRGBA == nullptr || surfaceID < 0 || (uint32_t)surfaceID >= noop->surfaceCount) return false;
+    if (!noop->surfaceExistsFlag[surfaceID] || noop->surfacePixels == nullptr || noop->surfacePixels[surfaceID] == nullptr) return false;
+    uint64_t expectedLength = (uint64_t)(uint32_t)noop->surfaceWidths[surfaceID] * (uint64_t)(uint32_t)noop->surfaceHeights[surfaceID] * UINT64_C(4);
+    if (expectedLength == 0 || expectedLength > SIZE_MAX || noop->surfacePixelLengths[surfaceID] != (size_t)expectedLength) return false;
+    memcpy(outRGBA, noop->surfacePixels[surfaceID], (size_t)expectedLength);
+    return true;
 }
 static void noopDrawTiledPart(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED float dstX, MAYBE_UNUSED float dstY, MAYBE_UNUSED float dstW, MAYBE_UNUSED float dstH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
 
@@ -379,6 +518,7 @@ Renderer* NoopRenderer_create(void) {
     noopVtable.ensureApplicationSurface = noopEnsureApplicationSurface;
     noopVtable.surfaceSlotCount = noopSurfaceSlotCount;
     noopVtable.installSurfaceTable = noopInstallSurfaceTable;
+    noopVtable.validateStaticAssetCounts = noopValidateStaticAssetCounts;
     noopVtable.getSurfaceWidth = noopGetSurfaceWidth;
     noopVtable.getSurfaceHeight = noopGetSurfaceHeight;
     noopVtable.drawSurface = noopDrawSurface;
