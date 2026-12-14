@@ -57,21 +57,29 @@ static inline char *normalizePath(const char *path) {
 // root + canonical path is CONTAINED in that root structurally - string
 // concatenation can no longer smuggle traversal into either the save area or
 // the bundle probe.
-static char *canonicalizeRelativePath(const char *normalized) {
+// Lexical normalization with POSIX normpath semantics for relative paths:
+// empty and '.' components drop; '..' cancels the nearest preceding NORMAL
+// component when one exists; '..' components with nothing left to cancel are
+// preserved literally at the front. The canonical form never carries a
+// trailing separator, including when a terminal '..' pop rewinds over one.
+// *outEscapes reports whether the canonical form begins with a preserved
+// '..' - i.e. the input lexically escapes the reference root it is resolved
+// against. Returns nullptr only for absurdly deep inputs, which are refused
+// rather than silently truncated. The write cursor never overtakes the read
+// cursor, so the in-place compaction into a copy of the input is safe.
+static char *canonicalizeNormalize(const char *normalized, bool *outEscapes) {
+  if (outEscapes)
+    *outEscapes = false;
   if (normalized == nullptr)
     return nullptr;
-  // Components are written back into the same buffer with a write cursor
-  // that never overtakes the read cursor, so this is a safe in-place pass.
   char *result = safeStrdup(normalized);
   size_t componentOffsets[64];
+  bool componentIsParent[64];
   size_t depth = 0;
   size_t writeLen = 0;
-  bool escape = false;
-  const char *cursor = result;
-  // Iterate over the ORIGINAL string, not the mutated output.
-  char *copy = safeStrdup(normalized);
-  cursor = copy;
-  while (*cursor != '\0' && !escape) {
+  bool overflow = false;
+  const char *cursor = normalized;
+  while (*cursor != '\0' && !overflow) {
     while (*cursor == '/')
       cursor++;
     if (*cursor == '\0')
@@ -83,37 +91,70 @@ static char *canonicalizeRelativePath(const char *normalized) {
     if (len == 1 && start[0] == '.')
       continue;
     if (len == 2 && start[0] == '.' && start[1] == '.') {
-      if (depth == 0) {
-        escape = true;
+      if (depth > 0 && !componentIsParent[depth - 1]) {
+        depth--;
+        writeLen = componentOffsets[depth];
+        // The separator that preceded the popped component belongs to the
+        // popped context, not to what precedes it: drop it so a terminal
+        // pop cannot leave a trailing slash (e.g. 'x/../' canonicalizes to
+        // the empty form, and 'a/x/../' to 'a').
+        if (writeLen > 0 && result[writeLen - 1] == '/')
+          writeLen--;
+        continue;
+      }
+      // Nothing cancellable precedes this '..': preserve it literally so
+      // paths legitimately located above the reference root (round-tripped
+      // resolver output for parent-relative roots, roots themselves
+      // spelled with traversal) keep a canonical keyable form.
+      if (depth >= 64) {
+        overflow = true;
         break;
       }
-      depth--;
-      // Rewind the write cursor to the START of the popped component, which
-      // is exactly where it began; everything past it was the component
-      // itself.
-      writeLen = componentOffsets[depth];
+      if (writeLen != 0 && result[writeLen - 1] != '/')
+        result[writeLen++] = '/';
+      componentOffsets[depth] = writeLen;
+      componentIsParent[depth] = true;
+      memmove(result + writeLen, "..", 2);
+      writeLen += 2;
+      depth++;
       continue;
     }
     if (depth >= 64) {
       // Absurdly deep paths are not legitimate game asset paths; refuse
       // them rather than silently truncating containment accounting.
-      escape = true;
+      overflow = true;
       break;
     }
     if (writeLen != 0 && result[writeLen - 1] != '/')
       result[writeLen++] = '/';
     componentOffsets[depth] = writeLen;
+    componentIsParent[depth] = false;
     memmove(result + writeLen, start, len);
     writeLen += len;
     depth++;
   }
-  free(copy);
-  if (escape) {
+  if (overflow) {
     free(result);
     return nullptr;
   }
   result[writeLen] = '\0';
+  if (outEscapes)
+    *outEscapes = depth > 0 && componentIsParent[0];
   return result;
+}
+
+
+// Strict form for logical caller input: any path that lexically escapes its
+// reference root is refused. All upward navigation that stays at or below
+// the root canonicalizes fine; only net escapes are rejected.
+static char *canonicalizeRelativePath(const char *normalized) {
+  bool escapes = false;
+  char *canonical = canonicalizeNormalize(normalized, &escapes);
+  if (canonical != nullptr && escapes) {
+    free(canonical);
+    return nullptr;
+  }
+  return canonical;
 }
 
 
@@ -121,11 +162,14 @@ static bool isAbsolute(const char *path);
 
 // Canonical comparison key for an overlay root, or nullptr when the fast path
 // can never fire for it: absolute roots (every candidate reaching the fast
-// path is relative and can never canonically sit inside an absolute root) and
-// roots whose own lexical form escapes upward (a canonical input never carries
-// leading traversal, so such a root can never match either). Dot roots key to
-// the empty string, which the matcher treats as no-match. The key has no
-// trailing slash.
+// path is relative and can never canonically sit inside an absolute root).
+// Non-absolute roots key through the LENIENT normalizer so root spellings
+// that legitimately involve upward navigation ('../save', 'oddsave/x/..')
+// still produce a canonical key in the same canonical form the round-trip
+// recognition pass canonicalizes resolver output into. Dot roots key to the
+// empty string, which the matcher treats as no-match. The key has no
+// trailing slash: the normalizer strips separators left behind by terminal
+// '..' cancellation.
 static char *canonicalRootKey(const char *rootWithTrailingSlash) {
   if (isAbsolute(rootWithTrailingSlash))
     return nullptr;
@@ -133,7 +177,7 @@ static char *canonicalRootKey(const char *rootWithTrailingSlash) {
   size_t len = strlen(copy);
   while (len > 0 && copy[len - 1] == '/')
     copy[--len] = '\0';
-  char *canonical = canonicalizeRelativePath(copy);
+  char *canonical = canonicalizeNormalize(copy, nullptr);
   free(copy);
   return canonical;
 }
@@ -252,26 +296,35 @@ static char *resolveForRead(OverlayFileSystem *ofs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  char *canonical = canonicalizeRelativePath(normalized);
+  bool lexicallyEscapes = false;
+  char *canonical = canonicalizeNormalize(normalized, &lexicallyEscapes);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
 
   // Already-resolved round-trips: resolution output for a RELATIVE root is
   // itself relative and re-enters here as input. Recognize it by canonical
-  // containment, never by raw lexical prefix: canonicalization runs first,
-  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
-  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
-  // through to ordinary logical containment instead of being trusted.
-  // Stripping the root and re-resolving the remainder as a logical path
-  // applies save-side symlink containment and hermetic positive-list
-  // filtering uniformly to round-tripped paths.
+  // containment, never by raw lexical prefix and never by refusing upward
+  // navigation before matching: canonicalization is lenient normpath, so a
+  // parent-relative root's own output ('../save/present.txt' when the save
+  // folder is '../save') matches its canonical key ('../save'), while
+  // traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and
+  // fails every key. Whatever no key matches is logical input, where any
+  // lexical escape past the reference root is refused: the traversal
+  // discipline is unchanged for non-contained paths. Stripping the root
+  // and re-resolving the remainder as a logical path applies save-side
+  // symlink containment and hermetic positive-list filtering uniformly to
+  // round-tripped paths.
   char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
     remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
+  } else if (lexicallyEscapes) {
+    free(canonical);
+    return nullptr;
   }
 
   char *saveFull = joinPath(ofs->savePath, canonical);
@@ -327,26 +380,35 @@ static char *resolveForWrite(OverlayFileSystem *ofs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  char *canonical = canonicalizeRelativePath(normalized);
+  bool lexicallyEscapes = false;
+  char *canonical = canonicalizeNormalize(normalized, &lexicallyEscapes);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
 
   // Already-resolved round-trips: resolution output for a RELATIVE root is
   // itself relative and re-enters here as input. Recognize it by canonical
-  // containment, never by raw lexical prefix: canonicalization runs first,
-  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
-  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
-  // through to ordinary logical containment instead of being trusted.
-  // Stripping the root and re-resolving the remainder as a logical path
-  // applies save-side symlink containment and hermetic positive-list
-  // filtering uniformly to round-tripped paths.
+  // containment, never by raw lexical prefix and never by refusing upward
+  // navigation before matching: canonicalization is lenient normpath, so a
+  // parent-relative root's own output ('../save/present.txt' when the save
+  // folder is '../save') matches its canonical key ('../save'), while
+  // traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and
+  // fails every key. Whatever no key matches is logical input, where any
+  // lexical escape past the reference root is refused: the traversal
+  // discipline is unchanged for non-contained paths. Stripping the root
+  // and re-resolving the remainder as a logical path applies save-side
+  // symlink containment and hermetic positive-list filtering uniformly to
+  // round-tripped paths.
   char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
     remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
+  } else if (lexicallyEscapes) {
+    free(canonical);
+    return nullptr;
   }
 
   char *full = joinPath(ofs->savePath, canonical);
@@ -396,26 +458,35 @@ static char *overlayResolvePath(FileSystem *fs, const char *relativePath) {
   if (isAbsolute(normalized))
     return normalized;
 
-  char *canonical = canonicalizeRelativePath(normalized);
+  bool lexicallyEscapes = false;
+  char *canonical = canonicalizeNormalize(normalized, &lexicallyEscapes);
   free(normalized);
   if (canonical == nullptr)
     return nullptr;
 
   // Already-resolved round-trips: resolution output for a RELATIVE root is
   // itself relative and re-enters here as input. Recognize it by canonical
-  // containment, never by raw lexical prefix: canonicalization runs first,
-  // so traversal disguised behind a root prefix (the R2-F1 escape, e.g.
-  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and falls
-  // through to ordinary logical containment instead of being trusted.
-  // Stripping the root and re-resolving the remainder as a logical path
-  // applies save-side symlink containment and hermetic positive-list
-  // filtering uniformly to round-tripped paths.
+  // containment, never by raw lexical prefix and never by refusing upward
+  // navigation before matching: canonicalization is lenient normpath, so a
+  // parent-relative root's own output ('../save/present.txt' when the save
+  // folder is '../save') matches its canonical key ('../save'), while
+  // traversal disguised behind a root prefix (the R2-F1 escape, e.g.
+  // "relsave/../relbundle/loose.txt") collapses AWAY from the root and
+  // fails every key. Whatever no key matches is logical input, where any
+  // lexical escape past the reference root is refused: the traversal
+  // discipline is unchanged for non-contained paths. Stripping the root
+  // and re-resolving the remainder as a logical path applies save-side
+  // symlink containment and hermetic positive-list filtering uniformly to
+  // round-tripped paths.
   char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
     remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
+  } else if (lexicallyEscapes) {
+    free(canonical);
+    return nullptr;
   }
 
   if (!ofs->hermeticSaveReads) {

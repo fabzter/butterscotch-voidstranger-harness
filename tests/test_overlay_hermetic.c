@@ -575,6 +575,196 @@ static bool test_relative_root_prefix_containment(void) {
   return true;
 }
 
+
+// Round-3 regression pinning (rereview2 R3-F0/R3-F1): overlay roots spelled
+// with upward navigation are VALID configurations - '--save-folder ../save'
+// is the documented shape for portable installs, and 'oddsave/x/..' is a
+// legal if unusual spelling of 'oddsave'. Resolution output for such roots
+// re-enters the overlay carrying those parent components verbatim, so the
+// canonical round-trip recognition must match it against keys that share
+// the same canonical form. Simultaneously the round-2 traversal discipline
+// must hold for every input that is NOT canonically contained in a root.
+// Each phase pins both properties for one spelling class.
+static bool test_parent_relative_root_roundtrips(void) {
+  char dirTemplate[] = "/tmp/overlay-pardot-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "pardot fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+  // work/ is the probe cwd; the parent-relative roots live beside it.
+  join(path, sizeof(path), root, "work");
+  CHECK(make_dir(path), "work mkdir failed");
+  join(path, sizeof(path), root, "parentsave");
+  CHECK(make_dir(path), "parentsave mkdir failed");
+  join(path, sizeof(path), root, "parentbundle");
+  CHECK(make_dir(path), "parentbundle mkdir failed");
+  join(path, sizeof(path), root, "eviloutside");
+  CHECK(make_dir(path), "eviloutside mkdir failed");
+
+  join(file, sizeof(file), root, "parentsave/present.txt");
+  CHECK(write_file(file, "parent-save-contents"), "seed parentsave file failed");
+  join(file, sizeof(file), root, "parentbundle/voidstranger_data.csv");
+  CHECK(write_file(file, "parent-csv-bytes"), "seed parentbundle csv failed");
+  join(file, sizeof(file), root, "parentbundle/undeclared.txt");
+  CHECK(write_file(file, "parent-undeclared"), "seed parentbundle loose failed");
+
+  char originalCwd[4096];
+  CHECK(getcwd(originalCwd, sizeof(originalCwd)) != NULL, "getcwd failed");
+  join(path, sizeof(path), root, "work");
+  CHECK(chdir(path) == 0, "chdir into work failed");
+
+  // ---- Phase A: leading-'..' roots ('../parentsave', '../parentbundle') ----
+  OverlayFileSystem *overlay = OverlayFileSystem_create("../parentbundle", "../parentsave");
+  char *includes[] = {"voidstranger_data.csv"};
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  // A1. Resolution output round-trips: the resolver emits '../parentsave/
+  //     present.txt' verbatim and that exact string must re-enter as the
+  //     same file. This is the OpenAL resolve-then-fileExists sequence shape
+  //     and the core R3-F0 regression.
+  char *resolved = vt->resolvePath(fs, "present.txt");
+  CHECK(resolved != NULL, "leading-dotdot: resolvePath refused save-resident file");
+  if (resolved != NULL) {
+    char *contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "parent-save-contents") == 0,
+          "leading-dotdot root round-trip read broken (R3-F0 regression)");
+    free(contents);
+    // A2. Write round-trip: writing through resolver output must update the
+    //     SAME host file, not fail and not create a nested copy.
+    bool writeOk = vt->writeFileText(fs, resolved, "parent-save-rewritten");
+    CHECK(writeOk, "leading-dotdot root round-trip write refused (R3-F0 regression)");
+    free(resolved);
+    join(file, sizeof(file), root, "parentsave/present.txt");
+    FILE *probe = fopen(file, "rb");
+    CHECK(probe != NULL, "round-trip write did not land in the real save file");
+    if (probe != NULL) {
+      char buf[64] = {0};
+      size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+      (void)n;
+      fclose(probe);
+      CHECK(strcmp(buf, "parent-save-rewritten") == 0,
+            "round-trip write landed in the wrong file");
+    }
+  }
+  // A3. Declared-include round-trip through the parent-relative bundle root.
+  resolved = vt->resolvePath(fs, "voidstranger_data.csv");
+  CHECK(resolved != NULL, "leading-dotdot: resolvePath refused declared include");
+  if (resolved != NULL) {
+    char *contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "parent-csv-bytes") == 0,
+          "leading-dotdot bundle round-trip read broken");
+    free(contents);
+    free(resolved);
+  }
+  // A4. Round-2 discipline simultaneously: non-contained escapes must still
+  //     be refused even though the canonical keys themselves carry leading
+  //     '..' components.
+  char *contents = vt->readFileText(fs, "../../eviloutside/secret.txt");
+  CHECK(contents == NULL,
+        "leading-dotdot: deeper escape above parent-relative roots not refused");
+  free(contents);
+  contents = vt->readFileText(fs, "../parentsave/../../eviloutside/secret.txt");
+  CHECK(contents == NULL,
+        "leading-dotdot: root-prefixed deeper escape not refused");
+  free(contents);
+  contents = vt->readFileText(fs, "../parentsave-evil/x.txt");
+  CHECK(contents == NULL,
+        "leading-dotdot: sibling-prefix escape not refused (component boundary)");
+  free(contents);
+  // A5. Positive-list filtering applies identically through parent-relative
+  //     bundle round-trip spellings.
+  contents = vt->readFileText(fs, "../parentbundle/undeclared.txt");
+  CHECK(contents == NULL,
+        "leading-dotdot: undeclared bundle content visible through round-trip spelling");
+  free(contents);
+  // A6. Write escape attempts through deeper traversal must not land outside.
+  bool writeOk2 = vt->writeFileText(fs, "../parentsave/../../eviloutside/w.txt", "escaped");
+  (void)writeOk2;
+  join(file, sizeof(file), root, "eviloutside/w.txt");
+  FILE *hostProbe = fopen(file, "rb");
+  CHECK(hostProbe == NULL, "leading-dotdot: write escaped onto the host");
+  if (hostProbe != NULL)
+    fclose(hostProbe);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+
+  // ---- Phase B: terminal-'..' root spelling ('oddsave/x/..' = 'oddsave') ----
+  join(path, sizeof(path), root, "work/oddsave");
+  CHECK(make_dir(path), "oddsave mkdir failed");
+  join(path, sizeof(path), root, "work/oddsave/x");
+  CHECK(make_dir(path), "oddsave/x mkdir failed");
+  join(path, sizeof(path), root, "work/termbundle");
+  CHECK(make_dir(path), "termbundle mkdir failed");
+  join(file, sizeof(file), root, "work/oddsave/present.txt");
+  CHECK(write_file(file, "odd-root-present"), "seed oddsave file failed");
+  join(file, sizeof(file), root, "work/termbundle/voidstranger_data.csv");
+  CHECK(write_file(file, "term-csv"), "seed termbundle csv failed");
+
+  overlay = OverlayFileSystem_create("termbundle", "oddsave/x/..");
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  fs = (FileSystem *)overlay;
+  vt = fs->vtable;
+
+  // B1. The exact R3-F1 evidence shape: resolver output 'oddsave/x/../
+  //     present.txt' must round-trip. Pre-fix the canonical root key kept a
+  //     trailing slash ('oddsave/') that no canonical candidate can match.
+  resolved = vt->resolvePath(fs, "present.txt");
+  CHECK(resolved != NULL, "terminal-dotdot: resolvePath refused save-resident file");
+  if (resolved != NULL) {
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "odd-root-present") == 0,
+          "terminal-dotdot root round-trip read broken (R3-F1 regression)");
+    free(contents);
+    bool writeOk3 = vt->writeFileText(fs, resolved, "odd-root-rewritten");
+    CHECK(writeOk3, "terminal-dotdot root round-trip write refused");
+    free(resolved);
+  }
+  // B2. Terminal-dotdot canonical form must not weaken escape refusal:
+  //     traversal past the denoted root is still refused.
+  contents = vt->readFileText(fs, "oddsave/x/../../../eviloutside/secret.txt");
+  CHECK(contents == NULL,
+        "terminal-dotdot: escape past denoted root not refused");
+  free(contents);
+  contents = vt->readFileText(fs, "../../eviloutside/secret.txt");
+  CHECK(contents == NULL,
+        "terminal-dotdot: plain escape not refused");
+  free(contents);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+
+  // ---- Phase C: interior-'..' root spelling ('inter/x/../y' = 'inter/y') ----
+  join(path, sizeof(path), root, "work/inter");
+  CHECK(make_dir(path), "inter mkdir failed");
+  join(path, sizeof(path), root, "work/inter/x");
+  CHECK(make_dir(path), "inter/x mkdir failed");
+  join(path, sizeof(path), root, "work/inter/y");
+  CHECK(make_dir(path), "inter/y mkdir failed");
+  join(file, sizeof(file), root, "work/inter/y/present.txt");
+  CHECK(write_file(file, "interior-root-present"), "seed inter/y file failed");
+
+  overlay = OverlayFileSystem_create("termbundle", "inter/x/../y");
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  fs = (FileSystem *)overlay;
+  vt = fs->vtable;
+
+  resolved = vt->resolvePath(fs, "present.txt");
+  CHECK(resolved != NULL, "interior-dotdot: resolvePath refused save-resident file");
+  if (resolved != NULL) {
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "interior-root-present") == 0,
+          "interior-dotdot root round-trip read broken");
+    free(contents);
+    free(resolved);
+  }
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+  CHECK(chdir(originalCwd) == 0, "failed to restore cwd");
+  return true;
+}
+
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -584,6 +774,7 @@ int main(void) {
   ok = test_hermetic_writes_and_absolute() && ok;
   ok = test_traversal_and_symlink_containment() && ok;
   ok = test_relative_root_prefix_containment() && ok;
+  ok = test_parent_relative_root_roundtrips() && ok;
 
   if (!ok)
     return 1;
