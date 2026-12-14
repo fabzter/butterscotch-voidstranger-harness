@@ -1649,6 +1649,13 @@ static bool test_capture_vspc_golden(void) {
 
     Instance* inventory = Instance_create(100001, 0, 0.0, 0.0);
     arrput(runner.instances, inventory);
+    /* Exercise the production object-bucket resolution branch, not just the
+     * fixture fallback: mirror the live instances array membership and order in
+     * a real per-object bucket table exactly as the runner's lockstep appends
+     * produce it. Every reordering in the duplicate pins below mirrors both
+     * arrays, so capture_vspc resolves through instancesByObject here. */
+    runner.instancesByObject = (Instance***) calloc(dw.objt.count, sizeof(Instance**));
+    arrput(runner.instancesByObject[0], inventory);
     DsGrid empty0 = {0};
     empty0.freed = true;
     arrput(runner.dsGridPool, empty0);
@@ -1704,6 +1711,19 @@ static bool test_capture_vspc_golden(void) {
      * ACTIVE instance in object order. */
     Instance* duplicate = Instance_create(100002, 0, 0.0, 0.0);
     arrput(runner.instances, duplicate);
+    arrput(runner.instancesByObject[0], duplicate);
+    /* The duplicate carries its own distinct grid from the start so every phase
+     * below is discriminating at its own assertion: a resolution picking the
+     * wrong instance digests the wrong grid and fails the comparison instead of
+     * erroring on a missing ds_player_info. */
+    DsGrid dupGrid = {0};
+    dupGrid.width = 23;
+    dupGrid.height = 4;
+    dupGrid.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
+    for (int i = 0; i < 23 * 4; i++) dupGrid.items[i] = RValue_makeUndefined();
+    arrput(runner.dsGridPool, dupGrid);
+    RValue* dupVarSlot = IntRValueHashMap_getOrInsertUndefined(&duplicate->selfVars, 42);
+    *dupVarSlot = RValue_makeReal(4.0);
 
     // A duplicate appended AFTER the original does not change the resolution:
     // the first active instance still wins, so the digest is the golden one.
@@ -1722,14 +1742,8 @@ static bool test_capture_vspc_golden(void) {
     // exactly as the VM's bucket-head pick would.
     runner.instances[0] = duplicate;
     runner.instances[1] = inventory;
-    DsGrid dupGrid = {0};
-    dupGrid.width = 23;
-    dupGrid.height = 4;
-    dupGrid.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
-    for (int i = 0; i < 23 * 4; i++) dupGrid.items[i] = RValue_makeUndefined();
-    arrput(runner.dsGridPool, dupGrid);
-    RValue* dupVarSlot = IntRValueHashMap_getOrInsertUndefined(&duplicate->selfVars, 42);
-    *dupVarSlot = RValue_makeReal(4.0);
+    runner.instancesByObject[0][0] = duplicate;
+    runner.instancesByObject[0][1] = inventory;
     memset(&error, 0, sizeof(error));
     CHECK(capture_vspc(&runner, &bytes, &len, &error), "VSPC leading-duplicate capture failed: %s", error.message);
     uint8_t* leadingBytes = bytes;
@@ -1759,7 +1773,10 @@ static bool test_capture_vspc_golden(void) {
     duplicate->active = true;
     runner.instances[0] = inventory;
     runner.instances[1] = duplicate;
+    runner.instancesByObject[0][0] = inventory;
+    runner.instancesByObject[0][1] = duplicate;
     arrpop(runner.instances);
+    arrpop(runner.instancesByObject[0]);
     free(duplicate->selfVars.entries);
     duplicate->selfVars.entries = nullptr;
     duplicate->selfVars.capacity = 0;
@@ -1779,11 +1796,120 @@ static bool test_capture_vspc_golden(void) {
     free(grid.items);
     arrfree(runner.dsGridPool);
     arrfree(runner.instances);
+    arrfree(runner.instancesByObject[0]);
+    free(runner.instancesByObject);
     if (inventory->selfVars.entries != nullptr) free(inventory->selfVars.entries);
     arrfree(inventory->collisionCells);
     arrfree(duplicate->collisionCells);
     free(inventory);
     free(duplicate);
+    return true;
+}
+
+/* The production pins above exercise the object-bucket branch. This companion
+ * pins the synthetic-fixture fallback (no instancesByObject table): the array
+ * scan must resolve first-active in runner->instances order and skip inactive
+ * leaders exactly like the bucket walk, so fixture-level captures cannot
+ * silently diverge from production resolution. */
+static bool test_capture_vspc_fallback_order(void) {
+    Runner runner;
+    VMContext vm;
+    DataWin dw;
+    GameObject object;
+    Variable variable;
+    memset(&runner, 0, sizeof(runner));
+    memset(&vm, 0, sizeof(vm));
+    memset(&dw, 0, sizeof(dw));
+    memset(&object, 0, sizeof(object));
+    memset(&variable, 0, sizeof(variable));
+    runner.vmContext = &vm;
+    runner.dataWin = &dw;
+    vm.runner = &runner;
+    vm.dataWin = &dw;
+    object.present = true;
+    object.name = "obj_inventory";
+    dw.objt.count = 1;
+    dw.objt.objects = &object;
+    variable.name = "ds_player_info";
+    variable.instanceType = INSTANCE_SELF;
+    variable.varID = 42;
+    dw.vari.variableCount = 1;
+    dw.vari.variables = &variable;
+
+    // Grid slot 0 belongs to the leading instance, slot 1 to the trailing one.
+    // The grids differ in exactly one lineage cell, so their digests differ.
+    DsGrid gridA = {0};
+    gridA.width = 23;
+    gridA.height = 4;
+    gridA.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
+    for (int i = 0; i < 23 * 4; i++) gridA.items[i] = RValue_makeUndefined();
+    vspc_set_cell(&gridA, 2, 0, RValue_makeReal(1.0));
+    arrput(runner.dsGridPool, gridA);
+    DsGrid gridB = {0};
+    gridB.width = 23;
+    gridB.height = 4;
+    gridB.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
+    for (int i = 0; i < 23 * 4; i++) gridB.items[i] = RValue_makeUndefined();
+    vspc_set_cell(&gridB, 2, 0, RValue_makeReal(2.0));
+    arrput(runner.dsGridPool, gridB);
+
+    Instance* leader = Instance_create(100001, 0, 0.0, 0.0);
+    arrput(runner.instances, leader);
+    RValue* leaderSlot = IntRValueHashMap_getOrInsertUndefined(&leader->selfVars, 42);
+    *leaderSlot = RValue_makeReal(0.0);
+    Instance* trailer = Instance_create(100002, 0, 0.0, 0.0);
+    arrput(runner.instances, trailer);
+    RValue* trailerSlot = IntRValueHashMap_getOrInsertUndefined(&trailer->selfVars, 42);
+    *trailerSlot = RValue_makeReal(1.0);
+
+    CaptureInstancesError error = {0};
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "fallback leader capture failed: %s", error.message);
+    VssnapVspc* leaderDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &leaderDecoded), "fallback leader decode failed");
+    CHECK(leaderDecoded->present == 1, "fallback leader resolution absent");
+    uint8_t leaderDigest[32];
+    memcpy(leaderDigest, leaderDecoded->sha256, 32);
+    vssnap_vspc_free(leaderDecoded);
+    free(bytes);
+    bytes = nullptr;
+
+    // Reordering the array must reorder the fallback resolution exactly.
+    runner.instances[0] = trailer;
+    runner.instances[1] = leader;
+    memset(&error, 0, sizeof(error));
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "fallback reordered capture failed: %s", error.message);
+    VssnapVspc* reorderedDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &reorderedDecoded), "fallback reordered decode failed");
+    CHECK(reorderedDecoded->present == 1 && memcmp(reorderedDecoded->sha256, leaderDigest, 32) != 0,
+        "fallback resolution did not follow the array order");
+    vssnap_vspc_free(reorderedDecoded);
+    free(bytes);
+    bytes = nullptr;
+
+    // An inactive leader is skipped in favour of the next active instance.
+    trailer->active = false;
+    memset(&error, 0, sizeof(error));
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "fallback inactive-leader capture failed: %s", error.message);
+    VssnapVspc* inactiveDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &inactiveDecoded), "fallback inactive-leader decode failed");
+    CHECK(inactiveDecoded->present == 1 && memcmp(inactiveDecoded->sha256, leaderDigest, 32) == 0,
+        "fallback did not skip the inactive leader");
+    vssnap_vspc_free(inactiveDecoded);
+    free(bytes);
+    bytes = nullptr;
+
+    free(gridA.items);
+    free(gridB.items);
+    arrfree(runner.dsGridPool);
+    arrfree(runner.instances);
+    if (leader->selfVars.entries != nullptr) free(leader->selfVars.entries);
+    if (trailer->selfVars.entries != nullptr) free(trailer->selfVars.entries);
+    arrfree(leader->collisionCells);
+    arrfree(trailer->collisionCells);
+    free(leader);
+    free(trailer);
     return true;
 }
 
@@ -2049,6 +2175,7 @@ int main(void) {
     if (!run_test("room decode nonfinite rejection", test_room_decode_nonfinite_rejection)) failures++;
     if (!run_test("tile provenance wire negatives", test_tile_provenance_wire_negatives)) failures++;
     if (!run_test("capture vspc golden", test_capture_vspc_golden)) failures++;
+    if (!run_test("capture vspc fallback order", test_capture_vspc_fallback_order)) failures++;
     if (!run_test("unsupported matrix", test_unsupported_matrix)) failures++;
     if (failures != 0) {
         fprintf(stderr, "capture_pools: %d test group(s) failed\n", failures);
