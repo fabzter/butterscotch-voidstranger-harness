@@ -1697,11 +1697,77 @@ static bool test_capture_vspc_golden(void) {
     vssnap_vspc_free(decoded);
     free(bytes);
 
-    // Duplicate obj_inventory hard-fails.
+    /* Duplicate obj_inventory is genuine donor game state, not an inconsistency:
+     * rm_room7 carries an authored persistent copy while the boot instance keeps
+     * traveling, so later rooms run with two live copies. Capture must resolve
+     * exactly like VM_findInstanceByTarget object-index resolution: the first
+     * ACTIVE instance in object order. */
     Instance* duplicate = Instance_create(100002, 0, 0.0, 0.0);
     arrput(runner.instances, duplicate);
-    CHECK(!capture_vspc(&runner, &bytes, &len, &error), "VSPC accepted >1 obj_inventory instance");
+
+    // A duplicate appended AFTER the original does not change the resolution:
+    // the first active instance still wins, so the digest is the golden one.
+    memset(&error, 0, sizeof(error));
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "VSPC capture with trailing duplicate failed: %s", error.message);
+    CHECK(len == 33, "VSPC trailing-duplicate payload length is %zu", len);
+    VssnapVspc* dupDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &dupDecoded), "VSPC trailing-duplicate decode failed");
+    CHECK(dupDecoded->present == 1 && memcmp(dupDecoded->sha256, expected, 32) == 0,
+        "trailing duplicate changed the resolved inventory digest");
+    vssnap_vspc_free(dupDecoded);
+    free(bytes);
+    bytes = nullptr;
+
+    // A duplicate ordered FIRST with its own distinct grid wins the resolution,
+    // exactly as the VM's bucket-head pick would.
+    runner.instances[0] = duplicate;
+    runner.instances[1] = inventory;
+    DsGrid dupGrid = {0};
+    dupGrid.width = 23;
+    dupGrid.height = 4;
+    dupGrid.items = (RValue*) calloc((size_t) 23 * 4, sizeof(RValue));
+    for (int i = 0; i < 23 * 4; i++) dupGrid.items[i] = RValue_makeUndefined();
+    arrput(runner.dsGridPool, dupGrid);
+    RValue* dupVarSlot = IntRValueHashMap_getOrInsertUndefined(&duplicate->selfVars, 42);
+    *dupVarSlot = RValue_makeReal(4.0);
+    memset(&error, 0, sizeof(error));
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "VSPC leading-duplicate capture failed: %s", error.message);
+    uint8_t* leadingBytes = bytes;
+    size_t leadingLen = len;
+    bytes = nullptr;
+    CHECK(leadingLen == 33, "VSPC leading-duplicate payload length is %zu", leadingLen);
+    VssnapVspc* leadingDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(leadingBytes, leadingLen, &leadingDecoded), "VSPC leading-duplicate decode failed");
+    CHECK(leadingDecoded->present == 1 && memcmp(leadingDecoded->sha256, expected, 32) != 0,
+        "leading duplicate did not win the resolution over the original");
+    vssnap_vspc_free(leadingDecoded);
+
+    // Deactivating the leading duplicate skips it exactly like the VM active test:
+    // resolution falls through to the original inventory and its golden digest.
+    duplicate->active = false;
+    memset(&error, 0, sizeof(error));
+    CHECK(capture_vspc(&runner, &bytes, &len, &error), "VSPC inactive-leader capture failed: %s", error.message);
+    VssnapVspc* inactiveDecoded = nullptr;
+    CHECK(vssnap_vspc_decode_wire(bytes, len, &inactiveDecoded), "VSPC inactive-leader decode failed");
+    CHECK(inactiveDecoded->present == 1 && memcmp(inactiveDecoded->sha256, expected, 32) == 0,
+        "inactive leading duplicate was not skipped in favour of the original");
+    vssnap_vspc_free(inactiveDecoded);
+    free(bytes);
+    bytes = nullptr;
+
+    // Restore the original ordering and reactivate for the remaining negative pins.
+    duplicate->active = true;
+    runner.instances[0] = inventory;
+    runner.instances[1] = duplicate;
     arrpop(runner.instances);
+    free(duplicate->selfVars.entries);
+    duplicate->selfVars.entries = nullptr;
+    duplicate->selfVars.capacity = 0;
+    duplicate->selfVars.mask = 0;
+    duplicate->selfVars.count = 0;
+    arrpop(runner.dsGridPool);
+    free(dupGrid.items);
+    free(leadingBytes);
 
     // A non-scalar lineage cell hard-fails.
     RValue nonScalar = {0};

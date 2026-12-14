@@ -51,37 +51,41 @@ static bool capture_vspc_find_inventory_object(Runner* runner, int32_t* outObjec
     return false;
 }
 
-static bool capture_vspc_instance_matches(const Instance* instance, int32_t objectIndex) {
-    return instance != nullptr && !instance->destroyed && instance->objectIndex == objectIndex;
-}
-
-static uint32_t capture_vspc_count_inventory_in_array(Instance* const* instances, int32_t objectIndex,
-                                                      Instance** outLast) {
-    uint32_t count = 0;
-    for (size_t i = 0; i < (size_t)arrlen(instances); i++) {
-        if (capture_vspc_instance_matches(instances[i], objectIndex)) {
-            count++;
-            if (outLast != nullptr) *outLast = instances[i];
+/* Mirror VM_findInstanceByTarget object-index resolution exactly: the first
+ * ACTIVE instance in the descendant-inclusive object bucket, live instances
+ * only (destroyed instances are never active, so the active test alone is the
+ * VM's exact rule). Banked copies in savedRoomStates are invisible to the VM
+ * and never participate. Multiplicity is genuine donor game state, not an
+ * inconsistency: rm_room7 carries an authored persistent obj_inventory while
+ * the boot instance keeps traveling as a persistent, so later rooms run with
+ * two live copies. Object-index variable access in the VM deterministically
+ * resolves to the first active bucket entry, and this digest must hash the
+ * grid the game itself observes rather than fail on an overstrict uniqueness
+ * assumption. The oracle's cross-generation comparison remains sound because
+ * faithful restore reproduces the same bucket order. */
+static Instance* capture_vspc_resolve_live_inventory(Runner* runner, int32_t objectIndex) {
+    if (objectIndex < 0 || runner->dataWin == nullptr ||
+        (uint32_t)objectIndex >= runner->dataWin->objt.count) return nullptr;
+    if (runner->instancesByObject != nullptr) {
+        Instance** bucket = runner->instancesByObject[objectIndex];
+        for (size_t i = 0; i < (size_t)arrlen(bucket); i++) {
+            Instance* instance = bucket[i];
+            if (instance != nullptr && instance->active) return instance;
         }
+        return nullptr;
     }
-    return count;
-}
-
-static uint32_t capture_vspc_find_inventory_instances(Runner* runner, int32_t objectIndex, Instance** outInstance) {
-    uint32_t count = 0;
-    Instance* last = nullptr;
-    if (objectIndex >= 0) {
-        count += capture_vspc_count_inventory_in_array(runner->instances, objectIndex, &last);
-        if (runner->savedRoomStates != nullptr && runner->dataWin != nullptr) {
-            for (uint32_t room = 0; room < runner->dataWin->room.count; room++) {
-                const SavedRoomState* state = &runner->savedRoomStates[room];
-                if (!state->initialized) continue;
-                count += capture_vspc_count_inventory_in_array(state->instances, objectIndex, &last);
-            }
-        }
+    /* The per-object bucket table is allocated unconditionally when the runner
+     * loads a data.win, so a null table occurs only in synthetic test fixtures.
+     * Bucket order and per-object relative order inside runner->instances are
+     * the same sequence (every mutation appends to both in lockstep), so the
+     * array scan reproduces the VM pick for exact object matches; descendant
+     * inclusion is a bucket-only structure and obj_inventory has no children in
+     * practice, so the approximation never diverges in production. */
+    for (size_t i = 0; i < (size_t)arrlen(runner->instances); i++) {
+        Instance* instance = runner->instances[i];
+        if (instance != nullptr && instance->active && instance->objectIndex == objectIndex) return instance;
     }
-    if (count == 1 && outInstance != nullptr) *outInstance = last;
-    return count;
+    return nullptr;
 }
 
 static bool capture_vspc_find_player_info_var(Runner* runner, int32_t* outVarId, CaptureInstancesError* error) {
@@ -290,18 +294,14 @@ bool capture_vspc(Runner* runner, uint8_t** outVspcBytes, size_t* outVspcLen,
 
     int32_t inventoryObjectIndex = -1;
     bool hasObjectType = capture_vspc_find_inventory_object(runner, &inventoryObjectIndex);
-    Instance* inventory = nullptr;
-    uint32_t inventoryCount = hasObjectType
-        ? capture_vspc_find_inventory_instances(runner, inventoryObjectIndex, &inventory)
-        : 0;
-    if (inventoryCount > 1) {
-        return capture_vspc_error(error, "more than one obj_inventory instance exists in live/saved rooms");
-    }
+    Instance* inventory = hasObjectType
+        ? capture_vspc_resolve_live_inventory(runner, inventoryObjectIndex)
+        : nullptr;
 
     VssnapVspc vspc;
     memset(&vspc, 0, sizeof(vspc));
     bool ok = true;
-    if (inventoryCount == 0) {
+    if (inventory == nullptr) {
         vspc.present = 0;
     } else {
         const DsGrid* grid = nullptr;
