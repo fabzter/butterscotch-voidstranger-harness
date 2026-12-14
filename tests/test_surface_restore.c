@@ -187,6 +187,8 @@ enum {
   SURF_H = 48,
   SCRATCH_W = 16,
   SCRATCH_H = 16,
+  ODD_W = 5,
+  ODD_H = 3,
   MAX_SLOTS = 8,
 };
 
@@ -454,18 +456,20 @@ static void expectCaptureFailure(Runner *runner, const char *label) {
 
 static void checkArtifactShapeAndPixels(const VssnapSurf *surf,
                                         const uint8_t *appPixels,
-                                        const uint8_t *userPixels) {
+                                        const uint8_t *userPixels,
+                                        const uint8_t *oddPixels) {
   CHECK_TRUE(surf != nullptr, "captured SURF object exists");
   if (surf == nullptr)
     return;
-  CHECK_I64(surf->slotCount, 3, "captured slot count");
+  CHECK_I64(surf->slotCount, 4, "captured slot count");
   CHECK_I64(surf->applicationSurfaceId, 0, "captured application surface id");
-  if (surf->slotCount != 3)
+  if (surf->slotCount != 4)
     return;
 
   const VssnapSurfSlot *app = &surf->slots[0];
   const VssnapSurfSlot *tombstone = &surf->slots[1];
   const VssnapSurfSlot *user = &surf->slots[2];
+  const VssnapSurfSlot *odd = &surf->slots[3];
   CHECK_I64(app->present, 1, "application slot live");
   CHECK_I64(app->width, APP_W, "application slot width");
   CHECK_I64(app->height, APP_H, "application slot height");
@@ -499,6 +503,19 @@ static void checkArtifactShapeAndPixels(const VssnapSurf *surf,
       user->pixels != nullptr &&
           memcmp(user->pixels, userPixels, (size_t)SURF_W * SURF_H * 4u) == 0,
       "user surface pixels captured exactly");
+
+  CHECK_I64(odd->present, 1, "odd-height slot live");
+  CHECK_I64(odd->width, ODD_W, "odd-height slot width");
+  CHECK_I64(odd->height, ODD_H, "odd-height slot height");
+  CHECK_I64(odd->mode, VSSNAP_SURF_MODE_PIXEL_RGBA8,
+            "odd-height slot pixel mode");
+  CHECK_I64(odd->hasPixels, 1, "odd-height slot carries pixels");
+  CHECK_I64(odd->pixelPayloadLength, (uint64_t)ODD_W * ODD_H * 4u,
+            "odd-height slot payload length");
+  CHECK_TRUE(
+      odd->pixels != nullptr &&
+          memcmp(odd->pixels, oddPixels, (size_t)ODD_W * ODD_H * 4u) == 0,
+      "odd-height surface pixels captured exactly");
 }
 
 // Test-local GL entry overrides. They are installed only for the duration of
@@ -508,7 +525,8 @@ static PFNGLCHECKFRAMEBUFFERSTATUSPROC realGlCheckFramebufferStatus = nullptr;
 static PFNGLTEXSUBIMAGE2DPROC realGlTexSubImage2D = nullptr;
 static bool failFramebufferGeneration = false;
 static bool failFramebufferStatus = false;
-static bool failPixelUpload = false;
+static int failPixelUploadAtCall = 0;
+static int pixelUploadCallCount = 0;
 
 static void APIENTRY testGlGenFramebuffers(GLsizei n, GLuint *framebuffers) {
   if (failFramebufferGeneration) {
@@ -530,7 +548,8 @@ static void APIENTRY testGlTexSubImage2D(GLenum target, GLint level,
                                          GLsizei width, GLsizei height,
                                          GLenum format, GLenum type,
                                          const void *pixels) {
-  if (failPixelUpload) {
+  pixelUploadCallCount++;
+  if (failPixelUploadAtCall == pixelUploadCallCount) {
     // A negative width is a driver-visible GL_INVALID_VALUE and writes no
     // pixels. This gives production code a real upload failure to detect.
     realGlTexSubImage2D(target, level, xoffset, yoffset, -1, height, format,
@@ -545,6 +564,7 @@ typedef enum {
   FAULT_ALLOC,
   FAULT_FBO_STATUS,
   FAULT_UPLOAD,
+  FAULT_UPLOAD_SECOND,
 } FaultKind;
 
 static void installFaultOverride(FaultKind kind) {
@@ -553,12 +573,15 @@ static void installFaultOverride(FaultKind kind) {
   realGlTexSubImage2D = glTexSubImage2D;
   failFramebufferGeneration = kind == FAULT_ALLOC;
   failFramebufferStatus = kind == FAULT_FBO_STATUS;
-  failPixelUpload = kind == FAULT_UPLOAD;
+  failPixelUploadAtCall = kind == FAULT_UPLOAD ? 1
+                        : kind == FAULT_UPLOAD_SECOND ? 2
+                        : 0;
+  pixelUploadCallCount = 0;
   if (kind == FAULT_ALLOC)
     glGenFramebuffers = testGlGenFramebuffers;
   if (kind == FAULT_FBO_STATUS)
     glCheckFramebufferStatus = testGlCheckFramebufferStatus;
-  if (kind == FAULT_UPLOAD)
+  if (kind == FAULT_UPLOAD || kind == FAULT_UPLOAD_SECOND)
     glTexSubImage2D = testGlTexSubImage2D;
 }
 
@@ -571,7 +594,7 @@ static void restoreFaultOverrides(void) {
     glTexSubImage2D = realGlTexSubImage2D;
   failFramebufferGeneration = false;
   failFramebufferStatus = false;
-  failPixelUpload = false;
+  failPixelUploadAtCall = 0;
   while (glGetError() != GL_NO_ERROR) {
   }
 }
@@ -598,6 +621,12 @@ static void expectFaultedInstallPreservesOldTable(
   if (!installOk) {
     printf("expected install rejection (%s): %s\n", label, error.message);
   }
+  if (kind == FAULT_UPLOAD)
+    CHECK_I64(pixelUploadCallCount, 1,
+              "first-upload fault probe stops at upload 1 of n");
+  if (kind == FAULT_UPLOAD_SECOND)
+    CHECK_I64(pixelUploadCallCount, 2,
+              "second-upload fault probe reaches upload 2 of n");
   checkTableUnchanged(gl, modernGl, &baseline,
                       "faulted install leaves live surface table unchanged");
   GlObjectLiveness after = scanLiveGlObjects();
@@ -728,28 +757,39 @@ int main(void) {
   int32_t userSurfaceId =
       renderer->vtable->createSurface(renderer, SURF_W, SURF_H);
   CHECK_I64(userSurfaceId, 2, "user surface occupies slot 2");
-  CHECK_I64(gl->surfaceCount, 3, "capture surface table shape");
+  int32_t oddSurfaceId =
+      renderer->vtable->createSurface(renderer, ODD_W, ODD_H);
+  CHECK_I64(oddSurfaceId, 3, "odd-height surface occupies slot 3");
+  CHECK_I64(gl->surfaceCount, 4, "capture surface table shape");
 
   size_t appLen = (size_t)APP_W * APP_H * 4u;
   size_t userLen = (size_t)SURF_W * SURF_H * 4u;
+  size_t oddLen = (size_t)ODD_W * ODD_H * 4u;
   uint8_t *appPixels = (uint8_t *)malloc(appLen);
   uint8_t *userPixels = (uint8_t *)malloc(userLen);
-  CHECK_TRUE(appPixels != nullptr && userPixels != nullptr,
+  uint8_t *oddPixels = (uint8_t *)malloc(oddLen);
+  CHECK_TRUE(appPixels != nullptr && userPixels != nullptr &&
+                 oddPixels != nullptr,
              "pixel fixture allocation");
-  if (appPixels == nullptr || userPixels == nullptr) {
+  if (appPixels == nullptr || userPixels == nullptr || oddPixels == nullptr) {
     free(appPixels);
     free(userPixels);
+    free(oddPixels);
     renderer->vtable->destroy(renderer);
     platformExit();
     return 1;
   }
   fillVerticalPattern(appPixels, APP_W, APP_H, 17u);
   fillVerticalPattern(userPixels, SURF_W, SURF_H, 133u);
+  fillVerticalPattern(oddPixels, ODD_W, ODD_H, 201u);
   CHECK_TRUE(writeTopDownPixelsDirect(renderer, 0, APP_W, APP_H, appPixels),
              "application fixture upload");
   CHECK_TRUE(writeTopDownPixelsDirect(renderer, userSurfaceId, SURF_W, SURF_H,
                                       userPixels),
              "user fixture upload");
+  CHECK_TRUE(writeTopDownPixelsDirect(renderer, oddSurfaceId, ODD_W, ODD_H,
+                                      oddPixels),
+             "odd-height fixture upload");
 
   // Static-asset validation probes. Each mutation is scoped and restored so
   // teardown never walks past the real zero-length arrays.
@@ -770,7 +810,7 @@ int main(void) {
   dataWin.font.count--;
 
   VssnapSurf *artifact = captureArtifact(&runner, "pixel-bearing SURF capture");
-  checkArtifactShapeAndPixels(artifact, appPixels, userPixels);
+  checkArtifactShapeAndPixels(artifact, appPixels, userPixels, oddPixels);
 
   // The metadata-only adapter must refuse pixel payloads rather than
   // silently dropping them.
@@ -794,11 +834,13 @@ int main(void) {
   renderer->vtable->surfaceFree(renderer, userSurfaceId);
   int32_t dirtySurfaceId =
       renderer->vtable->createSurface(renderer, SURF_W, SURF_H);
-  CHECK_I64(dirtySurfaceId, 3, "dirty surface appended after tombstone");
+  CHECK_I64(dirtySurfaceId, 4, "dirty surface appended after tombstone");
   CHECK_TRUE(clearSurfacePixelsDirect(renderer, 0, APP_W, APP_H),
              "dirty application surface pixels");
   CHECK_TRUE(clearSurfacePixelsDirect(renderer, dirtySurfaceId, SURF_W, SURF_H),
              "dirty user surface pixels");
+  CHECK_TRUE(clearSurfacePixelsDirect(renderer, oddSurfaceId, ODD_W, ODD_H),
+             "dirty odd-height surface pixels");
 
   if (artifact != nullptr) {
     expectFaultedInstallPreservesOldTable(&runner, renderer, gl, modernGl,
@@ -809,7 +851,10 @@ int main(void) {
         FAULT_FBO_STATUS, "framebuffer status failure rejects install");
     expectFaultedInstallPreservesOldTable(
         &runner, renderer, gl, modernGl, artifact, dirtySurfaceId, FAULT_UPLOAD,
-        "pixel upload failure rejects install");
+        "first pixel upload failure rejects install");
+    expectFaultedInstallPreservesOldTable(
+        &runner, renderer, gl, modernGl, artifact, dirtySurfaceId,
+        FAULT_UPLOAD_SECOND, "second pixel upload failure rejects install");
 
     SemanticSnapshot installSnapshot;
     memset(&installSnapshot, 0, sizeof(installSnapshot));
@@ -822,7 +867,7 @@ int main(void) {
     if (!installOk)
       fprintf(stderr, "install error: %s\n", error.message);
 
-    CHECK_I64(gl->surfaceCount, 3, "restored surface count exact");
+    CHECK_I64(gl->surfaceCount, 4, "restored surface count exact");
     CHECK_TRUE(!renderer->vtable->surfaceExists(renderer, 1),
                "restored slot 1 remains a tombstone");
     CHECK_TRUE(renderer->vtable->surfaceExists(renderer, 0),
@@ -837,13 +882,15 @@ int main(void) {
                             "application surface pixels restored exactly");
     checkSurfacePixelsExact(renderer, 2, SURF_W, SURF_H, userPixels,
                             "user surface pixels restored exactly");
+    checkSurfacePixelsExact(renderer, 3, ODD_W, ODD_H, oddPixels,
+                            "odd-height surface pixels restored exactly");
     checkDepthCleared(renderer, 0,
                       "application depth renderbuffer cleared to 1.0f");
     checkDepthCleared(renderer, 2, "user depth renderbuffer cleared to 1.0f");
 
     int32_t nextId =
         renderer->vtable->createSurface(renderer, SCRATCH_W, SCRATCH_H);
-    CHECK_I64(nextId, 3, "post-restore surface id sequence exact");
+    CHECK_I64(nextId, 4, "post-restore surface id sequence exact");
   }
 
   testNoopPixelRoundTrip();
@@ -852,6 +899,7 @@ int main(void) {
     vssnap_surf_free(artifact);
   free(appPixels);
   free(userPixels);
+  free(oddPixels);
   renderer->vtable->destroy(renderer);
   platformExit();
 
