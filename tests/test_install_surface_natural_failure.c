@@ -265,6 +265,35 @@ static void snapshotTable(GLRenderer *gl, GLModernRenderer *modernGl,
 #endif
 }
 
+// Counts live GL objects across the practical object-name space. glIs*
+// queries are exact object-liveness probes (a generated name only becomes a
+// real object once bound, and the install path binds every object it
+// creates), so a correct failure cleanup leaves these counts unchanged while
+// a leak raises them by exactly the temporaries the failure path dropped.
+// This is what makes the natural-failure test non-vacuous for the cleanup
+// half of fail-close behavior: removing glCommon_deleteSurfaceObjects from
+// the failure path must fail here.
+typedef struct {
+  int framebuffers;
+  int textures;
+  int renderbuffers;
+} GlObjectLiveness;
+
+static GlObjectLiveness scanLiveGlObjects(void) {
+  GlObjectLiveness counts = {0, 0, 0};
+  for (GLuint name = 1; name < 65536; name++) {
+    if (glIsFramebuffer(name) == GL_TRUE)
+      counts.framebuffers++;
+    if (glIsTexture(name) == GL_TRUE)
+      counts.textures++;
+#ifdef GL_RENDERBUFFER
+    if (glIsRenderbuffer(name) == GL_TRUE)
+      counts.renderbuffers++;
+#endif
+  }
+  return counts;
+}
+
 static void checkTableUnchanged(GLRenderer *gl, GLModernRenderer *modernGl,
                                 const TableSnapshot *baseline,
                                 const char *label) {
@@ -458,6 +487,10 @@ int main(void) {
   // failure must leave exactly this state untouched.
   TableSnapshot baseline;
   snapshotTable(gl, modernGl, &baseline);
+  GlObjectLiveness baselineLiveness = scanLiveGlObjects();
+  printf("baseline liveness: fb=%d tex=%d rb=%d\n",
+         baselineLiveness.framebuffers, baselineLiveness.textures,
+         baselineLiveness.renderbuffers);
 
   // ---- Natural mid-build failure -----------------------------------------
   buildHostileSurf(&surf, slots, hostileWidth);
@@ -505,6 +538,21 @@ int main(void) {
   // Fail-close proof against the exact pre-call state.
   checkTableUnchanged(gl, modernGl, &baseline,
                       "live table byte-identical after natural failure");
+
+  // Temporary-object cleanup proof: every framebuffer/texture/renderbuffer
+  // the failed install created for pre-hostile slots (and the hostile slot's
+  // partial construction) must be gone. glIs* counts are total-object
+  // liveness, so a leaked temporary in ANY slot raises the delta.
+  GlObjectLiveness afterFailure = scanLiveGlObjects();
+  printf("post-failure liveness: fb=%d tex=%d rb=%d\n",
+         afterFailure.framebuffers, afterFailure.textures,
+         afterFailure.renderbuffers);
+  CHECK_I64(afterFailure.framebuffers, baselineLiveness.framebuffers,
+            "no framebuffers leaked by the failed install");
+  CHECK_I64(afterFailure.textures, baselineLiveness.textures,
+            "no textures leaked by the failed install");
+  CHECK_I64(afterFailure.renderbuffers, baselineLiveness.renderbuffers,
+            "no depth renderbuffers leaked by the failed install");
 
   renderer->vtable->destroy(renderer);
   platformExit();
