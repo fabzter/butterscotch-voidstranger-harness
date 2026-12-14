@@ -240,24 +240,30 @@ static bool capture_layers_fill_tilemap(Runner* runner, int32_t roomIndex, uint3
     out->backgroundIndex = src->backgroundIndex;
     out->tilesX = src->tilesX;
     out->tilesY = src->tilesY;
-    if (src->tilesX == 0 || src->tilesY == 0) {
-        return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-            "tilemapData has zero dimension");
-    }
     uint64_t cellCount = (uint64_t)src->tilesX * (uint64_t)src->tilesY;
     if (cellCount > SIZE_MAX / sizeof(uint32_t)) {
         return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
             "tilemapData cell count exceeds host range");
     }
     out->cellCount = cellCount;
-    out->tileData = (uint32_t*)malloc((size_t)cellCount * sizeof(uint32_t));
-    if (out->tileData == nullptr) {
-        return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
-            "tilemapData allocation failed");
+    if (cellCount == 0) {
+        // Zero-dimension tilemaps are genuine authored state: GameMaker serializes
+        // an empty tile layer with no assigned tileset as tilesX/tilesY zero with
+        // no cells (verified against donor data.win bytes: backgroundIndex -1,
+        // both dimensions zero, systemic across many rooms). The original runner
+        // carries such elements harmlessly, so capture must preserve them exactly
+        // rather than fail as if the runtime were inconsistent.
+        out->tileData = nullptr;
+        return true;
     }
     if (src->tileData == nullptr) {
         return capture_common_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
             "tilemapData has null tileData cells");
+    }
+    out->tileData = (uint32_t*)malloc((size_t)cellCount * sizeof(uint32_t));
+    if (out->tileData == nullptr) {
+        return capture_common_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+            "tilemapData allocation failed");
     }
     memcpy(out->tileData, src->tileData, (size_t)cellCount * sizeof(uint32_t));
     return true;

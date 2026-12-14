@@ -1319,10 +1319,12 @@ static const char* room_element_shape(const VssnapRoomElement* element) {
         const char* invalid = room_rebind_shape(&element->tilemap.rebind);
         if (invalid != NULL) return invalid;
         if (element->tilemap.rebind.present != 1) return "tilemap element is missing its rebind key";
-        if (element->tilemap.tilesX == 0 || element->tilemap.tilesY == 0) return "tilemap dimensions are zero";
+        // Zero dimensions are legitimate when consistent: an empty authored tile
+        // layer (no tileset) serializes as tilesX/tilesY zero with zero cells and
+        // a null payload. Consistency is dimensional agreement, not nonzero size.
         uint64_t expected = (uint64_t)element->tilemap.tilesX * (uint64_t)element->tilemap.tilesY;
         if (element->tilemap.cellCount != expected) return "tilemap cellCount does not match dimensions";
-        if (element->tilemap.tileData == NULL) return "tilemap tileData is null";
+        if (expected != 0 && element->tilemap.tileData == NULL) return "tilemap tileData is null";
     }
     return NULL;
 }
