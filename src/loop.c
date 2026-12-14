@@ -2758,8 +2758,19 @@ int loop(CommandLineArgs args, const char *argv0) {
             // contamination class) can never leak into the observed initial state.
             // Only declared read-only Included Files keep the GameMaker bundle
             // fallback. Legacy bundle-derived save folders are untouched.
-            OverlayFileSystem_configureHermeticSaveReads(overlayFs, args.bundleIncludeFiles,
-                                                         (int)arrlen(args.bundleIncludeFiles));
+            if (!OverlayFileSystem_configureHermeticSaveReads(overlayFs, args.bundleIncludeFiles,
+                                                              (int)arrlen(args.bundleIncludeFiles))) {
+                // The overlap refusal is already logged with the actionable
+                // correction; running on would silently downgrade to legacy
+                // bundle-fallback semantics, voiding the hermetic guarantee
+                // the launcher asked for. Fatal configuration error.
+                OverlayFileSystem_destroy(overlayFs);
+                free(dataWinDir);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 2;
+            }
         }
         free(dataWinDir);
 

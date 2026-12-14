@@ -978,6 +978,114 @@ static bool test_parent_only_root_containment(void) {
 }
 
 
+// Round-5 configuration validation pinning (rereview4 R5-F0): hermetic mode
+// is sound only when the save and bundle security roles are physically
+// separable. Exact overlap or a bundle root physically inside the save root
+// voids the read-only boundary by construction - undeclared bundle content
+// becomes readable as save content and write-like operations can mutate or
+// delete shipped files - so configuration must REFUSE those shapes loudly.
+// The inverse direction (save inside bundle) is sound because save-first
+// precedence shadows the bundle spelling, and stays supported. Comparison
+// must be physical: symlinked or traversal-aliased spellings of the same
+// directory are the same root even when lexically distinct.
+static bool test_overlap_root_validation(void) {
+  char dirTemplate[] = "/tmp/overlay-overlap-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "overlap fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+
+  join(path, sizeof(path), root, "work");
+  CHECK(make_dir(path), "work mkdir failed");
+  join(path, sizeof(path), root, "bundle");
+  CHECK(make_dir(path), "bundle mkdir failed");
+  join(path, sizeof(path), root, "saveroot");
+  CHECK(make_dir(path), "saveroot mkdir failed");
+  join(path, sizeof(path), root, "work/inbundle");
+  CHECK(make_dir(path), "inbundle mkdir failed");
+  join(file, sizeof(file), root, "bundle/inc.txt");
+  CHECK(write_file(file, "inc"), "seed inc failed");
+  // aliaslink -> bundle: a lexically distinct spelling of the same directory.
+  join(path, sizeof(path), root, "bundle");
+  char linkPath[4096];
+  join(linkPath, sizeof(linkPath), root, "aliaslink");
+  CHECK(symlink(path, linkPath) == 0, "aliaslink symlink failed");
+
+  char originalCwd[4096];
+  CHECK(getcwd(originalCwd, sizeof(originalCwd)) != NULL, "getcwd failed");
+  join(path, sizeof(path), root, "work");
+  CHECK(chdir(path) == 0, "chdir into work failed");
+  char *includes[] = {"inc.txt"};
+
+  // 1. Exact overlap, identical spelling: refuse.
+  OverlayFileSystem *overlay = OverlayFileSystem_create("../bundle", "../bundle");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "exact-overlap: identical-spelling roots not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 2. Exact overlap through traversal-aliased spelling: lexically distinct,
+  //    canonically identical. 'x' does not exist; the physical walk must
+  //    still canonicalize the tail correctly.
+  overlay = OverlayFileSystem_create("../bundle", "../x/../bundle");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "exact-overlap: traversal-aliased roots not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 3. Exact overlap through a SYMLINKED spelling: lexically distinct at
+  //    every level, physically identical. Lexical comparison alone would
+  //    miss this; physical identity must catch it.
+  overlay = OverlayFileSystem_create("../bundle", "../aliaslink");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "exact-overlap: symlink-aliased roots not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 4. Bundle inside save (the reviewer's '../data.win'-adjacent shape):
+  //    save root '..' physically contains the bundle '../bundle'.
+  overlay = OverlayFileSystem_create("../bundle", "..");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "bundle-inside-save: containing shape not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 5. Bundle inside save through the portable 'engine bundle/data.win
+  //    --save-folder .' shape: save '.' is the cwd, the bundle sits below it.
+  overlay = OverlayFileSystem_create("inbundle", ".");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "bundle-inside-save: save-dot portable shape not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 6. Validation is independent of the include count: zero-include total
+  //    hermeticity must still refuse overlap.
+  overlay = OverlayFileSystem_create("../bundle", "../bundle");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, NULL, 0),
+        "exact-overlap: zero-include configuration not refused (R5-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 7. CONTROL save-inside-bundle: the inverse direction is sound (save-first
+  //    precedence shadows the bundle spelling) and explicitly supported.
+  overlay = OverlayFileSystem_create("../bundle", "../bundle/savesub");
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "save-inside-bundle: supported shape wrongly refused");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 8. CONTROL disjoint roots: the normal portable layout must configure.
+  overlay = OverlayFileSystem_create("../bundle", "../saveroot");
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "disjoint roots wrongly refused");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 9. CONTROL disjoint through the symlink: saveroot spelled directly,
+  //    bundle through the alias - physically disjoint, must configure even
+  //    though one side is symlinked.
+  overlay = OverlayFileSystem_create("../aliaslink", "../saveroot");
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "symlinked-but-disjoint roots wrongly refused");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  CHECK(chdir(originalCwd) == 0, "failed to restore cwd");
+  return true;
+}
+
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -989,6 +1097,7 @@ int main(void) {
   ok = test_relative_root_prefix_containment() && ok;
   ok = test_parent_relative_root_roundtrips() && ok;
   ok = test_parent_only_root_containment() && ok;
+  ok = test_overlap_root_validation() && ok;
 
   if (!ok)
     return 1;

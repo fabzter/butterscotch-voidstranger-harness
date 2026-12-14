@@ -51,8 +51,13 @@ OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* 
 // naming the relative paths that remain readable from the bundle; every other relative
 // read resolves inside the save area exclusively. Paths are normalized with the same
 // backslash-to-slash rule as game-supplied paths. Pass a zero count for total hermeticity.
-// Idempotent.
-void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem* fs, char** includeFiles,
+// Idempotent. Returns true when hermetic mode was enabled. Returns false WITHOUT
+// enabling anything when the save and bundle roots are not physically separable -
+// exact overlap or a bundle directory physically contained in the save area - because
+// the read-only bundle boundary is meaningless there; the refusal is logged with an
+// actionable correction. A save root inside the bundle stays supported (save-first
+// precedence shadows it soundly). Callers must treat false as fatal configuration.
+bool OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem* fs, char** includeFiles,
                                                   int includeFileCount);
 void OverlayFileSystem_destroy(OverlayFileSystem* fs);
 

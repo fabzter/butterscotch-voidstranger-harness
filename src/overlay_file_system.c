@@ -945,6 +945,106 @@ static FileSystemDirEntry *overlayListDirectory(FileSystem *fs,
 
 static FileSystemVtable overlayFileSystemVtable;
 
+// ===[ Hermetic root separation validation ]===
+
+// Lexically canonicalize an ABSOLUTE slash-separated path: empty and '.'
+// components drop, '..' cancels the nearest preceding normal component, and
+// traversal clamps at the filesystem root (an absolute path cannot escape
+// upward, so a leading '..' simply drops). The result always begins with
+// '/' and never carries a trailing slash except for the root itself.
+static char *canonicalizeAbsoluteLexical(const char *absolute) {
+  const char *body = absolute;
+  while (*body == '/')
+    body++;
+  char *canonical = canonicalizeNormalize(body, nullptr);
+  if (canonical == nullptr)
+    return nullptr;
+  // Clamp preserved leading '..' components at the filesystem root.
+  const char *clamped = canonical;
+  while (clamped[0] == '.' && clamped[1] == '.' &&
+         (clamped[2] == '/' || clamped[2] == '\0'))
+    clamped = clamped[2] == '/' ? clamped + 3 : clamped + 2;
+  size_t len = strlen(clamped);
+  char *out = (char *)safeMalloc(len + 2);
+  out[0] = '/';
+  memcpy(out + 1, clamped, len + 1);
+  free(canonical);
+  return out;
+}
+
+
+// Physical canonical form of a root path for hermetic root-separation
+// validation: absolute, with the deepest EXISTING ancestor resolved through
+// realpath (symlinks included) and the not-yet-existing tail re-appended
+// and canonicalized lexically. Relative input resolves against the current
+// working directory, matching how the overlay itself resolves it at use
+// time. The save root commonly does not exist yet at configuration time, so
+// the walk must tolerate missing tails; because those components do not
+// exist they cannot be symlinks, and lexical canonicalization of the tail
+// is exact for every constructible path. On Windows the containment model
+// is already documented as lexical-only, so the form degrades to the
+// lexical absolute canonicalization.
+static char *physicalCanonicalForm(const char *verbatimPath) {
+  char *normalized = normalizePath(verbatimPath);
+  if (normalized == nullptr)
+    return nullptr;
+  char *absolute = nullptr;
+  if (isAbsolute(normalized)) {
+    absolute = safeStrdup(normalized);
+  } else {
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+      free(normalized);
+      return nullptr;
+    }
+    size_t need = strlen(cwd) + 1 + strlen(normalized) + 1;
+    absolute = (char *)safeMalloc(need);
+    snprintf(absolute, need, "%s/%s", cwd, normalized);
+  }
+  free(normalized);
+#ifdef _WIN32
+  char *lexicalOnly = canonicalizeAbsoluteLexical(absolute);
+  free(absolute);
+  return lexicalOnly;
+#else
+  // Walk probe down the absolute path until realpath succeeds. probe is
+  // always a component-boundary prefix of absolute, so the suffix below it
+  // is exactly the not-yet-existing tail.
+  char *probe = safeStrdup(absolute);
+  size_t probeLen = strlen(probe);
+  while (probeLen > 1 && probe[probeLen - 1] == '/')
+    probe[--probeLen] = '\0';
+  char *base = nullptr;
+  while (true) {
+    base = realpath(probe, nullptr);
+    if (base != nullptr)
+      break;
+    char *slash = strrchr(probe, '/');
+    if (slash == nullptr || slash == probe) {
+      base = safeStrdup("/");
+      break;
+    }
+    *slash = '\0';
+  }
+  const char *tail = absolute + strlen(probe);
+  while (*tail == '/')
+    tail++;
+  size_t need = strlen(base) + 1 + strlen(tail) + 1;
+  char *composite = (char *)safeMalloc(need);
+  if (strcmp(base, "/") == 0)
+    snprintf(composite, need, "/%s", tail);
+  else
+    snprintf(composite, need, "%s/%s", base, tail);
+  free(base);
+  free(probe);
+  char *canonical = canonicalizeAbsoluteLexical(composite);
+  free(composite);
+  free(absolute);
+  return canonical;
+#endif
+}
+
+
 // ===[ Lifecycle ]===
 
 // Returns a heap-allocated copy of `path` guaranteed to end with '/'. Empty
@@ -1005,11 +1105,58 @@ OverlayFileSystem *OverlayFileSystem_create(const char *bundlePath,
   return fs;
 }
 
-void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
+bool OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
                                                   char **includeFiles,
                                                   int includeFileCount) {
   if (fs == nullptr)
-    return;
+    return false;
+  // Hermetic mode is sound only when the save and bundle security roles are
+  // physically separable (rereview4 R5-F0). Exact overlap makes every bundle
+  // file readable/writable/deletable as save content, and a bundle root
+  // physically CONTAINED IN the save root exposes undeclared bundle content
+  // through both already-resolved and logical save-relative spellings while
+  // write-like operations can mutate or delete shipped files. The inverse
+  // direction - a save root inside the bundle - is sound because save-first
+  // precedence shadows the bundle spelling and write containment still
+  // applies, so it stays supported. Comparison is physical, not lexical:
+  // realpath-resolved for existing components so symlinked or aliased
+  // spellings of the same directory cannot masquerade as separate roots.
+  char *physBundle = physicalCanonicalForm(fs->bundlePath);
+  char *physSave = physicalCanonicalForm(fs->savePath);
+  bool exactOverlap = false;
+  bool bundleInsideSave = false;
+  if (physBundle == nullptr || physSave == nullptr) {
+    // The comparison cannot be computed (cwd unreadable or allocation
+    // failure): fail closed rather than enabling an unverifiable boundary.
+    exactOverlap = true;
+  } else if (strcmp(physBundle, physSave) == 0) {
+    exactOverlap = true;
+  } else {
+    size_t saveLen = strlen(physSave);
+    if (strncmp(physBundle, physSave, saveLen) == 0 &&
+        physBundle[saveLen] == '/')
+      bundleInsideSave = true;
+  }
+  if (exactOverlap || bundleInsideSave) {
+    logError("hermetic save-area reads refuse overlapping roots: the save "
+             "folder '%s' %s the bundle directory '%s'\n"
+             "  physical save:   %s\n"
+             "  physical bundle: %s\n"
+             "Exact overlap or a bundle directory inside the save area makes "
+             "the read-only bundle boundary meaningless: every shipped file "
+             "becomes readable, writable and deletable as save content. "
+             "Choose a save folder OUTSIDE the bundle directory, for example "
+             "a sibling 'save' folder next to it.\n",
+             fs->savePath,
+             exactOverlap ? "is identical to" : "physically contains",
+             fs->bundlePath, physSave != nullptr ? physSave : "<unresolved>",
+             physBundle != nullptr ? physBundle : "<unresolved>");
+    free(physBundle);
+    free(physSave);
+    return false;
+  }
+  free(physBundle);
+  free(physSave);
   fs->hermeticSaveReads = true;
   repeat(includeFileCount, includeIndex) {
     const char *raw = includeFiles[includeIndex];
@@ -1050,6 +1197,7 @@ void OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
       shput(fs->bundleIncludeFiles, canonical, true);
     free(canonical);
   }
+  return true;
 }
 
 void OverlayFileSystem_destroy(OverlayFileSystem *fs) {
