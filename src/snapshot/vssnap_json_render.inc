@@ -356,9 +356,62 @@ static void write_surf(JsonOut* json, const VssnapSurf* surf) {
         JFIELD_BOOL(json, &slotFirst, "present", slot->present);
         JFIELD_BOOL(json, &slotFirst, "has_pixels", slot->hasPixels);
         JFIELD_U32(json, &slotFirst, "mode", slot->mode);
+        if (slot->pixels != NULL && slot->pixelPayloadLength != 0) {
+            Sha256 pixelHash;
+            uint8_t digest[32];
+            sha256_init(&pixelHash);
+            sha256_update(&pixelHash, slot->pixels, (size_t)slot->pixelPayloadLength);
+            sha256_final(&pixelHash, digest);
+            jo_key(json, &slotFirst, "pixel_sha256");
+            jo_hex(json, digest, 32);
+        }
         jo_char(json, '}');
     }
     jo_char(json, ']');
+    jo_char(json, '}');
+}
+
+static void write_rndr(JsonOut* json, const VssnapRndr* rndr) {
+    bool first = true;
+    jo_char(json, '{');
+    JFIELD_U32(json, &first, "draw_color", rndr->drawColor);
+    JFIELD_F32(json, &first, "draw_alpha", rndr->drawAlpha);
+    JFIELD_I32(json, &first, "draw_font", rndr->drawFont);
+    JFIELD_I32(json, &first, "draw_halign", rndr->drawHalign);
+    JFIELD_I32(json, &first, "draw_valign", rndr->drawValign);
+    JFIELD_I32(json, &first, "circle_precision", rndr->circlePrecision);
+    jo_key(json, &first, "gml_matrices");
+    jo_char(json, '[');
+    for (uint32_t m = 0; m < VSSNAP_RNDR_MATRIX_COUNT; m++) {
+        if (m != 0) jo_char(json, ',');
+        write_f32_array(json, rndr->gmlMatrices[m], 16);
+    }
+    jo_char(json, ']');
+    JFIELD_I32(json, &first, "current_shader", rndr->currentShader);
+    JFIELD_BOOL(json, &first, "tex_filter", rndr->texFilter);
+    JFIELD_I32(json, &first, "camera_current", rndr->cameraCurrent);
+    JFIELD_F32(json, &first, "draw_depth", rndr->drawDepth);
+    JFIELD_BOOL(json, &first, "legacy_texture_coordinates", rndr->legacyTextureCoordinates);
+    JFIELD_BOOL(json, &first, "blend_enable", rndr->blendEnable);
+    JFIELD_I32(json, &first, "blend_mode", rndr->blendMode);
+    JFIELD_I32(json, &first, "blend_sfactor", rndr->blendSFactor);
+    JFIELD_I32(json, &first, "blend_dfactor", rndr->blendDFactor);
+    JFIELD_I32(json, &first, "blend_sfactor_alpha", rndr->blendSFactorAlpha);
+    JFIELD_I32(json, &first, "blend_dfactor_alpha", rndr->blendDFactorAlpha);
+    JFIELD_I32(json, &first, "blend_equation", rndr->blendEquation);
+    JFIELD_BOOL(json, &first, "color_write_r", rndr->colorWriteR);
+    JFIELD_BOOL(json, &first, "color_write_g", rndr->colorWriteG);
+    JFIELD_BOOL(json, &first, "color_write_b", rndr->colorWriteB);
+    JFIELD_BOOL(json, &first, "color_write_a", rndr->colorWriteA);
+    JFIELD_BOOL(json, &first, "alpha_test_enable", rndr->alphaTestEnable);
+    JFIELD_F32(json, &first, "alpha_test_ref", rndr->alphaTestRef);
+    JFIELD_BOOL(json, &first, "fog_enable", rndr->fogEnable);
+    JFIELD_U32(json, &first, "fog_color", rndr->fogColor);
+    JFIELD_F32(json, &first, "fog_start", rndr->fogStart);
+    JFIELD_F32(json, &first, "fog_end", rndr->fogEnd);
+    JFIELD_BOOL(json, &first, "depth_test_enable", rndr->depthTestEnable);
+    JFIELD_BOOL(json, &first, "depth_write_enable", rndr->depthWriteEnable);
+    JFIELD_BOOL(json, &first, "depth_cull_enable", rndr->depthCullEnable);
     jo_char(json, '}');
 }
 
@@ -497,6 +550,18 @@ static bool write_decoded_chunk(JsonOut* json, const char fourcc[4], const uint8
         vssnap_surf_free(surf);
         return true;
     }
+    if (memcmp(fourcc, "RNDR", 4) == 0) {
+        VssnapRndr* rndr = NULL;
+        const char* reason = NULL;
+        if (!vssnap_rndr_decode_wire_ex(bytes, len, &rndr, &reason)) {
+            set_json_error(decodeError, decodeErrorSize, "RNDR wire decode failed%s%s",
+                           reason != NULL ? ": " : "", reason != NULL ? reason : "");
+            return false;
+        }
+        write_rndr(json, rndr);
+        vssnap_rndr_free(rndr);
+        return true;
+    }
     if (memcmp(fourcc, "DIGS", 4) == 0) {
         VssnapDigs* digs = NULL;
         if (!vssnap_digs_decode_wire(bytes, len, &digs)) {
@@ -547,6 +612,7 @@ static bool probe_decoded_chunk(const char fourcc[4], const uint8_t* bytes, size
     VSSNAP_JSON_PROBE_ALLOC("ROOM", VssnapRoom, vssnap_room_decode_wire, vssnap_room_free)
     VSSNAP_JSON_PROBE_ALLOC("VSPC", VssnapVspc, vssnap_vspc_decode_wire, vssnap_vspc_free)
     VSSNAP_JSON_PROBE_ALLOC("SURF", VssnapSurf, vssnap_surf_decode_wire, vssnap_surf_free)
+    VSSNAP_JSON_PROBE_ALLOC("RNDR", VssnapRndr, vssnap_rndr_decode_wire, vssnap_rndr_free)
     VSSNAP_JSON_PROBE_ALLOC("DIGS", VssnapDigs, vssnap_digs_decode_wire, vssnap_digs_free)
 
 #undef VSSNAP_JSON_PROBE_ALLOC

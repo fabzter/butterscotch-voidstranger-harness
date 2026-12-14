@@ -1842,6 +1842,35 @@ static bool install_validate_surface_metadata(const SemanticSnapshot *snapshot,
         "is %s",
         featureBit ? "set" : "clear", hasSurf ? "present" : "absent");
   }
+  const bool pixelBit = (snapshot->meta.semanticFeatureFlags &
+                         VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS) != 0;
+  if (pixelBit && !featureBit) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_WIRE,
+        "semanticFeatureFlags 0x2 surface-pixel bit requires bit0 surface "
+        "metadata to be set");
+  }
+  if (snapshot->surf != nullptr) {
+    for (uint32_t i = 0; i < snapshot->surf->slotCount; i++) {
+      const VssnapSurfSlot *slot = &snapshot->surf->slots[i];
+      if (slot->present == 0)
+        continue;
+      if (pixelBit && slot->mode != VSSNAP_SURF_MODE_PIXEL_RGBA8) {
+        return install_error(
+            error, CAPTURE_INSTANCES_ERROR_WIRE,
+            "semanticFeatureFlags surface-pixel bit set but live slot %u "
+            "encodes metadata-only mode 0",
+            i);
+      }
+      if (!pixelBit && slot->mode != VSSNAP_SURF_MODE_METADATA_ONLY) {
+        return install_error(
+            error, CAPTURE_INSTANCES_ERROR_WIRE,
+            "semanticFeatureFlags surface-pixel bit clear but live slot %u "
+            "encodes pixel mode 1",
+            i);
+      }
+    }
+  }
   if (!hasSurf)
     return true;
   if (snapshot->surfBytes == nullptr || snapshot->surfLen == 0 ||
@@ -1905,7 +1934,8 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
         "semantic snapshot is missing a required decoded chunk");
   }
-  if (!install_validate_surface_metadata(snapshot, error)) return false;
+  if (!install_validate_surface_metadata(snapshot, error))
+    return false;
   if (!runner->dataWin->hasSha256 ||
       memcmp(runner->dataWin->sha256, snapshot->meta.donorSha256, 32) != 0) {
     return install_error(
@@ -2262,8 +2292,9 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     // the live semantic world, so the runner is no longer resumable. The
     // prepared object is still consumed exactly like any other commit failure.
     PreparedSemanticSnapshot_free(prepared);
-    return install_result(INSTALL_RESULT_BACKEND_FAILURE,
-                          "injected semantic install fault at stage post-teardown");
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "injected semantic install fault at stage post-teardown");
   }
 
   // The ordered handshake is prepare -> teardown -> commit. By the time this
@@ -2282,8 +2313,9 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     // semantic world has already been swapped in; only process-exit cleanup
     // invariants remain meaningful after this failure.
     PreparedSemanticSnapshot_free(prepared);
-    return install_result(INSTALL_RESULT_BACKEND_FAILURE,
-                          "injected semantic install fault at stage surface-alloc");
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "injected semantic install fault at stage surface-alloc");
   }
 
   if (plan != nullptr && plan->installSurfaces != nullptr) {
@@ -2299,10 +2331,11 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
   return install_result(INSTALL_RESULT_OK, "");
 }
 
-void SemanticInstall_rebaseVirtualTimeRelease(
-    Runner *runner, uint64_t realtimeAnchorNanos,
-    uint64_t monotonicAnchorNanos) {
-  if (runner == nullptr) return;
+void SemanticInstall_rebaseVirtualTimeRelease(Runner *runner,
+                                              uint64_t realtimeAnchorNanos,
+                                              uint64_t monotonicAnchorNanos) {
+  if (runner == nullptr)
+    return;
   runner->virtualTimeReleaseRealtimeNanos = realtimeAnchorNanos;
   runner->virtualTimeReleaseMonotonicNanos = monotonicAnchorNanos;
 }

@@ -17,10 +17,11 @@
 struct Runner;
 struct DataWin;
 
-/* semanticFeatureFlags bit 0: the artifact carries the optional SURF
- * surface-metadata chunk. The bit is artifact metadata only; it does not
- * change DIGS ownership in Phase 2. */
-#define VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA UINT64_C(0x0000000000000001)
+/* semanticFeatureFlags era bits live in vssnap_chunks_wire.h:
+ * VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA (0x1, SURF chunk present),
+ * VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS (0x2, SURF carries mode-1 pixels,
+ * requires bit 0) and VSSNAP_SEMANTIC_FEATURE_RENDER_STATE (0x4, RNDR chunk
+ * present). Unassigned bits are provenance noise and stay accepted. */
 
 /* Backend media callbacks emit one canonical chunk payload. On success the
  * callback transfers ownership of a malloc/calloc-allocated byte buffer to the
@@ -83,6 +84,9 @@ typedef struct {
   VssnapVspc *vspc;
   VssnapDigs *digs;
   VssnapSurf *surf;
+  uint8_t *rndrBytes;
+  size_t rndrLen;
+  VssnapRndr *rndr;
 } SemanticSnapshot;
 
 SemanticSnapshot *Runner_captureSemantic(struct Runner *runner,
