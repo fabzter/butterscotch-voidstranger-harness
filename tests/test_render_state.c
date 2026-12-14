@@ -450,6 +450,27 @@ static void testNoopBlendCanonicalization(void) {
   CHECK_I64(renderer->vtable->gpuGetBlendEquation(renderer), bm_eq_add,
             "noop initial equation is canonical add");
 
+  static const int32_t simpleModes[] = {
+      bm_normal, bm_add, bm_max, bm_subtract, bm_min, bm_reverse_subtract,
+  };
+  for (size_t modeIndex = 0;
+       modeIndex < sizeof(simpleModes) / sizeof(simpleModes[0]); modeIndex++) {
+    int32_t mode = simpleModes[modeIndex];
+    renderer->vtable->gpuSetBlendMode(renderer, mode);
+    BlendFactors factors = renderer->vtable->gpuGetBlendFactors(renderer);
+    CHECK_I64(renderer->vtable->gpuGetBlendEquation(renderer),
+              GLCommon_blendModeToEquation(mode),
+              "noop simple-mode equation mapping matches GLCommon");
+    CHECK_I64(factors.src, GLCommon_blendModeToSFactor(mode),
+              "noop simple-mode source factor mapping matches GLCommon");
+    CHECK_I64(factors.dst, GLCommon_blendModeToDFactor(mode),
+              "noop simple-mode destination factor mapping matches GLCommon");
+    CHECK_I64(factors.srcAlpha, GLCommon_blendModeToSFactor(mode),
+              "noop simple-mode source alpha factor mapping matches GLCommon");
+    CHECK_I64(factors.dstAlpha, GLCommon_blendModeToDFactor(mode),
+              "noop simple-mode destination alpha factor mapping matches GLCommon");
+  }
+
   renderer->vtable->gpuSetBlendMode(renderer, bm_subtract);
   checkCanonicalFactors(renderer, bm_zero, bm_inv_src_color, bm_zero,
                         bm_inv_src_color,

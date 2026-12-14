@@ -1927,9 +1927,7 @@ static void glGpuSetBlendEnable(Renderer* renderer, bool enable) {
     gl->blendEnable = enable;
 }
 
-static void glGpuSetTexFilter(Renderer* renderer, bool enable) {
-    GLCommon_setTexFilter(renderer, enable);
-    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*)renderer;
+static void glLegacyApplyTexFilterToPrimitiveTextures(GLLegacyRenderer* legacyGl, bool enable) {
     GLint binding;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
     for (uint32_t i = 0; i < legacyGl->primitiveTextureCount; i++) {
@@ -1939,6 +1937,16 @@ static void glGpuSetTexFilter(Renderer* renderer, bool enable) {
         }
     }
     glBindTexture(GL_TEXTURE_2D, (GLuint)binding);
+}
+
+static void glLegacyForceTexFilter(Renderer* renderer, bool enable) {
+    GLCommon_forceTexFilter(renderer, enable);
+    glLegacyApplyTexFilterToPrimitiveTextures((GLLegacyRenderer*)renderer, enable);
+}
+
+static void glGpuSetTexFilter(Renderer* renderer, bool enable) {
+    GLCommon_setTexFilter(renderer, enable);
+    glLegacyApplyTexFilterToPrimitiveTextures((GLLegacyRenderer*)renderer, enable);
 }
 
 static bool glGpuGetBlendEnable(MAYBE_UNUSED Renderer* renderer) {
@@ -2061,7 +2069,7 @@ static bool glRestoreRenderState(Renderer* renderer, const RendererRenderState* 
     legacyGl->cull = state->depthCullEnable;
 #endif
 
-    GLCommon_forceTexFilter(renderer, state->texFilter);
+    glLegacyForceTexFilter(renderer, state->texFilter);
     glLoadMatrices(renderer);
     GlPrimitive_reset(&gl->currentPrimitive);
     glBindTexture(GL_TEXTURE_2D, 0);
