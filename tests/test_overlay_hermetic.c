@@ -607,6 +607,15 @@ static bool test_parent_relative_root_roundtrips(void) {
   CHECK(write_file(file, "parent-csv-bytes"), "seed parentbundle csv failed");
   join(file, sizeof(file), root, "parentbundle/undeclared.txt");
   CHECK(write_file(file, "parent-undeclared"), "seed parentbundle loose failed");
+  // Escape targets must EXIST at the location the hostile spelling canonically
+  // resolves to, or a leak would be invisible: from work/, '../eviloutside/x'
+  // reaches root/eviloutside/x.
+  join(file, sizeof(file), root, "eviloutside/secret.txt");
+  CHECK(write_file(file, "evil-outside-secret"), "seed eviloutside secret failed");
+  join(path, sizeof(path), root, "parentsave-evil");
+  CHECK(make_dir(path), "parentsave-evil mkdir failed");
+  join(file, sizeof(file), root, "parentsave-evil/x.txt");
+  CHECK(write_file(file, "evil-sibling"), "seed parentsave-evil failed");
 
   char originalCwd[4096];
   CHECK(getcwd(originalCwd, sizeof(originalCwd)) != NULL, "getcwd failed");
@@ -661,13 +670,16 @@ static bool test_parent_relative_root_roundtrips(void) {
   // A4. Round-2 discipline simultaneously: non-contained escapes must still
   //     be refused even though the canonical keys themselves carry leading
   //     '..' components.
-  char *contents = vt->readFileText(fs, "../../eviloutside/secret.txt");
+  //     The spellings below canonically resolve onto the seeded victim files,
+  //     so a containment leak would return real bytes rather than null-by-
+  //     absence.
+  char *contents = vt->readFileText(fs, "../eviloutside/secret.txt");
   CHECK(contents == NULL,
-        "leading-dotdot: deeper escape above parent-relative roots not refused");
+        "leading-dotdot: escape above parent-relative roots not refused");
   free(contents);
-  contents = vt->readFileText(fs, "../parentsave/../../eviloutside/secret.txt");
+  contents = vt->readFileText(fs, "../parentsave/../eviloutside/secret.txt");
   CHECK(contents == NULL,
-        "leading-dotdot: root-prefixed deeper escape not refused");
+        "leading-dotdot: root-prefixed escape not refused");
   free(contents);
   contents = vt->readFileText(fs, "../parentsave-evil/x.txt");
   CHECK(contents == NULL,
@@ -680,7 +692,7 @@ static bool test_parent_relative_root_roundtrips(void) {
         "leading-dotdot: undeclared bundle content visible through round-trip spelling");
   free(contents);
   // A6. Write escape attempts through deeper traversal must not land outside.
-  bool writeOk2 = vt->writeFileText(fs, "../parentsave/../../eviloutside/w.txt", "escaped");
+  bool writeOk2 = vt->writeFileText(fs, "../parentsave/../eviloutside/w.txt", "escaped");
   (void)writeOk2;
   join(file, sizeof(file), root, "eviloutside/w.txt");
   FILE *hostProbe = fopen(file, "rb");
@@ -765,6 +777,207 @@ static bool test_parent_relative_root_roundtrips(void) {
 }
 
 
+// Round-4 containment pinning (rereview3 R4-F0): a canonical root key
+// consisting solely of parent components ('..', '../..') ends in a parent
+// component, so deeper upward canonical paths lexically extend it without
+// being contained in it. Pre-fix the stripper trusted such matches and
+// installed remainders that themselves begin with '..' - re-resolved, they
+// escaped the denoted root on read, write, delete, rename, mkdir and
+// resolvePath. The shape is realistic: 'engine ../data.win' yields a
+// parent-only bundle dirname. Every victim file below is seeded at the exact
+// canonical target of the hostile spelling, so a leak reads real bytes and
+// a destructive op has a real victim.
+static bool test_parent_only_root_containment(void) {
+  char dirTemplate[] = "/tmp/overlay-paronly-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "paronly fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+
+  // Layout: cwd is root/zone/sub/work. '..' denotes root/zone/sub, '../..'
+  // denotes root/zone. victim/ is outside both but inside the sandbox.
+  join(path, sizeof(path), root, "victim");
+  CHECK(make_dir(path), "victim mkdir failed");
+  join(path, sizeof(path), root, "zone");
+  CHECK(make_dir(path), "zone mkdir failed");
+  join(path, sizeof(path), root, "zone/sub");
+  CHECK(make_dir(path), "zone/sub mkdir failed");
+  join(path, sizeof(path), root, "zone/sub/work");
+  CHECK(make_dir(path), "work mkdir failed");
+  join(path, sizeof(path), root, "zone/sub/work/bundle");
+  CHECK(make_dir(path), "bundle mkdir failed");
+  join(path, sizeof(path), root, "zone/sub/work/saves");
+  CHECK(make_dir(path), "saves mkdir failed");
+
+  join(file, sizeof(file), root, "victim/secret.txt");
+  CHECK(write_file(file, "outer-secret"), "seed victim secret failed");
+  join(file, sizeof(file), root, "victim/delete_me.txt");
+  CHECK(write_file(file, "delete-me"), "seed victim delete target failed");
+  join(file, sizeof(file), root, "victim/rename_src.txt");
+  CHECK(write_file(file, "rename-me"), "seed victim rename target failed");
+  join(file, sizeof(file), root, "victim/loose.txt");
+  CHECK(write_file(file, "bundle-loose-secret"), "seed victim loose failed");
+  join(file, sizeof(file), root, "zone/sub/present.txt");
+  CHECK(write_file(file, "bare-present"), "seed bare present failed");
+  join(file, sizeof(file), root, "zone/present2.txt");
+  CHECK(write_file(file, "grand-present"), "seed grand present failed");
+  join(file, sizeof(file), root, "zone/sub/inc.txt");
+  CHECK(write_file(file, "include-bytes"), "seed include failed");
+  join(file, sizeof(file), root, "zone/sub/undeclared.txt");
+  CHECK(write_file(file, "undeclared-bytes"), "seed undeclared failed");
+
+  char originalCwd[4096];
+  CHECK(getcwd(originalCwd, sizeof(originalCwd)) != NULL, "getcwd failed");
+  join(path, sizeof(path), root, "zone/sub/work");
+  CHECK(chdir(path) == 0, "chdir into work failed");
+  char *includes[] = {"inc.txt"};
+
+  // ---- Phase A: bare '..' save root ----
+  OverlayFileSystem *overlay = OverlayFileSystem_create("bundle", "..");
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  // A-legit: shallow round-trips must keep working ('..' + ordinary name).
+  char *resolved = vt->resolvePath(fs, "present.txt");
+  CHECK(resolved != NULL, "bare-dotdot: resolvePath refused save-resident file");
+  if (resolved != NULL) {
+    char *contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "bare-present") == 0,
+          "bare-dotdot: valid shallow round-trip broken");
+    free(contents);
+    free(resolved);
+  }
+  // A-hostile: deeper upward input must be refused on every operation.
+  char *contents = vt->readFileText(fs, "../../../victim/secret.txt");
+  CHECK(contents == NULL,
+        "bare-dotdot: deeper-up read escaped the parent-only save root (R4-F0)");
+  free(contents);
+  bool okWrite = vt->writeFileText(fs, "../../../victim/w.txt", "escaped-write");
+  (void)okWrite;
+  join(file, sizeof(file), root, "victim/w.txt");
+  FILE *probe = fopen(file, "rb");
+  CHECK(probe == NULL, "bare-dotdot: write escaped the parent-only save root (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  bool del = vt->deleteFile(fs, "../../../victim/delete_me.txt");
+  (void)del;
+  join(file, sizeof(file), root, "victim/delete_me.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe != NULL, "bare-dotdot: delete removed a file outside the save root (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  bool ren = vt->renameFile(fs, "../../../victim/rename_src.txt", "../../../victim/rename_dst.txt");
+  (void)ren;
+  join(file, sizeof(file), root, "victim/rename_src.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe != NULL, "bare-dotdot: rename moved a file outside the save root (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  join(file, sizeof(file), root, "victim/rename_dst.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe == NULL, "bare-dotdot: rename created a file outside the save root (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  bool mk = vt->createDirectory(fs, "../../../victim/newdir");
+  (void)mk;
+  join(file, sizeof(file), root, "victim/newdir");
+  struct stat mkdirProbe;
+  CHECK(stat(file, &mkdirProbe) != 0,
+        "bare-dotdot: mkdir escaped the parent-only save root (R4-F0)");
+  resolved = vt->resolvePath(fs, "../../../victim/secret.txt");
+  CHECK(resolved == NULL,
+        "bare-dotdot: resolvePath returned a path for a deeper-up escape (R4-F0)");
+  free(resolved);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+
+  // ---- Phase B: grandparent '../..' save root ----
+  overlay = OverlayFileSystem_create("bundle", "../..");
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  fs = (FileSystem *)overlay;
+  vt = fs->vtable;
+
+  resolved = vt->resolvePath(fs, "present2.txt");
+  CHECK(resolved != NULL, "grand-dotdot: resolvePath refused save-resident file");
+  if (resolved != NULL) {
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "grand-present") == 0,
+          "grand-dotdot: valid shallow round-trip broken");
+    free(contents);
+    free(resolved);
+  }
+  contents = vt->readFileText(fs, "../../../victim/secret.txt");
+  CHECK(contents == NULL,
+        "grand-dotdot: deeper-up read escaped the parent-only save root (R4-F0)");
+  free(contents);
+  okWrite = vt->writeFileText(fs, "../../../victim/wg.txt", "escaped-write");
+  (void)okWrite;
+  join(file, sizeof(file), root, "victim/wg.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe == NULL, "grand-dotdot: write escaped the parent-only save root (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  resolved = vt->resolvePath(fs, "../../../victim/secret.txt");
+  CHECK(resolved == NULL,
+        "grand-dotdot: resolvePath returned a path for a deeper-up escape (R4-F0)");
+  free(resolved);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+
+  // ---- Phase C: '../data.win' shape - parent-only bundle root, normal save ----
+  overlay = OverlayFileSystem_create("..", "saves");
+  OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1);
+  fs = (FileSystem *)overlay;
+  vt = fs->vtable;
+
+  // C-legit: a declared include round-trips through the parent-only bundle root.
+  resolved = vt->resolvePath(fs, "inc.txt");
+  CHECK(resolved != NULL, "bundle-dotdot: resolvePath refused declared include");
+  if (resolved != NULL) {
+    contents = vt->readFileText(fs, resolved);
+    CHECK(contents != NULL && strcmp(contents, "include-bytes") == 0,
+          "bundle-dotdot: valid include round-trip broken");
+    free(contents);
+    free(resolved);
+  }
+  // C-hostile: deeper upward input must not expose bundle-adjacent loose
+  // content the hermetic positive list exists to hide.
+  contents = vt->readFileText(fs, "../../../victim/loose.txt");
+  CHECK(contents == NULL,
+        "bundle-dotdot: deeper-up read exposed loose content (R4-F0)");
+  free(contents);
+  okWrite = vt->writeFileText(fs, "../../../victim/wb.txt", "escaped-write");
+  (void)okWrite;
+  join(file, sizeof(file), root, "victim/wb.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe == NULL, "bundle-dotdot: write escaped the save area (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  del = vt->deleteFile(fs, "../../../victim/delete_me.txt");
+  (void)del;
+  join(file, sizeof(file), root, "victim/delete_me.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe != NULL, "bundle-dotdot: delete removed a file outside the save area (R4-F0)");
+  if (probe != NULL)
+    fclose(probe);
+  resolved = vt->resolvePath(fs, "../../../victim/loose.txt");
+  CHECK(resolved == NULL,
+        "bundle-dotdot: resolvePath exposed loose content through traversal output (R4-F0)");
+  free(resolved);
+  // C-positive-list: an undeclared file inside the parent-only bundle root
+  // stays hidden through its legitimate shallow spelling.
+  contents = vt->readFileText(fs, "../undeclared.txt");
+  CHECK(contents == NULL,
+        "bundle-dotdot: undeclared bundle content visible through shallow spelling");
+  free(contents);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)fs);
+  CHECK(chdir(originalCwd) == 0, "failed to restore cwd");
+  return true;
+}
+
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -775,6 +988,7 @@ int main(void) {
   ok = test_traversal_and_symlink_containment() && ok;
   ok = test_relative_root_prefix_containment() && ok;
   ok = test_parent_relative_root_roundtrips() && ok;
+  ok = test_parent_only_root_containment() && ok;
 
   if (!ok)
     return 1;

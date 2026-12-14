@@ -200,6 +200,33 @@ static char *matchCanonicalRoot(const char *canonical,
   return nullptr;
 }
 
+// Round-trip strip with containment revalidation. Lexical prefix matching is
+// only sound when the canonical root ends in a NORMAL component: a canonical
+// candidate extending such a root cannot continue with '..' because that
+// component would already have cancelled the normal tail during
+// canonicalization. A canonical root consisting solely of preserved parent
+// components ('..', '../..') ends in a parent component instead, so deeper
+// upward paths like '../../outside/x' lexically extend it without being
+// contained in it: stripping the key leaves a remainder that itself begins
+// with '..', which BY CONSTRUCTION escapes the denoted root (the remainder
+// is the candidate's canonical form relative to the root). Such a match is
+// a false positive, not a round-trip: drop it so the candidate falls
+// through to logical validation, where the escape refusal applies. Roots
+// spelled '..' arise in practice - launching 'engine ../data.win' yields a
+// parent-only bundle dirname - so they must stay usable for their
+// legitimate shallow round-trips ('..' + ordinary filename) while deeper
+// upward input is refused.
+static char *matchRoundTripRoot(const char *canonical,
+                                const char *canonicalRoot) {
+  char *remainder = matchCanonicalRoot(canonical, canonicalRoot);
+  if (remainder != nullptr && remainder[0] == '.' && remainder[1] == '.' &&
+      (remainder[2] == '\0' || remainder[2] == '/')) {
+    free(remainder);
+    return nullptr;
+  }
+  return remainder;
+}
+
 // Save-side symlink containment. The save area is a harness- or user-controlled
 // mutable-state root that never legitimately contains symlinks, while the
 // bundle side deliberately MAY (verified-donor staging symlinks the pinned
@@ -316,9 +343,9 @@ static char *resolveForRead(OverlayFileSystem *ofs, const char *relativePath) {
   // and re-resolving the remainder as a logical path applies save-side
   // symlink containment and hermetic positive-list filtering uniformly to
   // round-tripped paths.
-  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  char *remainder = matchRoundTripRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
-    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+    remainder = matchRoundTripRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
@@ -400,9 +427,9 @@ static char *resolveForWrite(OverlayFileSystem *ofs, const char *relativePath) {
   // and re-resolving the remainder as a logical path applies save-side
   // symlink containment and hermetic positive-list filtering uniformly to
   // round-tripped paths.
-  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  char *remainder = matchRoundTripRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
-    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+    remainder = matchRoundTripRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
@@ -478,9 +505,9 @@ static char *overlayResolvePath(FileSystem *fs, const char *relativePath) {
   // and re-resolving the remainder as a logical path applies save-side
   // symlink containment and hermetic positive-list filtering uniformly to
   // round-tripped paths.
-  char *remainder = matchCanonicalRoot(canonical, ofs->saveCanonicalRoot);
+  char *remainder = matchRoundTripRoot(canonical, ofs->saveCanonicalRoot);
   if (remainder == nullptr)
-    remainder = matchCanonicalRoot(canonical, ofs->bundleCanonicalRoot);
+    remainder = matchRoundTripRoot(canonical, ofs->bundleCanonicalRoot);
   if (remainder != nullptr) {
     free(canonical);
     canonical = remainder;
