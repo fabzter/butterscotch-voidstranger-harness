@@ -23,6 +23,10 @@ typedef struct {
     GLuint* primitiveTextures; // Isolated TPAG regions for legacy repeating UVs.
     uint32_t primitiveTextureCount;
     bool depthTest, depthWrite, cull;
+    bool fogEnable;
+    uint32_t fogColor;
+    float fogStart;
+    float fogEnd;
     bool guiActive, savedDepthTest, savedDepthWrite, savedCull;
     Matrix4f savedGUIWorld;
 

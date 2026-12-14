@@ -95,6 +95,44 @@ typedef struct {
     int32_t dstAlpha;
 } BlendFactors;
 
+// Backend-neutral render-state transfer object used by semantic snapshot
+// capture/install. alphaTestRef is canonical GML reference units (0..255),
+// even when a backend stores a normalized shader value internally.
+typedef struct {
+    uint32_t drawColor;
+    float drawAlpha;
+    int32_t drawFont;
+    int32_t drawHalign;
+    int32_t drawValign;
+    int32_t circlePrecision;
+    Matrix4f gmlMatrices[MATRICES_MAX];
+    int32_t currentShader;
+    bool texFilter;
+    int32_t cameraCurrent;
+    float drawDepth;
+    bool legacyTextureCoordinates;
+    bool blendEnable;
+    int32_t blendMode;
+    int32_t blendSFactor;
+    int32_t blendDFactor;
+    int32_t blendSFactorAlpha;
+    int32_t blendDFactorAlpha;
+    int32_t blendEquation;
+    bool colorWriteR;
+    bool colorWriteG;
+    bool colorWriteB;
+    bool colorWriteA;
+    bool alphaTestEnable;
+    float alphaTestRef;
+    bool fogEnable;
+    uint32_t fogColor;
+    float fogStart;
+    float fogEnd;
+    bool depthTestEnable;
+    bool depthWriteEnable;
+    bool depthCullEnable;
+} RendererRenderState;
+
 // Vertex    
 
 typedef enum {
@@ -201,11 +239,19 @@ typedef struct {
     void (*gpuSetAlphaTestEnable)(Renderer* renderer, bool enable);
     bool (*gpuGetAlphaTestEnable)(Renderer* renderer);
     void (*gpuSetAlphaTestRef)(Renderer* renderer, uint8_t ref);
+    float (*gpuGetAlphaTestRef)(Renderer* renderer);
     void (*gpuSetColorWriteEnable)(Renderer* renderer, bool red, bool green, bool blue, bool alpha);
     void (*gpuGetColorWriteEnable)(Renderer* renderer, bool* red, bool* green, bool* blue, bool* alpha);
     bool (*gpuGetBlendEnable)(Renderer* renderer);
     // Optional: when enabled, replaces output RGB with the fog color (preserving alpha)
     void (*gpuSetFog)(Renderer* renderer, bool enable, uint32_t color, float start, float end);
+    void (*gpuGetFog)(Renderer* renderer, bool* enable, uint32_t* color, float* start, float* end);
+    // Reads the backend-realized depth test/write/cull state.
+    void (*getDepthState)(Renderer* renderer, bool* test, bool* write, bool* cull);
+    // Force-syncs one complete semantic render-state object. Implementations
+    // must write through same-value caches and reset transient batch,
+    // primitive, and texture-binding state before returning.
+    bool (*restoreRenderState)(Renderer* renderer, const RendererRenderState* state, const char** outError);
     // Optional: platform-specific tile rendering (nullptr = use default drawSpritePart path)
     void (*drawTile)(Renderer* renderer, RoomTile* tile, float offsetX, float offsetY);
     void (*drawSpriteTiled)(Renderer* renderer, int32_t tpagIndex, float originX, float originY, float x, float y, float xscale, float yscale, bool tileX, bool tileY, float roomW, float roomH, uint32_t color, float alpha);

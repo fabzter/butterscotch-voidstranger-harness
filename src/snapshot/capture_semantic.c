@@ -728,6 +728,18 @@ SemanticSnapshot *Runner_captureSemantic(Runner *runner,
                   surfaceCallbackPresent ? "non-null" : "null");
     return nullptr;
   }
+  const bool renderFeatureBit =
+      (request->semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_RENDER_STATE) !=
+      0;
+  const bool renderCallbackPresent = request->renderCallback != nullptr;
+  if (renderFeatureBit != renderCallbackPresent) {
+    semantic_fail(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+                  "render feature-bit coherence violation: "
+                  "semanticFeatureFlags bit2 is %s but renderCallback is %s",
+                  renderFeatureBit ? "set" : "clear",
+                  renderCallbackPresent ? "non-null" : "null");
+    return nullptr;
+  }
   if (request->audioCallback != nullptr) {
     semantic_fail(
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
@@ -852,6 +864,35 @@ SemanticSnapshot *Runner_captureSemantic(Runner *runner,
     } else {
       snapshot->surfBytes = surfBytes;
       snapshot->surfLen = surfLen;
+    }
+  }
+  if (ok && renderFeatureBit) {
+    memset(&inner, 0, sizeof(inner));
+    uint8_t *rndrBytes = nullptr;
+    size_t rndrLen = 0;
+    bool callbackOk = request->renderCallback(
+        runner, request->renderCallbackContext, &rndrBytes, &rndrLen, &inner);
+    if (!callbackOk) {
+      CaptureInstancesErrorCode code =
+          inner.code != CAPTURE_INSTANCES_ERROR_NONE
+              ? inner.code
+              : CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE;
+      if (inner.message[0] != '\0') {
+        semantic_fail(error, code, "RNDR capture failed: %s", inner.message);
+      } else {
+        semantic_fail(error, code,
+                      "RNDR render callback failed without a named diagnostic");
+      }
+      ok = false;
+    } else if (rndrBytes == nullptr || rndrLen == 0) {
+      free(rndrBytes);
+      semantic_fail(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "RNDR render callback returned success without emitted bytes");
+      ok = false;
+    } else {
+      snapshot->rndrBytes = rndrBytes;
+      snapshot->rndrLen = rndrLen;
     }
   }
   if (ok && !GraphEncoder_buildGRPH(encoder, &snapshot->grphBytes,

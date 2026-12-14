@@ -38,6 +38,7 @@
 #include "input_recording.h"
 #include "json_reader.h"
 #include "snapshot/capture_semantic.h"
+#include "snapshot/capture_render.h"
 #include "snapshot/capture_surfaces.h"
 #include "snapshot/sha256.h"
 #include "snapshot/install.h"
@@ -1107,8 +1108,10 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
     captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
     captureRequest.artifactProvenance = "engine post-full-frame DIGS/SURF sidecar";
     captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
-    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA | VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS;
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+        VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS | VSSNAP_SEMANTIC_FEATURE_RENDER_STATE;
     captureRequest.surfaceCallback = capture_surfaces;
+    captureRequest.renderCallback = capture_render;
     captureRequest.error = &captureError;
     SemanticSnapshot* snapshot = Runner_captureSemantic(runner, &captureRequest);
     if (snapshot == nullptr) {
@@ -1366,12 +1369,15 @@ static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLin
     captureRequest.captureLane = args->headless ? "headless-replay" : "interactive";
     captureRequest.artifactProvenance = "engine v2 save-state control boundary";
     captureRequest.engineCommit = BUTTERSCOTCH_COMMIT_HASH;
-    // The v2 capture lane emits the pixel-bearing SURF chunk (bits 0+1) so a
-    // restore reproduces surface contents exactly, not just their dimensions.
-    // The legacy --capture-semantic-frame CLI path keeps flags=0 and stays
-    // a 10-chunk artifact; only this control-plane lane is v2.
-    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA | VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS;
+    // The v2 capture lane emits the pixel-bearing SURF chunk (bits 0+1) and
+    // the RNDR render-state chunk (bit 2) so a restore reproduces visible
+    // surface contents and backend GPU state exactly. The legacy
+    // --capture-semantic-frame CLI path keeps flags=0 and stays a 10-chunk
+    // artifact; only this control-plane lane is v2.
+    captureRequest.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+        VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS | VSSNAP_SEMANTIC_FEATURE_RENDER_STATE;
     captureRequest.surfaceCallback = capture_surfaces;
+    captureRequest.renderCallback = capture_render;
     captureRequest.error = &captureError;
     SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
     if (semanticSnapshot == nullptr) {
@@ -1564,12 +1570,12 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
                 capture_semantic_last_error());
         }
     }
-    // The surface slot table install is a layer-3 adapter hook injected
-    // through the plan; layer 2 never calls GL directly. install_surfaces
-    // accepts both legacy mode-0 and pixel-bearing mode-1 wire shapes and is
-    // a no-op for legacy 10-chunk artifacts, so the plan is unconditional.
+    // Surface and render-state installs are layer-3 adapter hooks injected
+    // through the plan; layer 2 never calls GL directly. Both adapters are
+    // no-ops for legacy 10-chunk artifacts, so the plan is unconditional.
     InstallPlan installPlan = {0};
     installPlan.installSurfaces = install_surfaces;
+    installPlan.installRenderState = install_render_state;
     if (snapshot != nullptr) {
         CaptureInstancesError prepareError = {0};
         prepared = Runner_prepareSemanticInstall(runner, snapshot, &installPlan, &prepareError);
@@ -3165,6 +3171,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
             InstallPlan coldInstallPlan = {0};
             coldInstallPlan.installSurfaces = install_surfaces;
+            coldInstallPlan.installRenderState = install_render_state;
             CaptureInstancesError prepareError = {0};
             struct PreparedSemanticSnapshot* coldPrepared = Runner_prepareSemanticInstall(
                 runner, coldSnapshot, &coldInstallPlan, &prepareError);

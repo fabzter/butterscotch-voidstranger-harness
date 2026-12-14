@@ -469,6 +469,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/graph_decode.c
     src/snapshot/capture_runner.c
     src/snapshot/capture_pools.c
+    src/snapshot/capture_render.c
     src/snapshot/capture_file.c
     src/snapshot/capture_time.c
     src/snapshot/capture_input.c
@@ -1473,6 +1474,7 @@ if(PLATFORM STREQUAL "cli")
             src/gl/gl_renderer.c
             src/gl_common/gl_common.c
             src/noop_renderer.c
+            src/d3d_state.c
             src/snapshot/sha256.c
             src/backends/sdl2.c
             src/default_font/default_font.c
@@ -1491,7 +1493,7 @@ if(PLATFORM STREQUAL "cli")
             ${SDL2_INCLUDE_DIRS}
         )
         target_link_directories(test_render_state PRIVATE ${SDL2_LIBRARY_DIRS})
-        target_link_libraries(test_render_state PRIVATE glad ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        target_link_libraries(test_render_state PRIVATE butterscotch_snapshot_core glad ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
         if(TARGET butterscotch_asan_opts)
             target_link_libraries(test_render_state PRIVATE butterscotch_asan_opts)
         endif()
@@ -1517,6 +1519,7 @@ if(PLATFORM STREQUAL "cli")
         src/snapshot/graph_decode.c
         src/snapshot/capture_runner.c
         src/snapshot/capture_pools.c
+        src/snapshot/capture_render.c
         src/snapshot/capture_file.c
         src/snapshot/capture_time.c
         src/snapshot/capture_input.c

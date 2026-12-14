@@ -10,10 +10,10 @@
 struct Runner;
 struct PreparedSemanticSnapshot;
 
-/* Backend media realization hooks are injected by the layer-3 adapters.  They
- * are deliberately part of the install plan now so later phases need not
- * change the layer-2 ABI.  installSurfaces is the only hook permitted to run
- * after teardown in Phase 2. */
+/* Backend media realization hooks are injected by the layer-3 adapters. They
+ * are deliberately part of the install plan so layer 2 remains backend-neutral.
+ * Commit invokes installSurfaces first and installRenderState only after it
+ * succeeds; audio realization remains a later-phase hook. */
 typedef bool (*InstallSemanticCallback)(struct Runner *runner,
                                         const SemanticSnapshot *snapshot,
                                         void *context,

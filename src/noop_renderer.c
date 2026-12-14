@@ -39,6 +39,11 @@ typedef struct {
     bool colorWriteR, colorWriteG, colorWriteB, colorWriteA;
     bool fogEnable;
     uint32_t fogColor;
+    float fogStart;
+    float fogEnd;
+    bool depthTest;
+    bool depthWrite;
+    bool depthCull;
 } NoopRenderer;
 
 // Helpers
@@ -238,6 +243,9 @@ static bool noopGpuGetAlphaTestEnable(Renderer *renderer) {
 static void noopGpuSetAlphaTestRef(Renderer *renderer, uint8_t ref) {
     ((NoopRenderer *)renderer)->alphaTestRef = ref;
 }
+static float noopGpuGetAlphaTestRef(Renderer *renderer) {
+    return (float)((NoopRenderer *)renderer)->alphaTestRef;
+}
 static void noopGpuSetColorWriteEnable(Renderer *renderer, bool red, bool green, bool blue, bool alpha) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     noop->colorWriteR = red;
@@ -256,11 +264,75 @@ static bool noopGpuGetBlendEnable(Renderer *renderer) {
     return ((NoopRenderer *)renderer)->blendEnable;
 }
 static void noopGpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) {
-    (void)start;
-    (void)end;
     NoopRenderer *noop = (NoopRenderer *)renderer;
     noop->fogEnable = enable;
     noop->fogColor = color;
+    noop->fogStart = start;
+    noop->fogEnd = end;
+}
+static void noopGpuGetFog(Renderer *renderer, bool *enable, uint32_t *color, float *start, float *end) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (enable) *enable = noop->fogEnable;
+    if (color) *color = noop->fogColor;
+    if (start) *start = noop->fogStart;
+    if (end) *end = noop->fogEnd;
+}
+static void noopSetDepthState(Renderer *renderer, bool test, bool write, bool cull) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    noop->depthTest = test;
+    noop->depthWrite = write;
+    noop->depthCull = cull;
+}
+static void noopGetDepthState(Renderer *renderer, bool *test, bool *write, bool *cull) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    if (test) *test = noop->depthTest;
+    if (write) *write = noop->depthWrite;
+    if (cull) *cull = noop->depthCull;
+}
+static bool noopRestoreRenderState(Renderer *renderer, const RendererRenderState *state, const char **outError) {
+    if (outError) *outError = nullptr;
+    if (renderer == nullptr || state == nullptr) {
+        if (outError) *outError = "noop render-state restore argument is null";
+        return false;
+    }
+    if (state->currentShader != -1) {
+        if (outError) *outError = "noop render-state restore requires currentShader -1";
+        return false;
+    }
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    renderer->drawColor = state->drawColor;
+    renderer->drawAlpha = state->drawAlpha;
+    renderer->drawFont = state->drawFont;
+    renderer->drawHalign = state->drawHalign;
+    renderer->drawValign = state->drawValign;
+    renderer->circlePrecision = state->circlePrecision;
+    memcpy(renderer->gmlMatrices, state->gmlMatrices, sizeof(renderer->gmlMatrices));
+    renderer->currentShader = state->currentShader;
+    renderer->texFilter = state->texFilter;
+    renderer->cameraCurrent = state->cameraCurrent;
+    renderer->drawDepth = state->drawDepth;
+    renderer->legacyTextureCoordinates = state->legacyTextureCoordinates;
+    noop->blendEnable = state->blendEnable;
+    noop->blendMode = state->blendMode;
+    noop->blendEquation = state->blendEquation;
+    noop->blendFactors.src = state->blendSFactor;
+    noop->blendFactors.dst = state->blendDFactor;
+    noop->blendFactors.srcAlpha = state->blendSFactorAlpha;
+    noop->blendFactors.dstAlpha = state->blendDFactorAlpha;
+    noop->alphaTestEnable = state->alphaTestEnable;
+    noop->alphaTestRef = (uint8_t)(state->alphaTestRef < 0.0f ? 0.0f : state->alphaTestRef > 255.0f ? 255.0f : state->alphaTestRef + 0.5f);
+    noop->colorWriteR = state->colorWriteR;
+    noop->colorWriteG = state->colorWriteG;
+    noop->colorWriteB = state->colorWriteB;
+    noop->colorWriteA = state->colorWriteA;
+    noop->fogEnable = state->fogEnable;
+    noop->fogColor = state->fogColor;
+    noop->fogStart = state->fogStart;
+    noop->fogEnd = state->fogEnd;
+    noop->depthTest = state->depthTestEnable;
+    noop->depthWrite = state->depthWriteEnable;
+    noop->depthCull = state->depthCullEnable;
+    return true;
 }
 static void noopDrawTile(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED RoomTile *tile, MAYBE_UNUSED float offsetX, MAYBE_UNUSED float offsetY) {}
 static void noopDrawSpriteTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float originX, MAYBE_UNUSED float originY, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED bool tileX, MAYBE_UNUSED bool tileY, MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
@@ -520,7 +592,9 @@ static bool noopShadersSupported(void) {
 static void noopSetMatrix(Renderer *renderer, int32_t matrixType, Matrix4f matrix) {
     if (matrixType >= 0 && matrixType < MATRICES_MAX) renderer->gmlMatrices[matrixType] = matrix;
 }
-static void noopGpuSetTexFilter(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED bool enable) {}
+static void noopGpuSetTexFilter(Renderer *renderer, bool enable) {
+    renderer->texFilter = enable;
+}
 
 static RendererVtable noopVtable;
 
@@ -563,11 +637,15 @@ Renderer* NoopRenderer_create(void) {
     noopVtable.gpuSetAlphaTestEnable = noopGpuSetAlphaTestEnable;
     noopVtable.gpuGetAlphaTestEnable = noopGpuGetAlphaTestEnable;
     noopVtable.gpuSetAlphaTestRef = noopGpuSetAlphaTestRef;
+    noopVtable.gpuGetAlphaTestRef = noopGpuGetAlphaTestRef;
     noopVtable.gpuSetColorWriteEnable = noopGpuSetColorWriteEnable;
     noopVtable.gpuGetColorWriteEnable = noopGpuGetColorWriteEnable;
     noopVtable.gpuGetBlendEnable = noopGpuGetBlendEnable;
     noopVtable.gpuSetTexFilter = noopGpuSetTexFilter;
     noopVtable.gpuSetFog = noopGpuSetFog;
+    noopVtable.gpuGetFog = noopGpuGetFog;
+    noopVtable.getDepthState = noopGetDepthState;
+    noopVtable.restoreRenderState = noopRestoreRenderState;
     noopVtable.drawTile = noopDrawTile;
     noopVtable.drawSpriteTiled = noopDrawSpriteTiled;
     noopVtable.primitiveBegin = noopPrimitiveBegin;
@@ -608,6 +686,7 @@ Renderer* NoopRenderer_create(void) {
     noopVtable.shaderIsCompiled = noopShaderIsCompiled;
     noopVtable.shadersSupported = noopShadersSupported;
     noopVtable.setMatrix = noopSetMatrix;
+    noopVtable.setDepthState = noopSetDepthState;
     noop->base.drawColor = 0xFFFFFF;
     noop->base.drawAlpha = 1.0f;
     noop->base.drawFont = -1;
@@ -628,6 +707,11 @@ Renderer* NoopRenderer_create(void) {
     noop->colorWriteR = noop->colorWriteG = noop->colorWriteB = noop->colorWriteA = true;
     noop->fogEnable = false;
     noop->fogColor = 0;
+    noop->fogStart = 0.0f;
+    noop->fogEnd = 1.0f;
+    noop->depthTest = false;
+    noop->depthWrite = true;
+    noop->depthCull = false;
     noop->base.currentShader = -1;
     return (Renderer *)noop;
 }

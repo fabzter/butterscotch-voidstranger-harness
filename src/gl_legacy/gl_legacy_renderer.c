@@ -173,6 +173,11 @@ static void glClearDepthBuffer(Renderer* renderer, float depth) {
 
 #if LEGACY_DESKTOP_D3D
 static void glGpuSetFog(MAYBE_UNUSED Renderer* renderer, bool enable, uint32_t colour, float start, float end) {
+    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*)renderer;
+    legacyGl->fogEnable = enable;
+    legacyGl->fogColor = colour;
+    legacyGl->fogStart = start;
+    legacyGl->fogEnd = end;
     float rgba[4] = {BGR_R(colour)/255.0f, BGR_G(colour)/255.0f, BGR_B(colour)/255.0f, 1};
     glFogfv(GL_FOG_COLOR, rgba);
     glFogi(GL_FOG_MODE, GL_LINEAR);
@@ -185,6 +190,21 @@ static void glGpuSetFog(MAYBE_UNUSED Renderer* renderer, bool enable, uint32_t c
     if (enable) glEnable(GL_FOG); else glDisable(GL_FOG);
 }
 #endif
+
+static void glGpuGetFog(Renderer* renderer, bool* enable, uint32_t* color, float* start, float* end) {
+    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*)renderer;
+    if (enable) *enable = legacyGl->fogEnable;
+    if (color) *color = legacyGl->fogColor;
+    if (start) *start = legacyGl->fogStart;
+    if (end) *end = legacyGl->fogEnd;
+}
+
+static void glGetDepthState(Renderer* renderer, bool* test, bool* write, bool* cull) {
+    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*)renderer;
+    if (test) *test = legacyGl->depthTest;
+    if (write) *write = legacyGl->depthWrite;
+    if (cull) *cull = legacyGl->cull;
+}
 
 // ===[ Vtable Implementations ]===
 
@@ -225,6 +245,10 @@ static void glInit(Renderer* renderer, DataWin* dataWin) {
     glEnable(GL_TEXTURE_2D);
     glDisable(GL_DEPTH_TEST);
     legacyGl->depthWrite = true;
+    legacyGl->fogEnable = false;
+    legacyGl->fogColor = 0;
+    legacyGl->fogStart = 0.0f;
+    legacyGl->fogEnd = 1.0f;
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
     gl->vertexData = nullptr;
@@ -1941,6 +1965,109 @@ static void glGpuSetAlphaTestRef(MAYBE_UNUSED Renderer* renderer, uint8_t ref) {
     glAlphaFunc(GL_GREATER, ref/255.0f);
 }
 
+static float glGpuGetAlphaTestRef(Renderer* renderer) {
+    GLRenderer* gl = (GLRenderer*) renderer;
+    return gl->alphaTestRef;
+}
+
+static bool glRestoreRenderState(Renderer* renderer, const RendererRenderState* state, const char** outError) {
+    if (outError) *outError = nullptr;
+    if (renderer == nullptr || state == nullptr) {
+        if (outError) *outError = "legacy GL render-state restore argument is null";
+        return false;
+    }
+    if (state->currentShader != -1) {
+        if (outError) *outError = "legacy GL render-state restore requires currentShader -1";
+        return false;
+    }
+
+    GLRenderer* gl = (GLRenderer*) renderer;
+    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*) renderer;
+
+    renderer->drawColor = state->drawColor;
+    renderer->drawAlpha = state->drawAlpha;
+    renderer->drawFont = state->drawFont;
+    renderer->drawHalign = state->drawHalign;
+    renderer->drawValign = state->drawValign;
+    renderer->circlePrecision = state->circlePrecision;
+    memcpy(renderer->gmlMatrices, state->gmlMatrices, sizeof(renderer->gmlMatrices));
+    renderer->currentShader = -1;
+    renderer->texFilter = state->texFilter;
+    renderer->cameraCurrent = state->cameraCurrent;
+    renderer->drawDepth = state->drawDepth;
+    renderer->legacyTextureCoordinates = state->legacyTextureCoordinates;
+
+    gl->blendEnable = state->blendEnable;
+    if (gl->blendEnable) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    gl->currentBlendMode = state->blendMode;
+    gl->currentBlendEquation = state->blendEquation;
+    gl->currentSFactor = state->blendSFactor;
+    gl->currentDFactor = state->blendDFactor;
+    gl->currentSFactorAlpha = state->blendSFactorAlpha;
+    gl->currentDFactorAlpha = state->blendDFactorAlpha;
+    glBlendEquation(GLCommon_blendEquationToGL(gl->currentBlendEquation));
+    if (gl->currentBlendMode == bm_complex) {
+        glBlendFuncSeparate(
+            GLCommon_blendFactorToGL(gl->currentSFactor),
+            GLCommon_blendFactorToGL(gl->currentDFactor),
+            GLCommon_blendFactorToGL(gl->currentSFactorAlpha),
+            GLCommon_blendFactorToGL(gl->currentDFactorAlpha));
+    } else {
+        glBlendFunc(GLCommon_blendFactorToGL(gl->currentSFactor),
+                    GLCommon_blendFactorToGL(gl->currentDFactor));
+    }
+
+    gl->alphaTestEnable = state->alphaTestEnable;
+    float alphaRef = state->alphaTestRef;
+    if (alphaRef < 0.0f) alphaRef = 0.0f;
+    if (alphaRef > 255.0f) alphaRef = 255.0f;
+    gl->alphaTestRef = alphaRef;
+    if (gl->alphaTestEnable) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, alphaRef / 255.0f);
+
+    gl->colorWriteR = state->colorWriteR;
+    gl->colorWriteG = state->colorWriteG;
+    gl->colorWriteB = state->colorWriteB;
+    gl->colorWriteA = state->colorWriteA;
+    glColorMask(gl->colorWriteR, gl->colorWriteG, gl->colorWriteB, gl->colorWriteA);
+
+    legacyGl->fogEnable = state->fogEnable;
+    legacyGl->fogColor = state->fogColor;
+    legacyGl->fogStart = state->fogStart;
+    legacyGl->fogEnd = state->fogEnd;
+#if LEGACY_DESKTOP_D3D
+    float fogStart = state->fogStart;
+    float fogEnd = state->fogEnd;
+    float rgba[4] = {BGR_R(state->fogColor)/255.0f, BGR_G(state->fogColor)/255.0f, BGR_B(state->fogColor)/255.0f, 1};
+    glFogfv(GL_FOG_COLOR, rgba);
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    if (fogStart == fogEnd) { fogStart = -1.0f; fogEnd = 0.0f; }
+    glFogf(GL_FOG_START, fogStart);
+    glFogf(GL_FOG_END, fogEnd);
+    glHint(GL_FOG_HINT, GL_NICEST);
+    if (state->fogEnable) glEnable(GL_FOG); else glDisable(GL_FOG);
+
+    legacyGl->depthTest = state->depthTestEnable;
+    legacyGl->depthWrite = state->depthWriteEnable;
+    legacyGl->cull = state->depthCullEnable;
+    if (legacyGl->depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(legacyGl->depthWrite ? GL_TRUE : GL_FALSE);
+    if (legacyGl->cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+#else
+    legacyGl->depthTest = state->depthTestEnable;
+    legacyGl->depthWrite = state->depthWriteEnable;
+    legacyGl->cull = state->depthCullEnable;
+#endif
+
+    GLCommon_forceTexFilter(renderer, state->texFilter);
+    glLoadMatrices(renderer);
+    GlPrimitive_reset(&gl->currentPrimitive);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
+}
+
 static void glGpuSetColorWriteEnable(Renderer* renderer, bool red, bool green, bool blue, bool alpha) {
     GLRenderer* gl = (GLRenderer*) renderer;
     if (gl->colorWriteR == red && gl->colorWriteG == green && gl->colorWriteB == blue && gl->colorWriteA == alpha) return;
@@ -2447,9 +2574,13 @@ Renderer* GLLegacyRenderer_create(void) {
     glVtable.gpuSetAlphaTestEnable = glGpuSetAlphaTestEnable;
     glVtable.gpuGetAlphaTestEnable = glGpuGetAlphaTestEnable;
     glVtable.gpuSetAlphaTestRef = glGpuSetAlphaTestRef;
+    glVtable.gpuGetAlphaTestRef = glGpuGetAlphaTestRef;
     glVtable.gpuSetColorWriteEnable = glGpuSetColorWriteEnable;
     glVtable.gpuGetColorWriteEnable = glGpuGetColorWriteEnable;
     glVtable.gpuGetBlendEnable = glGpuGetBlendEnable;
+    glVtable.gpuGetFog = glGpuGetFog;
+    glVtable.getDepthState = glGetDepthState;
+    glVtable.restoreRenderState = glRestoreRenderState;
 #if LEGACY_DESKTOP_D3D
     glVtable.gpuSetFog = glGpuSetFog;
     glVtable.setMatrix = glSetMatrix;

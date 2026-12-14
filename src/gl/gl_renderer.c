@@ -1077,6 +1077,13 @@ static void glSetDepthState(Renderer* renderer, bool test, bool write, bool cull
     glApplyCullWinding(renderer);
 }
 
+static void glGetDepthState(Renderer* renderer, bool* test, bool* write, bool* cull) {
+    GLModernRenderer* modernGl = (GLModernRenderer*)renderer;
+    if (test) *test = modernGl->depthTest;
+    if (write) *write = modernGl->depthWrite;
+    if (cull) *cull = modernGl->cull;
+}
+
 static void glClearDepthBuffer(Renderer* renderer, float depth) {
     GLModernRenderer* modernGl = (GLModernRenderer*)renderer;
     flushBatch((GLRenderer*)renderer);
@@ -3310,6 +3317,11 @@ static void glGpuSetAlphaTestRef(Renderer* renderer, uint8_t ref) {
     glShaderSettingsRefresh(renderer);
 }
 
+static float glGpuGetAlphaTestRef(Renderer* renderer) {
+    GLRenderer* gl = (GLRenderer*) renderer;
+    return gl->alphaTestRef * 255.0f;
+}
+
 static void glGpuSetColorWriteEnable(Renderer* renderer, bool red, bool green, bool blue, bool alpha) {
     GLRenderer* gl = (GLRenderer*) renderer;
     if (gl->colorWriteR == red && gl->colorWriteG == green && gl->colorWriteB == blue && gl->colorWriteA == alpha) return;
@@ -3340,6 +3352,103 @@ static void glGpuSetFog(Renderer* renderer, bool enable, uint32_t color, float s
     modernGl->fogStart = start;
     modernGl->fogEnd = end;
     glShaderSettingsRefresh(renderer);
+}
+
+static void glGpuGetFog(Renderer* renderer, bool* enable, uint32_t* color, float* start, float* end) {
+    GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
+    if (enable) *enable = modernGl->fogEnable;
+    if (color) *color = modernGl->fogColor;
+    if (start) *start = modernGl->fogStart;
+    if (end) *end = modernGl->fogEnd;
+}
+
+static bool glRestoreRenderState(Renderer* renderer, const RendererRenderState* state, const char** outError) {
+    if (outError) *outError = nullptr;
+    if (renderer == nullptr || state == nullptr) {
+        if (outError) *outError = "modern GL render-state restore argument is null";
+        return false;
+    }
+    if (state->currentShader != -1) {
+        if (outError) *outError = "modern GL render-state restore requires currentShader -1";
+        return false;
+    }
+
+    GLRenderer* gl = (GLRenderer*) renderer;
+    GLModernRenderer* modernGl = (GLModernRenderer*) renderer;
+    flushBatch(gl);
+
+    renderer->drawColor = state->drawColor;
+    renderer->drawAlpha = state->drawAlpha;
+    renderer->drawFont = state->drawFont;
+    renderer->drawHalign = state->drawHalign;
+    renderer->drawValign = state->drawValign;
+    renderer->circlePrecision = state->circlePrecision;
+    memcpy(renderer->gmlMatrices, state->gmlMatrices, sizeof(renderer->gmlMatrices));
+    renderer->texFilter = state->texFilter;
+    renderer->cameraCurrent = state->cameraCurrent;
+    renderer->drawDepth = state->drawDepth;
+    renderer->legacyTextureCoordinates = state->legacyTextureCoordinates;
+
+    renderer->currentShader = -1;
+    glUseProgram(modernGl->defaultShaderProgram->shaderId);
+
+    gl->blendEnable = state->blendEnable;
+    if (gl->blendEnable) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    gl->currentBlendMode = state->blendMode;
+    gl->currentBlendEquation = state->blendEquation;
+    gl->currentSFactor = state->blendSFactor;
+    gl->currentDFactor = state->blendDFactor;
+    gl->currentSFactorAlpha = state->blendSFactorAlpha;
+    gl->currentDFactorAlpha = state->blendDFactorAlpha;
+    glBlendEquation(GLCommon_blendEquationToGL(gl->currentBlendEquation));
+    if (gl->currentBlendMode == bm_complex) {
+        glBlendFuncSeparate(
+            GLCommon_blendFactorToGL(gl->currentSFactor),
+            GLCommon_blendFactorToGL(gl->currentDFactor),
+            GLCommon_blendFactorToGL(gl->currentSFactorAlpha),
+            GLCommon_blendFactorToGL(gl->currentDFactorAlpha));
+    } else {
+        glBlendFunc(GLCommon_blendFactorToGL(gl->currentSFactor),
+                    GLCommon_blendFactorToGL(gl->currentDFactor));
+    }
+
+    gl->alphaTestEnable = state->alphaTestEnable;
+    float alphaRef = state->alphaTestRef;
+    if (alphaRef < 0.0f) alphaRef = 0.0f;
+    if (alphaRef > 255.0f) alphaRef = 255.0f;
+    gl->alphaTestRef = alphaRef / 255.0f;
+
+    gl->colorWriteR = state->colorWriteR;
+    gl->colorWriteG = state->colorWriteG;
+    gl->colorWriteB = state->colorWriteB;
+    gl->colorWriteA = state->colorWriteA;
+    glColorMask(gl->colorWriteR, gl->colorWriteG, gl->colorWriteB, gl->colorWriteA);
+
+    modernGl->fogEnable = state->fogEnable;
+    modernGl->fogColor = state->fogColor;
+    modernGl->fogStart = state->fogStart;
+    modernGl->fogEnd = state->fogEnd;
+
+    modernGl->depthTest = state->depthTestEnable;
+    modernGl->depthWrite = state->depthWriteEnable;
+    modernGl->cull = state->depthCullEnable;
+    if (modernGl->depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(modernGl->depthWrite ? GL_TRUE : GL_FALSE);
+    if (modernGl->cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glApplyCullWinding(renderer);
+
+    GLCommon_forceTexFilter(renderer, state->texFilter);
+    glShaderSettingsRefresh(renderer);
+
+    GlPrimitive_reset(&gl->currentPrimitive);
+    modernGl->batchCount = 0;
+    modernGl->batchType = BATCHTYPE_QUAD;
+    modernGl->currentTextureId = 0;
+    modernGl->batchLocalUV = false;
+    modernGl->primitiveLocalUV = false;
+    return true;
 }
 
 static int32_t glShaderGetUniform(Renderer* renderer, int32_t shaderIndex, char* uniform) {
@@ -3680,9 +3789,13 @@ Renderer* GLRenderer_create(void) {
     glVtable.gpuSetAlphaTestEnable = glGpuSetAlphaTestEnable;
     glVtable.gpuGetAlphaTestEnable = glGpuGetAlphaTestEnable;
     glVtable.gpuSetAlphaTestRef = glGpuSetAlphaTestRef;
+    glVtable.gpuGetAlphaTestRef = glGpuGetAlphaTestRef;
     glVtable.gpuSetColorWriteEnable = glGpuSetColorWriteEnable;
     glVtable.gpuGetColorWriteEnable = glGpuGetColorWriteEnable;
     glVtable.gpuSetFog = glGpuSetFog;
+    glVtable.gpuGetFog = glGpuGetFog;
+    glVtable.getDepthState = glGetDepthState;
+    glVtable.restoreRenderState = glRestoreRenderState;
     glVtable.gpuGetBlendEnable = glGpuGetBlendEnable;
     glVtable.drawTile = nullptr;
     glVtable.drawSpriteTiled = glDrawSpriteTiled;

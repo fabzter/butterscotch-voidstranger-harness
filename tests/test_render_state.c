@@ -5,6 +5,7 @@
 #include "platformdefs.h"
 #include "runner.h"
 #include "runner_mouse_mapping.h"
+#include "snapshot/capture_render.h"
 #include "snapshot/sha256.h"
 #include "utils.h"
 
@@ -352,8 +353,15 @@ static void checkCanonicalFactors(Renderer *renderer, int32_t src, int32_t dst,
 
 static void testModernBlendCanonicalization(Renderer *renderer,
                                             int32_t appSurfaceId) {
+  // Pinned against the production rendering path: the value below is what the
+  // hidden-GL harness produces once frame geometry exists (see main). The
+  // previously pinned all-zero-image hash was vacuous: with zero game
+  // dimensions the surface binding scissored out every fragment, so the
+  // comparison could never fail. Tamper evidence: reverting the blend
+  // canonicalization changes this scene's hash to b4737775645a8170...,
+  // and the naive field-mutation restore diverges the restore probe pixels.
   static const char *expectedPixelHash =
-      "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+      "541a122d8af283acc87d5cd94a1814fff3323968c8b540d8bab96ff06fccca90";
 
   CHECK_I64(renderer->vtable->gpuGetBlendMode(renderer), bm_normal,
             "initial blend mode is canonical bm_normal");
@@ -473,6 +481,401 @@ static void testNoopBlendCanonicalization(void) {
   renderer->vtable->destroy(renderer);
 }
 
+
+static void fillNondefaultRndr(VssnapRndr *rndr) {
+  memset(rndr, 0, sizeof(*rndr));
+  rndr->drawColor = 0x123456;
+  rndr->drawAlpha = 0.625f;
+  rndr->drawFont = 3;
+  rndr->drawHalign = 1;
+  rndr->drawValign = 2;
+  rndr->circlePrecision = 36;
+  for (uint32_t matrix = 0; matrix < VSSNAP_RNDR_MATRIX_COUNT; matrix++) {
+    for (uint32_t i = 0; i < 16; i++) {
+      rndr->gmlMatrices[matrix][i] =
+          (float)(matrix + 1) * 100.0f + (float)i + 0.25f;
+    }
+  }
+  rndr->currentShader = -1;
+  rndr->texFilter = 1;
+  rndr->cameraCurrent = 7;
+  rndr->drawDepth = 0.0f;
+  rndr->legacyTextureCoordinates = 0;
+  rndr->blendEnable = 1;
+  rndr->blendMode = bm_complex;
+  rndr->blendSFactor = bm_src_alpha;
+  rndr->blendDFactor = bm_inv_dest_alpha;
+  rndr->blendSFactorAlpha = bm_one;
+  rndr->blendDFactorAlpha = bm_dest_color;
+  rndr->blendEquation = bm_eq_reverse_subtract;
+  rndr->colorWriteR = 0;
+  rndr->colorWriteG = 1;
+  rndr->colorWriteB = 0;
+  rndr->colorWriteA = 1;
+  rndr->alphaTestEnable = 1;
+  rndr->alphaTestRef = 96.0f;
+  rndr->fogEnable = 1;
+  rndr->fogColor = 0x334455;
+  rndr->fogStart = 12.5f;
+  rndr->fogEnd = 90.25f;
+  rndr->depthTestEnable = 1;
+  rndr->depthWriteEnable = 0;
+  rndr->depthCullEnable = 1;
+}
+
+static void checkRndrMatches(const VssnapRndr *actual,
+                             const VssnapRndr *expected) {
+  CHECK_I64(actual->drawColor, expected->drawColor, "RNDR drawColor round trip");
+  CHECK_F32(actual->drawAlpha, expected->drawAlpha, "RNDR drawAlpha round trip");
+  CHECK_I64(actual->drawFont, expected->drawFont, "RNDR drawFont round trip");
+  CHECK_I64(actual->drawHalign, expected->drawHalign,
+            "RNDR drawHalign round trip");
+  CHECK_I64(actual->drawValign, expected->drawValign,
+            "RNDR drawValign round trip");
+  CHECK_I64(actual->circlePrecision, expected->circlePrecision,
+            "RNDR circlePrecision round trip");
+  for (uint32_t matrix = 0; matrix < VSSNAP_RNDR_MATRIX_COUNT; matrix++) {
+    for (uint32_t i = 0; i < 16; i++) {
+      CHECK_F32(actual->gmlMatrices[matrix][i],
+                expected->gmlMatrices[matrix][i],
+                "RNDR matrix scalar round trip");
+    }
+  }
+  CHECK_I64(actual->currentShader, expected->currentShader,
+            "RNDR currentShader round trip");
+  CHECK_I64(actual->texFilter, expected->texFilter,
+            "RNDR texFilter round trip");
+  CHECK_I64(actual->cameraCurrent, expected->cameraCurrent,
+            "RNDR cameraCurrent round trip");
+  CHECK_F32(actual->drawDepth, expected->drawDepth,
+            "RNDR drawDepth round trip");
+  CHECK_I64(actual->legacyTextureCoordinates,
+            expected->legacyTextureCoordinates,
+            "RNDR legacyTextureCoordinates round trip");
+  CHECK_I64(actual->blendEnable, expected->blendEnable,
+            "RNDR blendEnable round trip");
+  CHECK_I64(actual->blendMode, expected->blendMode,
+            "RNDR blendMode round trip");
+  CHECK_I64(actual->blendSFactor, expected->blendSFactor,
+            "RNDR blendSFactor round trip");
+  CHECK_I64(actual->blendDFactor, expected->blendDFactor,
+            "RNDR blendDFactor round trip");
+  CHECK_I64(actual->blendSFactorAlpha, expected->blendSFactorAlpha,
+            "RNDR blendSFactorAlpha round trip");
+  CHECK_I64(actual->blendDFactorAlpha, expected->blendDFactorAlpha,
+            "RNDR blendDFactorAlpha round trip");
+  CHECK_I64(actual->blendEquation, expected->blendEquation,
+            "RNDR blendEquation round trip");
+  CHECK_I64(actual->colorWriteR, expected->colorWriteR,
+            "RNDR colorWriteR round trip");
+  CHECK_I64(actual->colorWriteG, expected->colorWriteG,
+            "RNDR colorWriteG round trip");
+  CHECK_I64(actual->colorWriteB, expected->colorWriteB,
+            "RNDR colorWriteB round trip");
+  CHECK_I64(actual->colorWriteA, expected->colorWriteA,
+            "RNDR colorWriteA round trip");
+  CHECK_I64(actual->alphaTestEnable, expected->alphaTestEnable,
+            "RNDR alphaTestEnable round trip");
+  CHECK_F32(actual->alphaTestRef, expected->alphaTestRef,
+            "RNDR alphaTestRef round trip");
+  CHECK_I64(actual->fogEnable, expected->fogEnable,
+            "RNDR fogEnable round trip");
+  CHECK_I64(actual->fogColor, expected->fogColor,
+            "RNDR fogColor round trip");
+  CHECK_F32(actual->fogStart, expected->fogStart,
+            "RNDR fogStart round trip");
+  CHECK_F32(actual->fogEnd, expected->fogEnd, "RNDR fogEnd round trip");
+  CHECK_I64(actual->depthTestEnable, expected->depthTestEnable,
+            "RNDR depthTestEnable round trip");
+  CHECK_I64(actual->depthWriteEnable, expected->depthWriteEnable,
+            "RNDR depthWriteEnable round trip");
+  CHECK_I64(actual->depthCullEnable, expected->depthCullEnable,
+            "RNDR depthCullEnable round trip");
+}
+
+static void testRndrWireRoundTrip(void) {
+  VssnapRndr expected;
+  fillNondefaultRndr(&expected);
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  CHECK_TRUE(vssnap_rndr_encode_wire(&expected, &writer),
+             "RNDR non-default wire encode succeeds");
+  CHECK_I64(writer.len, VSSNAP_RNDR_WIRE_SIZE,
+            "RNDR wire payload is exactly 408 bytes");
+  VssnapRndr *decoded = nullptr;
+  const char *reason = nullptr;
+  CHECK_TRUE(vssnap_rndr_decode_wire_ex(writer.bytes, writer.len, &decoded,
+                                        &reason),
+             "RNDR non-default wire decode succeeds");
+  if (decoded != nullptr) {
+    checkRndrMatches(decoded, &expected);
+    vssnap_rndr_free(decoded);
+  }
+
+  if (writer.len >= 348u) {
+    memset(writer.bytes + 344, 0, 4);
+    VssnapRndr *rejected = nullptr;
+    reason = nullptr;
+    CHECK_TRUE(!vssnap_rndr_decode_wire_ex(writer.bytes, writer.len, &rejected,
+                                           &reason),
+               "RNDR decode rejects currentShader other than -1");
+    CHECK_TRUE(rejected == nullptr,
+               "RNDR shader-corrupt decode yields no object");
+  }
+  vssnap_wire_writer_free(&writer);
+}
+
+static void configureNoopRenderState(Renderer *renderer) {
+  renderer->drawColor = 0x123456;
+  renderer->drawAlpha = 0.625f;
+  renderer->drawFont = 3;
+  renderer->drawHalign = 1;
+  renderer->drawValign = 2;
+  renderer->circlePrecision = 36;
+  for (int matrix = 0; matrix < MATRICES_MAX; matrix++) {
+    Matrix4f value;
+    Matrix4f_identity(&value);
+    for (int i = 0; i < 16; i++)
+      value.m[i] = (float)(matrix + 1) * 100.0f + (float)i + 0.25f;
+    renderer->gmlMatrices[matrix] = value;
+  }
+  renderer->cameraCurrent = 7;
+  renderer->vtable->gpuSetTexFilter(renderer, true);
+  renderer->vtable->gpuSetBlendEnable(renderer, true);
+  renderer->vtable->gpuSetBlendEquation(renderer, bm_eq_reverse_subtract);
+  renderer->vtable->gpuSetBlendModeExt(renderer, bm_src_alpha,
+                                       bm_inv_dest_alpha, bm_one,
+                                       bm_dest_color);
+  renderer->vtable->gpuSetColorWriteEnable(renderer, false, true, false, true);
+  renderer->vtable->gpuSetAlphaTestEnable(renderer, true);
+  renderer->vtable->gpuSetAlphaTestRef(renderer, 96);
+  renderer->vtable->gpuSetFog(renderer, true, 0x334455, 12.5f, 90.25f);
+  if (renderer->vtable->setDepthState != nullptr)
+    renderer->vtable->setDepthState(renderer, true, false, true);
+}
+
+static bool captureRenderBytes(Runner *runner, uint8_t **outBytes,
+                               size_t *outLen, CaptureInstancesError *error) {
+  return capture_render(runner, nullptr, outBytes, outLen, error);
+}
+
+static void testNoopRenderCaptureInstallRoundTrip(void) {
+  DataWin dataWin;
+  memset(&dataWin, 0, sizeof(dataWin));
+  Runner runner;
+  memset(&runner, 0, sizeof(runner));
+  Renderer *renderer = NoopRenderer_create();
+  renderer->runner = &runner;
+  runner.renderer = renderer;
+  renderer->vtable->init(renderer, &dataWin);
+  configureNoopRenderState(renderer);
+
+  CaptureInstancesError error;
+  memset(&error, 0, sizeof(error));
+  uint8_t *bytes = nullptr;
+  size_t len = 0;
+  CHECK_TRUE(captureRenderBytes(&runner, &bytes, &len, &error),
+             "RNDR noop capture succeeds");
+  CHECK_I64(len, VSSNAP_RNDR_WIRE_SIZE,
+            "RNDR noop capture emits exactly 408 bytes");
+  VssnapRndr *decoded = nullptr;
+  CHECK_TRUE(vssnap_rndr_decode_wire(bytes, len, &decoded),
+             "RNDR noop capture strict-decodes");
+  if (decoded != nullptr) {
+    VssnapRndr expected;
+    fillNondefaultRndr(&expected);
+    checkRndrMatches(decoded, &expected);
+  }
+
+  renderer->drawColor = 0xffffff;
+  renderer->drawAlpha = 1.0f;
+  renderer->drawFont = -1;
+  renderer->drawHalign = 0;
+  renderer->drawValign = 0;
+  renderer->circlePrecision = 24;
+  renderer->cameraCurrent = 0;
+  Matrix4f identity;
+  Matrix4f_identity(&identity);
+  for (int matrix = 0; matrix < MATRICES_MAX; matrix++)
+    renderer->gmlMatrices[matrix] = identity;
+  renderer->vtable->gpuSetTexFilter(renderer, false);
+  renderer->vtable->gpuSetBlendMode(renderer, bm_normal);
+  renderer->vtable->gpuSetColorWriteEnable(renderer, true, true, true, true);
+  renderer->vtable->gpuSetAlphaTestEnable(renderer, false);
+  renderer->vtable->gpuSetAlphaTestRef(renderer, 0);
+  renderer->vtable->gpuSetFog(renderer, false, 0, 0.0f, 1.0f);
+  if (renderer->vtable->setDepthState != nullptr)
+    renderer->vtable->setDepthState(renderer, false, true, false);
+
+  SemanticSnapshot snapshot;
+  memset(&snapshot, 0, sizeof(snapshot));
+  snapshot.rndrBytes = bytes;
+  snapshot.rndrLen = len;
+  snapshot.rndr = decoded;
+  memset(&error, 0, sizeof(error));
+  CHECK_TRUE(install_render_state(&runner, &snapshot, nullptr, &error),
+             "RNDR noop install succeeds");
+
+  uint8_t *roundTrip = nullptr;
+  size_t roundTripLen = 0;
+  memset(&error, 0, sizeof(error));
+  CHECK_TRUE(captureRenderBytes(&runner, &roundTrip, &roundTripLen, &error),
+             "RNDR noop post-install capture succeeds");
+  CHECK_TRUE(roundTripLen == len && memcmp(roundTrip, bytes, len) == 0,
+             "RNDR noop capture/install wire bytes round-trip exactly");
+  free(roundTrip);
+
+  renderer->currentShader = 2;
+  memset(&error, 0, sizeof(error));
+  uint8_t *shaderBytes = nullptr;
+  size_t shaderLen = 0;
+  CHECK_TRUE(!captureRenderBytes(&runner, &shaderBytes, &shaderLen, &error),
+             "RNDR capture hard-fails when currentShader is not -1");
+  CHECK_TRUE(strstr(error.message, "currentShader") != nullptr,
+             "RNDR shader capture failure names currentShader");
+  renderer->currentShader = -1;
+
+  renderer->drawDepth = 2.0f;
+  memset(&error, 0, sizeof(error));
+  CHECK_TRUE(!captureRenderBytes(&runner, &shaderBytes, &shaderLen, &error),
+             "RNDR capture hard-fails on nontrivial d3d state");
+  CHECK_TRUE(strstr(error.message, "d3d") != nullptr,
+             "RNDR nontrivial d3d failure is named");
+  renderer->drawDepth = 0.0f;
+
+  if (decoded != nullptr) {
+    SemanticSnapshot mutatedSnapshot = snapshot;
+    VssnapWireWriter mutatedWriter;
+
+    decoded->drawDepth = 1.0f;
+    vssnap_wire_writer_init(&mutatedWriter);
+    CHECK_TRUE(vssnap_rndr_encode_wire(decoded, &mutatedWriter),
+               "RNDR nonzero drawDepth mutant re-encodes");
+    mutatedSnapshot.rndrBytes = mutatedWriter.bytes;
+    mutatedSnapshot.rndrLen = mutatedWriter.len;
+    memset(&error, 0, sizeof(error));
+    CHECK_TRUE(!install_render_state(&runner, &mutatedSnapshot, nullptr, &error),
+               "RNDR install rejects nonzero drawDepth");
+    vssnap_wire_writer_free(&mutatedWriter);
+    decoded->drawDepth = 0.0f;
+
+    decoded->legacyTextureCoordinates = 1;
+    vssnap_wire_writer_init(&mutatedWriter);
+    CHECK_TRUE(vssnap_rndr_encode_wire(decoded, &mutatedWriter),
+               "RNDR legacy texture coordinate mutant re-encodes");
+    mutatedSnapshot.rndrBytes = mutatedWriter.bytes;
+    mutatedSnapshot.rndrLen = mutatedWriter.len;
+    memset(&error, 0, sizeof(error));
+    CHECK_TRUE(!install_render_state(&runner, &mutatedSnapshot, nullptr, &error),
+               "RNDR install rejects legacyTextureCoordinates");
+    vssnap_wire_writer_free(&mutatedWriter);
+    decoded->legacyTextureCoordinates = 0;
+  }
+
+  vssnap_rndr_free(decoded);
+  free(bytes);
+  renderer->vtable->destroy(renderer);
+}
+
+static void drawRenderStateProbeScene(Renderer *renderer) {
+  renderer->vtable->clearScreen(renderer, 0x202020, 1.0f);
+  renderer->vtable->drawRectangle(renderer, 1.0f, 1.0f, 9.0f, 9.0f, 0x808080,
+                                  0.75f, false);
+  renderer->vtable->drawTriangle(renderer, 2.0f, 12.0f, 12.0f, 12.0f, 8.0f,
+                                 3.0f, 0x204060, 0x608040, 0x806020, 0.8f,
+                                 false);
+  renderer->vtable->flush(renderer);
+}
+
+static void testModernRenderRestore(Renderer *renderer, int32_t appSurfaceId) {
+  Runner *runner = renderer->runner;
+  CHECK_TRUE(renderer->vtable->setRenderTarget(renderer, appSurfaceId, true),
+             "bind application surface for render-state restore proof");
+  renderer->vtable->applyProjection(
+      renderer, &runner->defaultCameras[0].viewMatrix,
+      &runner->defaultCameras[0].projectionMatrix);
+  renderer->vtable->gpuSetBlendMode(renderer, bm_normal);
+  renderer->vtable->gpuSetTexFilter(renderer, true);
+  renderer->vtable->gpuSetColorWriteEnable(renderer, false, true, true, true);
+  renderer->vtable->gpuSetAlphaTestEnable(renderer, true);
+  renderer->vtable->gpuSetAlphaTestRef(renderer, 32);
+  renderer->vtable->gpuSetFog(renderer, true, 0x405060, 15999.0f, 16001.0f);
+  if (renderer->vtable->setDepthState != nullptr)
+    renderer->vtable->setDepthState(renderer, true, false, true);
+
+  drawRenderStateProbeScene(renderer);
+  uint8_t beforePixels[APP_W * APP_H * 4];
+  CHECK_TRUE(renderer->vtable->surfaceGetPixels(renderer, appSurfaceId,
+                                                beforePixels),
+             "read pre-restore render-state scene pixels");
+  char beforeHash[65];
+  hashPixels(beforePixels, sizeof(beforePixels), beforeHash);
+
+  CaptureInstancesError error;
+  memset(&error, 0, sizeof(error));
+  uint8_t *bytes = nullptr;
+  size_t len = 0;
+  CHECK_TRUE(captureRenderBytes(runner, &bytes, &len, &error),
+             "RNDR modern capture succeeds");
+  VssnapRndr *decoded = nullptr;
+  CHECK_TRUE(vssnap_rndr_decode_wire(bytes, len, &decoded),
+             "RNDR modern capture strict-decodes");
+
+  GLRenderer *gl = (GLRenderer *)renderer;
+  GLint magFilter = 0;
+  CHECK_TRUE(appSurfaceId >= 0 &&
+                 (uint32_t)appSurfaceId < gl->surfaceCount &&
+                 gl->surfaceTexture[appSurfaceId] != 0,
+             "application surface has a restorable GL texture");
+  glBindTexture(GL_TEXTURE_2D, gl->surfaceTexture[appSurfaceId]);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+
+  renderer->vtable->gpuSetBlendMode(renderer, bm_add);
+  renderer->vtable->gpuSetTexFilter(renderer, false);
+  renderer->vtable->gpuSetColorWriteEnable(renderer, true, true, true, true);
+  renderer->vtable->gpuSetAlphaTestEnable(renderer, false);
+  renderer->vtable->gpuSetAlphaTestRef(renderer, 0);
+  renderer->vtable->gpuSetFog(renderer, false, 0, 0.0f, 1.0f);
+  if (renderer->vtable->setDepthState != nullptr)
+    renderer->vtable->setDepthState(renderer, false, true, false);
+
+  SemanticSnapshot snapshot;
+  memset(&snapshot, 0, sizeof(snapshot));
+  snapshot.rndrBytes = bytes;
+  snapshot.rndrLen = len;
+  snapshot.rndr = decoded;
+  memset(&error, 0, sizeof(error));
+  CHECK_TRUE(install_render_state(runner, &snapshot, nullptr, &error),
+             "RNDR modern install succeeds");
+
+  glBindTexture(GL_TEXTURE_2D, gl->surfaceTexture[appSurfaceId]);
+  glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &magFilter);
+  CHECK_I64(magFilter, GL_LINEAR,
+            "same-valued texFilter restore force-writes restored surface textures");
+
+  drawRenderStateProbeScene(renderer);
+  uint8_t afterPixels[APP_W * APP_H * 4];
+  CHECK_TRUE(renderer->vtable->surfaceGetPixels(renderer, appSurfaceId,
+                                                afterPixels),
+             "read post-restore render-state scene pixels");
+  char afterHash[65];
+  hashPixels(afterPixels, sizeof(afterPixels), afterHash);
+  printf("render-state restore pixel sha256 before %s after %s\n", beforeHash,
+         afterHash);
+  CHECK_TRUE(strcmp(beforeHash, afterHash) == 0,
+             "render-state restore reproduces blend/fog/alpha/colorWrite/matrix pixels");
+
+  vssnap_rndr_free(decoded);
+  free(bytes);
+
+  renderer->vtable->gpuSetColorWriteEnable(renderer, true, true, true, true);
+  renderer->vtable->gpuSetAlphaTestEnable(renderer, false);
+  renderer->vtable->gpuSetFog(renderer, false, 0, 0.0f, 1.0f);
+  if (renderer->vtable->setDepthState != nullptr)
+    renderer->vtable->setDepthState(renderer, false, true, false);
+}
+
 int main(void) {
   if (!initHiddenGl()) {
     platformExit();
@@ -505,8 +908,16 @@ int main(void) {
   int32_t appSurfaceId =
       renderer->vtable->ensureApplicationSurface(renderer, APP_W, APP_H);
   CHECK_I64(appSurfaceId, 0, "application surface occupies slot 0");
+  // The hidden-window harness never runs the production frame loop, so the
+  // renderer's game dimensions stay zero and the application-surface binding
+  // scissors every fragment out (glScissor 0x0). Establish the frame geometry
+  // exactly once so pixel proofs render for real.
+  renderer->vtable->beginFrame(renderer, APP_W, APP_H, APP_W, APP_H);
   testModernBlendCanonicalization(renderer, appSurfaceId);
+  testRndrWireRoundTrip();
+  testModernRenderRestore(renderer, appSurfaceId);
   testNoopBlendCanonicalization();
+  testNoopRenderCaptureInstallRoundTrip();
 
   renderer->vtable->destroy(renderer);
   platformExit();

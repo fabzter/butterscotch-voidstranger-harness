@@ -43,6 +43,8 @@ typedef struct {
   CaptureInstancesError *error;
   CaptureSemanticBackendCallback surfaceCallback;
   void *surfaceCallbackContext;
+  CaptureSemanticBackendCallback renderCallback;
+  void *renderCallbackContext;
   CaptureSemanticBackendCallback audioCallback;
   void *audioCallbackContext;
 } CaptureRequest;

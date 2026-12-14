@@ -803,8 +803,8 @@ static bool test_cross_branch_rewind(void) {
       (int)finalCount);
 
   // Capture-restore-capture round trip: slotC's artifact is a valid
-  // 11-chunk semantic container whose SURF chunk is present and whose META
-  // captureFrame is the restored-then-continued frame 120.
+  // 12-chunk semantic container whose SURF and RNDR chunks are present and
+  // whose META captureFrame is the restored-then-continued frame 120.
   char slotCArtifact[4096];
   snprintf(slotCArtifact, sizeof(slotCArtifact),
            "%s/slots/slotC/semantic.vssnap", saveStateDir);
@@ -812,14 +812,27 @@ static bool test_cross_branch_rewind(void) {
   CHECK(reader != nullptr,
         "scenario A slotC artifact failed container validation: %s",
         vssnap_last_diagnostic());
-  CHECK(vssnap_reader_chunk_count(reader) == 11,
-        "scenario A slotC artifact chunk count %u != 11 (SURF capture lane "
-        "regression)",
+  const VssnapMeta *meta = vssnap_reader_meta(reader);
+  CHECK((meta->semanticFeatureFlags &
+         (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+          VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
+          VSSNAP_SEMANTIC_FEATURE_RENDER_STATE)) ==
+            (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+             VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
+             VSSNAP_SEMANTIC_FEATURE_RENDER_STATE),
+        "scenario A slotC artifact semantic feature flags 0x%llx lack "
+        "SURF-pixels plus RNDR",
+        (unsigned long long)meta->semanticFeatureFlags);
+  CHECK(vssnap_reader_chunk_count(reader) == 12,
+        "scenario A slotC artifact chunk count %u != 12 (SURF+RNDR capture "
+        "lane regression)",
         vssnap_reader_chunk_count(reader));
   VssnapChunkInfo surfInfo;
   CHECK(vssnap_reader_chunk_info(reader, "SURF", &surfInfo),
         "scenario A slotC artifact carries no SURF chunk");
-  const VssnapMeta *meta = vssnap_reader_meta(reader);
+  VssnapChunkInfo rndrInfo;
+  CHECK(vssnap_reader_chunk_info(reader, "RNDR", &rndrInfo),
+        "scenario A slotC artifact carries no RNDR chunk");
   CHECK(meta->captureFrame == 120,
         "scenario A slotC META captureFrame %llu != 120",
         (unsigned long long)meta->captureFrame);

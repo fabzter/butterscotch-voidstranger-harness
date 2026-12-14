@@ -1912,6 +1912,67 @@ static bool install_validate_surface_metadata(const SemanticSnapshot *snapshot,
   return true;
 }
 
+static bool install_validate_render_state(const SemanticSnapshot *snapshot,
+                                          CaptureInstancesError *error) {
+  const bool featureBit = (snapshot->meta.semanticFeatureFlags &
+                           VSSNAP_SEMANTIC_FEATURE_RENDER_STATE) != 0;
+  const bool hasRndr = snapshot->rndrBytes != nullptr ||
+                       snapshot->rndrLen != 0 || snapshot->rndr != nullptr;
+  if (featureBit != hasRndr) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_WIRE,
+        "semanticFeatureFlags bit2/RNDR coherence violation: bit %s but RNDR "
+        "is %s",
+        featureBit ? "set" : "clear", hasRndr ? "present" : "absent");
+  }
+  if (!hasRndr) return true;
+  if (snapshot->rndrBytes == nullptr || snapshot->rndrLen == 0 ||
+      snapshot->rndr == nullptr) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_WIRE,
+        "RNDR byte/object coherence violation: canonical bytes and decoded "
+        "object must both be present");
+  }
+  const char *invalid = vssnap_rndr_validate_wire_shape(snapshot->rndr);
+  if (invalid != nullptr) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "RNDR wire shape invalid: %s", invalid);
+  }
+
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  if (!vssnap_rndr_encode_wire(snapshot->rndr, &writer) || writer.error) {
+    vssnap_wire_writer_free(&writer);
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "RNDR canonical re-encode failed");
+  }
+  const bool canonical =
+      writer.len == snapshot->rndrLen &&
+      memcmp(writer.bytes, snapshot->rndrBytes, snapshot->rndrLen) == 0;
+  vssnap_wire_writer_free(&writer);
+  if (!canonical) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "RNDR canonical bytes do not match decoded object");
+  }
+  if (snapshot->rndr->currentShader != -1) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "RNDR install hard-fails currentShader %d; shader restoration is out "
+        "of scope",
+        snapshot->rndr->currentShader);
+  }
+  if (snapshot->rndr->drawDepth != 0.0f) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "RNDR install rejects nonzero legacy drawDepth %g",
+                         (double)snapshot->rndr->drawDepth);
+  }
+  if (snapshot->rndr->legacyTextureCoordinates != 0) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "RNDR install rejects legacy texture coordinate mode");
+  }
+  return true;
+}
+
 static bool install_prepare_validate_inputs(Runner *runner,
                                             const SemanticSnapshot *snapshot,
                                             const InstallPlan *plan,
@@ -1936,17 +1997,18 @@ static bool install_prepare_validate_inputs(Runner *runner,
   }
   if (!install_validate_surface_metadata(snapshot, error))
     return false;
+  if (!install_validate_render_state(snapshot, error))
+    return false;
   if (!runner->dataWin->hasSha256 ||
       memcmp(runner->dataWin->sha256, snapshot->meta.donorSha256, 32) != 0) {
     return install_error(
         error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
         "snapshot donor hash does not match the loaded data.win");
   }
-  if (plan != nullptr &&
-      (plan->installRenderState != nullptr || plan->realizeAudio != nullptr)) {
+  if (plan != nullptr && plan->realizeAudio != nullptr) {
     return install_error(
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
-        "render/audio install callbacks are not representable in Phase 2");
+        "audio install callbacks are not representable in this phase");
   }
   if (snapshot->surf != nullptr &&
       (plan == nullptr || plan->installSurfaces == nullptr)) {
@@ -1954,6 +2016,13 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
         "snapshot contains SURF metadata but install plan lacks "
         "installSurfaces callback");
+  }
+  if (snapshot->rndr != nullptr &&
+      (plan == nullptr || plan->installRenderState == nullptr)) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+        "snapshot contains RNDR render state but install plan lacks "
+        "installRenderState callback");
   }
   return true;
 }
@@ -2286,6 +2355,14 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
         "snapshot contains SURF metadata but install plan lacks "
         "installSurfaces callback");
   }
+  if (prepared->snapshot != nullptr && prepared->snapshot->rndr != nullptr &&
+      (plan == nullptr || plan->installRenderState == nullptr)) {
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "snapshot contains RNDR render state but install plan lacks "
+        "installRenderState callback");
+  }
 
   if (install_test_fault_active("post-teardown")) {
     // The commit-stage stub: this fires after the ordered teardown destroyed
@@ -2323,6 +2400,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     memset(&error, 0, sizeof(error));
     if (!plan->installSurfaces(runner, snapshot, plan->installSurfacesContext,
                                &error)) {
+      PreparedSemanticSnapshot_free(prepared);
+      return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
+    }
+  }
+  if (plan != nullptr && plan->installRenderState != nullptr) {
+    CaptureInstancesError error;
+    memset(&error, 0, sizeof(error));
+    if (!plan->installRenderState(runner, snapshot,
+                                  plan->installRenderStateContext, &error)) {
       PreparedSemanticSnapshot_free(prepared);
       return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
     }
