@@ -1086,6 +1086,173 @@ static bool test_overlap_root_validation(void) {
 }
 
 
+// Round-6 physical-identity pinning (rereview5 R6-F0/R6-F1): realpath
+// strings are not physical identity on macOS - firmlinks alias /Users and
+// /System/Volumes/Data/Users to the same vnodes while canonicalizing to
+// different strings, so string comparison alone configures exact overlap
+// and bundle-inside-save silently. The validation must compare vnodes.
+// Also pinned: the filesystem root as save path is the universal parent.
+static bool test_firmlink_vnode_identity(void) {
+  // Root-slash probe runs everywhere: save '/' physically contains every
+  // bundle root and must be refused.
+  char *includes[] = {"inc.txt"};
+  OverlayFileSystem *overlay = OverlayFileSystem_create("/tmp", "/");
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "root-slash: filesystem-root save area not refused (R6-F1)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+#ifdef __APPLE__
+  if (access("/System/Volumes/Data", F_OK) != 0)
+    return true;  // no firmlinked data volume on this host; nothing to probe
+  char dirTemplate[] = "/Users/Shared/overlay-r6-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  if (root == NULL)
+    return true;  // shared scratch unavailable; firmlink probing impossible
+  char path[4096];
+  join(path, sizeof(path), root, "bundle");
+  CHECK(make_dir(path), "firmlink bundle mkdir failed");
+  join(path, sizeof(path), root, "saveroot");
+  CHECK(make_dir(path), "firmlink saveroot mkdir failed");
+
+  // The two spellings denote the same physical tree: stat equality is the
+  // host precondition, realpath divergence is the attack precondition.
+  char usersSpelling[4096], dataSpelling[4096];
+  snprintf(usersSpelling, sizeof(usersSpelling), "%s/bundle", root);
+  snprintf(dataSpelling, sizeof(dataSpelling),
+           "/System/Volumes/Data%s/bundle", root);
+  struct stat stA, stB;
+  CHECK(stat(usersSpelling, &stA) == 0 && stat(dataSpelling, &stB) == 0,
+        "firmlink fixture stat failed");
+  CHECK(stA.st_dev == stB.st_dev && stA.st_ino == stB.st_ino,
+        "host precondition broken: firmlink spellings are not the same vnode");
+
+  // 1. Exact overlap hidden behind firmlink aliases: refuse.
+  overlay = OverlayFileSystem_create(usersSpelling, dataSpelling);
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "firmlink exact-overlap not refused (R6-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 2. Bundle inside save hidden behind firmlink aliases: the save root
+  //    spelled through /Users physically contains the bundle spelled
+  //    through the data volume.
+  char usersRoot[4096], dataBundle[4096];
+  snprintf(usersRoot, sizeof(usersRoot), "%s", root);
+  snprintf(dataBundle, sizeof(dataBundle), "/System/Volumes/Data%s/bundle", root);
+  overlay = OverlayFileSystem_create(dataBundle, usersRoot);
+  CHECK(!OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "firmlink bundle-inside-save not refused (R6-F0)");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+
+  // 3. CONTROL: disjoint directories spelled through the same two
+  //    namespaces are physically disjoint and must configure - validation
+  //    must not degenerate into refusing every data-volume spelling.
+  char dataSaveroot[4096];
+  snprintf(dataSaveroot, sizeof(dataSaveroot), "/System/Volumes/Data%s/saveroot", root);
+  overlay = OverlayFileSystem_create(usersSpelling, dataSaveroot);
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "firmlink-spelled disjoint roots wrongly refused");
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+#endif
+
+  return true;
+}
+
+
+// Round-6 copy-on-write shadow pinning (rereview5 binary READWRITE hole):
+// GML_FILE_BIN_READWRITE on a bundle-resident file must never mutate
+// shipped content. The open shadows the bundle bytes into the save area
+// first: initial content is the bundle content, writes persist in the save
+// copy, subsequent reads observe the mutation through save-first
+// precedence, and the bundle file stays byte-identical.
+static bool test_binary_readwrite_copy_on_write(void) {
+  char dirTemplate[] = "/tmp/overlay-cow-XXXXXX";
+  char *root = mkdtemp(dirTemplate);
+  CHECK(root != NULL, "cow fixture mkdtemp failed");
+  char path[4096];
+  char file[4096];
+  join(path, sizeof(path), root, "bundle");
+  CHECK(make_dir(path), "cow bundle mkdir failed");
+  join(path, sizeof(path), root, "save");
+  CHECK(make_dir(path), "cow save mkdir failed");
+  join(file, sizeof(file), root, "bundle/inc.txt");
+  CHECK(write_file(file, "original-content"), "seed cow include failed");
+
+  OverlayFileSystem *overlay = OverlayFileSystem_create(
+      (join(path, sizeof(path), root, "bundle"), path),
+      (join(file, sizeof(file), root, "save"), file));
+  char *includes[] = {"inc.txt"};
+  CHECK(OverlayFileSystem_configureHermeticSaveReads(overlay, includes, 1),
+        "cow fixture configuration refused");
+  FileSystem *fs = (FileSystem *)overlay;
+  FileSystemVtable *vt = fs->vtable;
+
+  void *handle = vt->binaryOpen(fs, "inc.txt", GML_FILE_BIN_READWRITE);
+  CHECK(handle != NULL, "cow: READWRITE open of declared include failed");
+  if (handle != NULL) {
+    // Initial content must be the bundle content (read-modify-write shape).
+    char initial[32] = {0};
+    int32_t got = vt->binaryRead(fs, handle, initial, 7);
+    CHECK(got == 7 && strcmp(initial, "origina") == 0,
+          "cow: initial content is not the bundle content");
+    CHECK(vt->binarySeek(fs, handle, 0), "cow: seek back failed");
+    int32_t wrote = vt->binaryWrite(fs, handle, "MUTATED", 7);
+    CHECK(wrote == 7, "cow: write through shadowed handle failed");
+    vt->binaryClose(fs, handle);
+  }
+
+  // The bundle file must be byte-identical; the mutation lives in the save
+  // shadow only.
+  join(file, sizeof(file), root, "bundle/inc.txt");
+  FILE *probe = fopen(file, "rb");
+  CHECK(probe != NULL, "cow: bundle file missing after READWRITE use");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strcmp(buf, "original-content") == 0,
+          "cow: bundle content was mutated through READWRITE (rereview5 hole)");
+  }
+  join(file, sizeof(file), root, "save/inc.txt");
+  probe = fopen(file, "rb");
+  CHECK(probe != NULL, "cow: shadow copy missing in save area");
+  if (probe != NULL) {
+    char buf[64] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, probe);
+    (void)n;
+    fclose(probe);
+    CHECK(strncmp(buf, "MUTATED", 7) == 0,
+          "cow: write did not land in the save shadow");
+  }
+  // Subsequent reads observe the mutated shadow through save-first precedence.
+  char *contents = vt->readFileText(fs, "inc.txt");
+  CHECK(contents != NULL && strncmp(contents, "MUTATED", 7) == 0,
+        "cow: subsequent read does not observe the shadowed mutation");
+  free(contents);
+
+  // CONTROL: READWRITE on a nonexistent file creates empty in the save area.
+  void *handle2 = vt->binaryOpen(fs, "fresh.bin", GML_FILE_BIN_READWRITE);
+  CHECK(handle2 != NULL, "cow: READWRITE create-new failed");
+  if (handle2 != NULL) {
+    vt->binaryWrite(fs, handle2, "new", 3);
+    vt->binaryClose(fs, handle2);
+  }
+  join(file, sizeof(file), root, "save/fresh.bin");
+  probe = fopen(file, "rb");
+  CHECK(probe != NULL, "cow: fresh READWRITE file not created in save area");
+  if (probe != NULL)
+    fclose(probe);
+  join(file, sizeof(file), root, "bundle/fresh.bin");
+  probe = fopen(file, "rb");
+  CHECK(probe == NULL, "cow: fresh READWRITE file leaked into the bundle");
+  if (probe != NULL)
+    fclose(probe);
+
+  OverlayFileSystem_destroy((OverlayFileSystem *)overlay);
+  return true;
+}
+
+
 int main(void) {
   bool ok = true;
   ok = test_legacy_semantics_unchanged() && ok;
@@ -1098,6 +1265,8 @@ int main(void) {
   ok = test_parent_relative_root_roundtrips() && ok;
   ok = test_parent_only_root_containment() && ok;
   ok = test_overlap_root_validation() && ok;
+  ok = test_firmlink_vnode_identity() && ok;
+  ok = test_binary_readwrite_copy_on_write() && ok;
 
   if (!ok)
     return 1;

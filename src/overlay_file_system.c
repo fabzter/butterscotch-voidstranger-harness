@@ -680,6 +680,38 @@ static OverlayBinaryHandle *overlayBinaryHandleNew(FILE *fp,
   return h;
 }
 
+// Stream-copy a file's bytes for copy-on-write shadowing. Returns true when
+// the destination holds the complete source content.
+static bool copyFileBytes(const char *srcPath, const char *dstPath) {
+  FILE *in = fopen(srcPath, "rb");
+  if (in == nullptr)
+    return false;
+  FILE *out = fopen(dstPath, "wb");
+  if (out == nullptr) {
+    fclose(in);
+    return false;
+  }
+  char buffer[8192];
+  bool ok = true;
+  while (true) {
+    size_t n = fread(buffer, 1, sizeof(buffer), in);
+    if (n > 0 && fwrite(buffer, 1, n, out) != n) {
+      ok = false;
+      break;
+    }
+    if (n < sizeof(buffer)) {
+      if (ferror(in))
+        ok = false;
+      break;
+    }
+  }
+  if (fclose(out) != 0)
+    ok = false;
+  fclose(in);
+  return ok;
+}
+
+
 static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
                                int32_t mode) {
   OverlayFileSystem *ofs = (OverlayFileSystem *)fs;
@@ -706,19 +738,44 @@ static void *overlayBinaryOpen(FileSystem *fs, const char *relativePath,
     }
     return overlayBinaryHandleNew(f, path);
   }
-  // GML_FILE_BIN_READWRITE: preserve existing contents
-  char *readPath = resolveForRead(ofs, relativePath);
-  if (readPath == nullptr)
-    return nullptr;
-  FILE *f = fopen(readPath, "r+b");
-  if (f != nullptr)
-    return overlayBinaryHandleNew(f, readPath);
-  free(readPath);
+  // GML_FILE_BIN_READWRITE: preserve existing contents, but NEVER mutate
+  // bundle content. The GameMaker filesystem sandbox forbids writing back to
+  // the read-only bundle area (see the PS2 implementation's explicit rule),
+  // so a file that resolves to a bundle-resident copy is shadowed
+  // copy-on-write into the save area first: the game observes the bundle
+  // bytes as the initial content, writes land in and persist inside the
+  // save copy, and subsequent reads see the mutated save shadow through
+  // ordinary save-first precedence.
   char *writePath = resolveForWrite(ofs, relativePath);
   if (writePath == nullptr)
     return nullptr;
   ensureParentDir(writePath);
-  f = fopen(writePath, "w+b");
+  struct stat writeProbe;
+  if (stat(writePath, &writeProbe) == 0) {
+    // A save-resident copy already exists: open it in place.
+    FILE *f = fopen(writePath, "r+b");
+    if (f != nullptr)
+      return overlayBinaryHandleNew(f, writePath);
+    free(writePath);
+    return nullptr;
+  }
+  char *readPath = resolveForRead(ofs, relativePath);
+  if (readPath != nullptr && strcmp(readPath, writePath) != 0) {
+    // The content exists only outside the save area (a bundle copy in
+    // either mode, or a declared include in hermetic mode): shadow it into
+    // the save area before handing out a writable handle.
+    if (!copyFileBytes(readPath, writePath)) {
+      free(readPath);
+      free(writePath);
+      return nullptr;
+    }
+  }
+  free(readPath);
+  FILE *f = fopen(writePath, "r+b");
+  if (f == nullptr) {
+    // No content anywhere yet: create the empty save-area file.
+    f = fopen(writePath, "w+b");
+  }
   if (f == nullptr) {
     free(writePath);
     return nullptr;
@@ -1045,6 +1102,150 @@ static char *physicalCanonicalForm(const char *verbatimPath) {
 }
 
 
+// ===[ Vnode-aware physical root identity ]===
+
+// realpath output is NOT a physical identity key on macOS: firmlinks (the
+// /Users <-> /System/Volumes/Data/Users data-volume aliasing) are transparent
+// VFS mappings, not symlinks, so the same directory canonicalizes to
+// different strings depending on which namespace spelling was used
+// (rereview5 R6-F0). Physical identity is the vnode: the (st_dev, st_ino)
+// pair of the deepest existing ancestor, plus the canonical lexical tail of
+// not-yet-existing components below it. The directory tree itself is single
+// regardless of aliasing, so containment reduces to comparing the save
+// root's anchor position against the bundle root's anchor chain - stat()
+// resolves whatever aliasing each level carries, making firmlink aliases
+// impossible to hide behind by construction.
+
+#define OVERLAP_DISJOINT 0
+#define OVERLAP_EXACT 1
+#define OVERLAP_BUNDLE_INSIDE_SAVE 2
+#define OVERLAP_UNCOMPUTABLE -1
+
+#ifndef _WIN32
+typedef struct {
+  bool valid;
+  dev_t dev;
+  ino_t ino;
+  // Canonical relative path from the anchor vnode down to the root itself:
+  // components of a canonical absolute path, so never any traversal.
+  char tail[2048];
+} VnodeAnchor;
+
+// Anchor of a canonical absolute path (the physicalCanonicalForm output:
+// absolute, symlink-free, free of traversal components): the vnode of its
+// deepest existing ancestor plus the lexical tail below it.
+static VnodeAnchor vnodeAnchorOf(const char *canonicalAbsolute) {
+  VnodeAnchor out;
+  out.valid = false;
+  out.tail[0] = '\0';
+  char probe[4096];
+  snprintf(probe, sizeof(probe), "%s", canonicalAbsolute);
+  size_t probeLen = strlen(probe);
+  while (probeLen > 1 && probe[probeLen - 1] == '/')
+    probe[--probeLen] = '\0';
+  while (true) {
+    struct stat st;
+    if (stat(probe, &st) == 0) {
+      out.dev = st.st_dev;
+      out.ino = st.st_ino;
+      out.valid = true;
+      break;
+    }
+    char *slash = strrchr(probe, '/');
+    if (slash == nullptr || slash == probe) {
+      // The filesystem root always stats; reaching here means even it
+      // failed, which is not a viable host for anything.
+      return out;
+    }
+    *slash = '\0';
+  }
+  // probe is always a component-boundary byte prefix of the input, so the
+  // tail is exactly the suffix below it.
+  const char *tail = canonicalAbsolute + strlen(probe);
+  while (*tail == '/')
+    tail++;
+  snprintf(out.tail, sizeof(out.tail), "%s", tail);
+  return out;
+}
+
+
+// True when canonical relative path `parent` equals `child` or is a proper
+// component-boundary prefix of it. Both are traversal-free canonical forms.
+// The empty parent (the anchor vnode itself) is the universal parent.
+static int canonicalTailRelation(const char *parentTail, const char *childTail) {
+  if (strcmp(parentTail, childTail) == 0)
+    return OVERLAP_EXACT;
+  size_t len = strlen(parentTail);
+  if (len == 0)
+    return OVERLAP_BUNDLE_INSIDE_SAVE;
+  if (strncmp(childTail, parentTail, len) == 0 && childTail[len] == '/')
+    return OVERLAP_BUNDLE_INSIDE_SAVE;
+  return OVERLAP_DISJOINT;
+}
+#endif // _WIN32
+
+
+// Physical relationship of the bundle root to the save root, computed from
+// their canonical absolute forms. POSIX compares vnodes: the save root's
+// anchor position (vnode + tail) against every position in the bundle
+// root's ancestry chain, so exact overlap and containment are detected
+// through symlinks, firmlinks and any other aliasing the platform VFS
+// resolves through stat. Windows has no portable inode identity in this
+// codebase and already documents lexical-only containment, so it degrades
+// to the lexical comparison.
+static int physicalOverlapRelation(const char *saveCanonical,
+                                   const char *bundleCanonical) {
+#ifdef _WIN32
+  if (strcmp(saveCanonical, bundleCanonical) == 0)
+    return OVERLAP_EXACT;
+  size_t saveLen = strlen(saveCanonical);
+  if (strcmp(saveCanonical, "/") == 0)
+    return OVERLAP_BUNDLE_INSIDE_SAVE;
+  if (strncmp(bundleCanonical, saveCanonical, saveLen) == 0 &&
+      bundleCanonical[saveLen] == '/')
+    return OVERLAP_BUNDLE_INSIDE_SAVE;
+  return OVERLAP_DISJOINT;
+#else
+  VnodeAnchor saveAnchor = vnodeAnchorOf(saveCanonical);
+  if (!saveAnchor.valid)
+    return OVERLAP_UNCOMPUTABLE;
+  // Walk the bundle root's ancestry from its deepest spelling upward. probe
+  // is always a component-boundary byte prefix of bundleCanonical, so the
+  // path from a probe position down to the bundle root is exactly the
+  // suffix below it - canonical and traversal-free.
+  char probe[4096];
+  snprintf(probe, sizeof(probe), "%s", bundleCanonical);
+  size_t probeLen = strlen(probe);
+  while (probeLen > 1 && probe[probeLen - 1] == '/')
+    probe[--probeLen] = '\0';
+  while (true) {
+    struct stat st;
+    if (stat(probe, &st) == 0 && st.st_dev == saveAnchor.dev &&
+        st.st_ino == saveAnchor.ino) {
+      const char *suffix = bundleCanonical + strlen(probe);
+      while (*suffix == '/')
+        suffix++;
+      return canonicalTailRelation(saveAnchor.tail, suffix);
+    }
+    char *slash = strrchr(probe, '/');
+    if (slash == nullptr || slash == probe) {
+      // Final position: the filesystem root itself.
+      struct stat rootSt;
+      if (stat("/", &rootSt) == 0 && rootSt.st_dev == saveAnchor.dev &&
+          rootSt.st_ino == saveAnchor.ino) {
+        const char *suffix = bundleCanonical;
+        while (*suffix == '/')
+          suffix++;
+        return canonicalTailRelation(saveAnchor.tail, suffix);
+      }
+      return OVERLAP_DISJOINT;
+    }
+    *slash = '\0';
+  }
+#endif
+}
+
+
 // ===[ Lifecycle ]===
 
 // Returns a heap-allocated copy of `path` guaranteed to end with '/'. Empty
@@ -1123,20 +1324,15 @@ bool OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
   // spellings of the same directory cannot masquerade as separate roots.
   char *physBundle = physicalCanonicalForm(fs->bundlePath);
   char *physSave = physicalCanonicalForm(fs->savePath);
-  bool exactOverlap = false;
-  bool bundleInsideSave = false;
-  if (physBundle == nullptr || physSave == nullptr) {
-    // The comparison cannot be computed (cwd unreadable or allocation
-    // failure): fail closed rather than enabling an unverifiable boundary.
-    exactOverlap = true;
-  } else if (strcmp(physBundle, physSave) == 0) {
-    exactOverlap = true;
-  } else {
-    size_t saveLen = strlen(physSave);
-    if (strncmp(physBundle, physSave, saveLen) == 0 &&
-        physBundle[saveLen] == '/')
-      bundleInsideSave = true;
-  }
+  int relation = OVERLAP_UNCOMPUTABLE;
+  if (physBundle != nullptr && physSave != nullptr)
+    relation = physicalOverlapRelation(physSave, physBundle);
+  // The comparison failing to compute at all (cwd unreadable, allocation
+  // failure, unstat-able anchor) fails closed rather than enabling an
+  // unverifiable boundary.
+  bool exactOverlap = relation != OVERLAP_DISJOINT &&
+                      relation != OVERLAP_BUNDLE_INSIDE_SAVE;
+  bool bundleInsideSave = relation == OVERLAP_BUNDLE_INSIDE_SAVE;
   if (exactOverlap || bundleInsideSave) {
     logError("hermetic save-area reads refuse overlapping roots: the save "
              "folder '%s' %s the bundle directory '%s'\n"
@@ -1148,7 +1344,8 @@ bool OverlayFileSystem_configureHermeticSaveReads(OverlayFileSystem *fs,
              "Choose a save folder OUTSIDE the bundle directory, for example "
              "a sibling 'save' folder next to it.\n",
              fs->savePath,
-             exactOverlap ? "is identical to" : "physically contains",
+             bundleInsideSave ? "physically contains"
+                              : "is identical to (or indistinguishable from)",
              fs->bundlePath, physSave != nullptr ? physSave : "<unresolved>",
              physBundle != nullptr ? physBundle : "<unresolved>");
     free(physBundle);
