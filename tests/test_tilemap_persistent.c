@@ -217,10 +217,13 @@ static void write_assets_layer_record(Blob *blob, size_t nameOffset,
   blob_u32(blob, 0);
 
   blob_patch_u32(blob, legacyTilesPtrPos, (uint32_t)blob_pos(blob));
-  blob_u32(blob, 1);
-  size_t tilePtrPos = blob_pos(blob);
+  blob_u32(blob, 2);
+  size_t tilePtrsPos = blob_pos(blob);
   blob_u32(blob, 0);
-  blob_patch_u32(blob, tilePtrPos, (uint32_t)blob_pos(blob));
+  blob_u32(blob, 0);
+  blob_patch_u32(blob, tilePtrsPos, (uint32_t)blob_pos(blob));
+  write_legacy_tile_record(blob);
+  blob_patch_u32(blob, tilePtrsPos + 4, (uint32_t)blob_pos(blob));
   write_legacy_tile_record(blob);
 
   blob_patch_u32(blob, spritesPtrPos, (uint32_t)blob_pos(blob));
@@ -229,7 +232,7 @@ static void write_assets_layer_record(Blob *blob, size_t nameOffset,
 
 static void write_layers_section(Blob *blob, int roomIndex, Room *room) {
   room->layersFileOffset = (uint32_t)blob_pos(blob);
-  uint32_t layerCount = roomIndex == 2 ? 0u : (roomIndex == 1 ? 1u : 2u);
+  uint32_t layerCount = roomIndex == 2 ? 0u : (roomIndex == 1 ? 1u : 3u);
   blob_u32(blob, layerCount);
   if (layerCount == 0)
     return;
@@ -243,12 +246,17 @@ static void write_layers_section(Blob *blob, int roomIndex, Room *room) {
     blob_cstr(blob, "tiles0");
     size_t assetsName = blob_pos(blob);
     blob_cstr(blob, "assets0");
+    size_t pixelTilesName = blob_pos(blob);
+    blob_cstr(blob, "tiles0_at_pixel");
 
     blob_patch_u32(blob, ptrs, (uint32_t)blob_pos(blob));
     static const uint32_t cells[4] = {10, 11, 12, 13};
     write_tile_layer_record(blob, tilesName, 1100, 100, cells);
     blob_patch_u32(blob, ptrs + 4, (uint32_t)blob_pos(blob));
     write_assets_layer_record(blob, assetsName, 1200, 200);
+    blob_patch_u32(blob, ptrs + 8, (uint32_t)blob_pos(blob));
+    static const uint32_t pixelCells[4] = {30, 31, 32, 33};
+    write_tile_layer_record(blob, pixelTilesName, 1300, 300, pixelCells);
   } else if (roomIndex == 1) {
     size_t tilesName = blob_pos(blob);
     blob_cstr(blob, "tiles1");
@@ -608,6 +616,24 @@ static RuntimeLayerElement *find_element(RuntimeLayer *layers, uint32_t layerId,
   return nullptr;
 }
 
+static RuntimeLayerElement *find_legacy_tile_element(RuntimeLayer *layers,
+                                                     uint32_t layerId,
+                                                     uint32_t donorIndex) {
+  uint32_t seen = 0;
+  for (size_t i = 0; i < arrlenu(layers); i++) {
+    if (layers[i].id != layerId)
+      continue;
+    for (size_t j = 0; j < arrlenu(layers[i].elements); j++) {
+      if (layers[i].elements[j].type != RuntimeLayerElementType_Tile)
+        continue;
+      if (seen == donorIndex)
+        return &layers[i].elements[j];
+      seen++;
+    }
+  }
+  return nullptr;
+}
+
 static SemanticSnapshot *capture_fixture(TileFixture *fixture) {
   CaptureInstancesError captureError = {0};
   CaptureRequest request = {0};
@@ -682,14 +708,121 @@ static bool expect_rebind_reject(TileFixture *fixture,
   return rejected;
 }
 
-static VssnapRoomElement *
-wire_find_current_element(SemanticSnapshot *snapshot,
-                          RuntimeLayerElementType type) {
+static bool expect_divergent_borrowed_tile_installs_owned(
+    TileFixture *fixture, SemanticSnapshot *snapshot) {
+  SemanticSnapshot variant = *snapshot;
+  VssnapRoom roomCopy = *snapshot->room;
+  uint32_t layerCount = snapshot->room->runtimeLayerCount;
+  VssnapRoomRuntimeLayer *layers = (VssnapRoomRuntimeLayer *)malloc(
+      layerCount * sizeof(*layers));
+  REQUIRE(layers != nullptr, "divergent variant layer allocation failed");
+  memcpy(layers, snapshot->room->runtimeLayers,
+         layerCount * sizeof(*layers));
+
+  VssnapRoomElement *elements = nullptr;
+  bool found = false;
+  int32_t hostileX = 0;
+  for (uint32_t i = 0; i < layerCount; i++) {
+    if (layers[i].id != 1200)
+      continue;
+    elements = (VssnapRoomElement *)malloc(layers[i].elementCount *
+                                           sizeof(*elements));
+    REQUIRE(elements != nullptr, "divergent variant element allocation failed");
+    memcpy(elements, layers[i].elements,
+           layers[i].elementCount * sizeof(*elements));
+    for (uint32_t j = 0; j < layers[i].elementCount; j++) {
+      if (!elements[j].tilePresent ||
+          elements[j].tileProvenance !=
+              VSSNAP_ROOM_TILE_PROVENANCE_BORROWED_PARSED ||
+          elements[j].tileRebind.elementIndex != 0)
+        continue;
+      elements[j].tile.x += 7;
+      hostileX = elements[j].tile.x;
+      found = true;
+    }
+    layers[i].elements = elements;
+  }
+  REQUIRE(found, "divergent variant lacks a borrowed legacy tile");
+  roomCopy.runtimeLayers = layers;
+  roomCopy.runtimeLayerCount = layerCount;
+  variant.room = &roomCopy;
+
+  CaptureInstancesError error = {0};
+  struct PreparedSemanticSnapshot *prepared = Runner_prepareSemanticInstall(
+      &fixture->runner, &variant, nullptr, &error);
+  if (prepared == nullptr) {
+    fprintf(stderr, "divergent borrowed tile prepare failed: %s\n",
+            error.message);
+    failures++;
+    free(elements);
+    free(layers);
+    return false;
+  }
+  Runner_teardownSemanticWorld(&fixture->runner, nullptr);
+  InstallResult result =
+      Runner_commitSemanticInstall(&fixture->runner, prepared, nullptr);
+  free(elements);
+  free(layers);
+  if (result.code != INSTALL_RESULT_OK) {
+    fprintf(stderr, "divergent borrowed tile commit failed: %s\n",
+            result.message);
+    failures++;
+    return false;
+  }
+
+  RuntimeLayerElement *element = find_legacy_tile_element(
+      fixture->runner.runtimeLayers, 1200, 0);
+  REQUIRE(element != nullptr && element->tileElement != nullptr,
+          "divergent borrowed tile missing after install");
+  RoomTile *donor = &fixture->rooms[0].layers[1].assetsData->legacyTiles[0];
+  EXPECT(element->tileElementOwned,
+         "divergent borrowed tile did not install as an owned payload");
+  EXPECT(!element->tileElementDynamic,
+         "divergent borrowed tile incorrectly installed as dynamic");
+  EXPECT(element->tileElement->x == hostileX,
+         "divergent borrowed tile did not carry the wire x: got %d expected %d",
+         element->tileElement->x, hostileX);
+  EXPECT(element->tileElement != donor && donor->x == 32 && donor->y == 64,
+         "divergent borrowed tile rebound or mutated the donor");
+
+  RuntimeLayerElement *pristineElement = find_legacy_tile_element(
+      fixture->runner.runtimeLayers, 1200, 1);
+  RoomTile *pristineDonor =
+      &fixture->rooms[0].layers[1].assetsData->legacyTiles[1];
+  REQUIRE(pristineElement != nullptr && pristineElement->tileElement != nullptr,
+          "pristine borrowed tile missing after divergent install");
+  EXPECT(!pristineElement->tileElementOwned &&
+             pristineElement->tileElement == pristineDonor,
+         "unmutated borrowed tile did not reinstall as a donor borrow");
+  return true;
+}
+
+static VssnapRoomElement *wire_find_current_tilemap(SemanticSnapshot *snapshot,
+                                                    uint32_t layerId) {
   for (uint32_t i = 0; i < snapshot->room->runtimeLayerCount; i++) {
     VssnapRoomRuntimeLayer *layer = &snapshot->room->runtimeLayers[i];
     for (uint32_t j = 0; j < layer->elementCount; j++) {
-      if (layer->elements[j].type == (uint8_t)type)
+      if (layer->elements[j].tilemapPresent &&
+          layer->elements[j].tilemap.rebind.layerId == layerId)
         return &layer->elements[j];
+    }
+  }
+  return nullptr;
+}
+
+static VssnapRoomElement *wire_find_current_legacy_tile(
+    SemanticSnapshot *snapshot, uint32_t layerId, uint32_t elementOrdinal) {
+  uint32_t seen = 0;
+  for (uint32_t i = 0; i < snapshot->room->runtimeLayerCount; i++) {
+    VssnapRoomRuntimeLayer *layer = &snapshot->room->runtimeLayers[i];
+    if (layer->id != layerId)
+      continue;
+    for (uint32_t j = 0; j < layer->elementCount; j++) {
+      if (!layer->elements[j].tilePresent)
+        continue;
+      if (seen == elementOrdinal)
+        return &layer->elements[j];
+      seen++;
     }
   }
   return nullptr;
@@ -729,113 +862,178 @@ static void mutate_tilemap_at_pixel(VMContext *vm, int32_t elementId,
   VMTest_builtin_tilemap_set_at_pixel(vm, args, 4);
 }
 
-static void mutate_legacy_tile(VMContext *vm, int32_t elementId, int32_t x,
-                               int32_t y) {
+static void mutate_legacy_tile_x(VMContext *vm, int32_t elementId,
+                                 int32_t x) {
   RValue args[2] = {RValue_makeInt32(elementId), RValue_makeInt32(x)};
   VMTest_builtin_layer_tile_x(vm, args, 2);
-  args[1] = RValue_makeInt32(y);
+}
+
+static void mutate_legacy_tile_y(VMContext *vm, int32_t elementId,
+                                 int32_t y) {
+  RValue args[2] = {RValue_makeInt32(elementId), RValue_makeInt32(y)};
   VMTest_builtin_layer_tile_y(vm, args, 2);
 }
 
 static void run_borrowed_tilemap_choreography(TileFixture *fixture) {
-  RuntimeLayerElement *element = find_element(
+  RuntimeLayerElement *setElement = find_element(
       fixture->runner.runtimeLayers, 1100, RuntimeLayerElementType_Tilemap);
-  REQUIRE(element != nullptr, "room0 tilemap runtime element missing");
-  REQUIRE(!element->tilemapDataOwned, "fixture tilemap did not start borrowed");
-  RoomLayerTilesData *donor = fixture->rooms[0].layers[0].tilesData;
-  REQUIRE(donor != nullptr && donor->tileData != nullptr,
+  RuntimeLayerElement *pixelElement = find_element(
+      fixture->runner.runtimeLayers, 1300, RuntimeLayerElementType_Tilemap);
+  REQUIRE(setElement != nullptr && pixelElement != nullptr,
+          "room0 tilemap runtime elements missing");
+  REQUIRE(!setElement->tilemapDataOwned && !pixelElement->tilemapDataOwned,
+          "fixture tilemaps did not start borrowed");
+  RoomLayerTilesData *setDonor = fixture->rooms[0].layers[0].tilesData;
+  RoomLayerTilesData *pixelDonor = fixture->rooms[0].layers[2].tilesData;
+  REQUIRE(setDonor != nullptr && setDonor->tileData != nullptr &&
+              pixelDonor != nullptr && pixelDonor->tileData != nullptr,
           "room0 donor tilemap cells missing");
-  int32_t elementId = (int32_t)element->id;
 
-  mutate_tilemap(&fixture->vm, elementId, 77, 0, 0);
-  mutate_tilemap_at_pixel(&fixture->vm, elementId, 78, 17, 17);
-  EXPECT(element->tilemapData->tileData[0] == 77 &&
-             element->tilemapData->tileData[3] == 78,
-         "tilemap mutations did not land in live cells: %u,%u",
-         element->tilemapData->tileData[0], element->tilemapData->tileData[3]);
-  EXPECT(donor->tileData[0] == 10 && donor->tileData[3] == 13,
-         "borrowed tilemap mutation reached donor cells: %u,%u",
-         donor->tileData[0], donor->tileData[3]);
-  EXPECT(element->tilemapDataOwned, "tilemap COW did not mark payload owned");
+  mutate_tilemap(&fixture->vm, (int32_t)setElement->id, 77, 0, 0);
+  mutate_tilemap_at_pixel(&fixture->vm, (int32_t)pixelElement->id, 78, 17, 17);
+  EXPECT(setElement->tilemapData->tileData[0] == 77,
+         "tilemap_set mutation did not land in its live cell: %u",
+         setElement->tilemapData->tileData[0]);
+  EXPECT(pixelElement->tilemapData->tileData[3] == 78,
+         "tilemap_set_at_pixel mutation did not land in its live cell: %u",
+         pixelElement->tilemapData->tileData[3]);
+  EXPECT(setDonor->tileData[0] == 10 && setDonor->tileData[3] == 13,
+         "tilemap_set mutation reached donor cells: %u,%u",
+         setDonor->tileData[0], setDonor->tileData[3]);
+  EXPECT(pixelDonor->tileData[0] == 30 && pixelDonor->tileData[3] == 33,
+         "tilemap_set_at_pixel mutation reached donor cells: %u,%u",
+         pixelDonor->tileData[0], pixelDonor->tileData[3]);
+  EXPECT(setElement->tilemapDataOwned,
+         "tilemap_set COW did not mark its payload owned");
+  EXPECT(pixelElement->tilemapDataOwned,
+         "tilemap_set_at_pixel COW did not mark its payload owned");
 
   SemanticSnapshot *snapshot = capture_fixture(fixture);
-  VssnapRoomElement *wire =
-      wire_find_current_element(snapshot, RuntimeLayerElementType_Tilemap);
-  REQUIRE(wire != nullptr && wire->tilemapPresent,
-          "wire tilemap element missing");
-  EXPECT(wire->tilemap.tileData[0] == 77 && wire->tilemap.tileData[3] == 78,
-         "wire tilemap cells mismatch: %u,%u", wire->tilemap.tileData[0],
-         wire->tilemap.tileData[3]);
+  VssnapRoomElement *setWire = wire_find_current_tilemap(snapshot, 1100);
+  VssnapRoomElement *pixelWire = wire_find_current_tilemap(snapshot, 1300);
+  REQUIRE(setWire != nullptr && pixelWire != nullptr,
+          "wire tilemap elements missing");
+  EXPECT(setWire->tilemap.tileData[0] == 77 &&
+             setWire->tilemap.tileData[3] == 13,
+         "tilemap_set wire cells mismatch: %u,%u",
+         setWire->tilemap.tileData[0], setWire->tilemap.tileData[3]);
+  EXPECT(pixelWire->tilemap.tileData[0] == 30 &&
+             pixelWire->tilemap.tileData[3] == 78,
+         "tilemap_set_at_pixel wire cells mismatch: %u,%u",
+         pixelWire->tilemap.tileData[0], pixelWire->tilemap.tileData[3]);
   if (!restore_fixture(fixture, snapshot)) {
     SemanticSnapshot_free(snapshot);
     return;
   }
 
-  element = find_element(fixture->runner.runtimeLayers, 1100,
-                         RuntimeLayerElementType_Tilemap);
-  REQUIRE(element != nullptr && element->tilemapData != nullptr,
-          "restored tilemap runtime element missing");
-  EXPECT(element->tilemapData->tileData[0] == 77 &&
-             element->tilemapData->tileData[3] == 78,
-         "restored tilemap cells mismatch: %u,%u",
-         element->tilemapData->tileData[0], element->tilemapData->tileData[3]);
+  setElement = find_element(fixture->runner.runtimeLayers, 1100,
+                            RuntimeLayerElementType_Tilemap);
+  pixelElement = find_element(fixture->runner.runtimeLayers, 1300,
+                              RuntimeLayerElementType_Tilemap);
+  REQUIRE(setElement != nullptr && setElement->tilemapData != nullptr &&
+              pixelElement != nullptr && pixelElement->tilemapData != nullptr,
+          "restored tilemap runtime elements missing");
+  EXPECT(setElement->tilemapData->tileData[0] == 77 &&
+             setElement->tilemapData->tileData[3] == 13,
+         "restored tilemap_set cells mismatch: %u,%u",
+         setElement->tilemapData->tileData[0],
+         setElement->tilemapData->tileData[3]);
+  EXPECT(pixelElement->tilemapData->tileData[0] == 30 &&
+             pixelElement->tilemapData->tileData[3] == 78,
+         "restored tilemap_set_at_pixel cells mismatch: %u,%u",
+         pixelElement->tilemapData->tileData[0],
+         pixelElement->tilemapData->tileData[3]);
   leave_room(fixture);
   enter_room(fixture, 0);
-  element = find_element(fixture->runner.runtimeLayers, 1100,
-                         RuntimeLayerElementType_Tilemap);
-  REQUIRE(element != nullptr && element->tilemapData != nullptr,
-          "re-entered tilemap runtime element missing");
-  EXPECT(element->tilemapData->tileData[0] == 10 &&
-             element->tilemapData->tileData[1] == 11 &&
-             element->tilemapData->tileData[2] == 12 &&
-             element->tilemapData->tileData[3] == 13,
-         "non-persistent room did not re-enter with pristine donor cells: "
-         "%u,%u,%u,%u",
-         element->tilemapData->tileData[0], element->tilemapData->tileData[1],
-         element->tilemapData->tileData[2], element->tilemapData->tileData[3]);
+  setElement = find_element(fixture->runner.runtimeLayers, 1100,
+                            RuntimeLayerElementType_Tilemap);
+  pixelElement = find_element(fixture->runner.runtimeLayers, 1300,
+                              RuntimeLayerElementType_Tilemap);
+  REQUIRE(setElement != nullptr && setElement->tilemapData != nullptr &&
+              pixelElement != nullptr && pixelElement->tilemapData != nullptr,
+          "re-entered tilemap runtime elements missing");
+  EXPECT(setElement->tilemapData->tileData[0] == 10 &&
+             setElement->tilemapData->tileData[1] == 11 &&
+             setElement->tilemapData->tileData[2] == 12 &&
+             setElement->tilemapData->tileData[3] == 13,
+         "tilemap_set donor did not re-enter pristine: %u,%u,%u,%u",
+         setElement->tilemapData->tileData[0],
+         setElement->tilemapData->tileData[1],
+         setElement->tilemapData->tileData[2],
+         setElement->tilemapData->tileData[3]);
+  EXPECT(pixelElement->tilemapData->tileData[0] == 30 &&
+             pixelElement->tilemapData->tileData[1] == 31 &&
+             pixelElement->tilemapData->tileData[2] == 32 &&
+             pixelElement->tilemapData->tileData[3] == 33,
+         "tilemap_set_at_pixel donor did not re-enter pristine: %u,%u,%u,%u",
+         pixelElement->tilemapData->tileData[0],
+         pixelElement->tilemapData->tileData[1],
+         pixelElement->tilemapData->tileData[2],
+         pixelElement->tilemapData->tileData[3]);
   SemanticSnapshot_free(snapshot);
 }
 
 static void run_borrowed_legacy_tile_choreography(TileFixture *fixture) {
-  RuntimeLayerElement *element = find_element(
-      fixture->runner.runtimeLayers, 1200, RuntimeLayerElementType_Tile);
-  REQUIRE(element != nullptr, "room0 legacy tile runtime element missing");
-  REQUIRE(!element->tileElementOwned,
-          "fixture legacy tile did not start borrowed");
-  RoomTile *donor = &fixture->rooms[0].layers[1].assetsData->legacyTiles[0];
-  int32_t elementId = (int32_t)element->id;
+  RuntimeLayerElement *xElement = find_legacy_tile_element(
+      fixture->runner.runtimeLayers, 1200, 0);
+  RuntimeLayerElement *yElement = find_legacy_tile_element(
+      fixture->runner.runtimeLayers, 1200, 1);
+  REQUIRE(xElement != nullptr && yElement != nullptr,
+          "room0 legacy tile runtime elements missing");
+  REQUIRE(!xElement->tileElementOwned && !yElement->tileElementOwned,
+          "fixture legacy tiles did not start borrowed");
+  RoomTile *xDonor = &fixture->rooms[0].layers[1].assetsData->legacyTiles[0];
+  RoomTile *yDonor = &fixture->rooms[0].layers[1].assetsData->legacyTiles[1];
 
-  mutate_legacy_tile(&fixture->vm, elementId, 111, 222);
-  EXPECT(element->tileElement->x == 111 && element->tileElement->y == 222,
-         "legacy tile mutation did not land in live tile: %d,%d",
-         element->tileElement->x, element->tileElement->y);
-  EXPECT(donor->x == 32 && donor->y == 64,
-         "borrowed legacy tile mutation reached donor tile: %d,%d", donor->x,
-         donor->y);
-  EXPECT(element->tileElementOwned,
-         "legacy tile COW did not mark payload owned");
+  mutate_legacy_tile_x(&fixture->vm, (int32_t)xElement->id, 111);
+  mutate_legacy_tile_y(&fixture->vm, (int32_t)yElement->id, 222);
+  EXPECT(xElement->tileElement->x == 111 && xElement->tileElement->y == 64,
+         "layer_tile_x mutation did not land in its live tile: %d,%d",
+         xElement->tileElement->x, xElement->tileElement->y);
+  EXPECT(yElement->tileElement->x == 32 && yElement->tileElement->y == 222,
+         "layer_tile_y mutation did not land in its live tile: %d,%d",
+         yElement->tileElement->x, yElement->tileElement->y);
+  EXPECT(xDonor->x == 32 && xDonor->y == 64,
+         "layer_tile_x mutation reached donor tile: %d,%d", xDonor->x,
+         xDonor->y);
+  EXPECT(yDonor->x == 32 && yDonor->y == 64,
+         "layer_tile_y mutation reached donor tile: %d,%d", yDonor->x,
+         yDonor->y);
+  EXPECT(xElement->tileElementOwned,
+         "layer_tile_x COW did not mark its payload owned");
+  EXPECT(yElement->tileElementOwned,
+         "layer_tile_y COW did not mark its payload owned");
 
   SemanticSnapshot *snapshot = capture_fixture(fixture);
-  VssnapRoomElement *wire =
-      wire_find_current_element(snapshot, RuntimeLayerElementType_Tile);
-  REQUIRE(wire != nullptr && wire->tilePresent, "wire legacy tile missing");
-  EXPECT(wire->tile.x == 111 && wire->tile.y == 222,
-         "wire legacy tile coordinates mismatch: %d,%d", wire->tile.x,
-         wire->tile.y);
+  VssnapRoomElement *xWire = wire_find_current_legacy_tile(snapshot, 1200, 0);
+  VssnapRoomElement *yWire = wire_find_current_legacy_tile(snapshot, 1200, 1);
+  REQUIRE(xWire != nullptr && yWire != nullptr, "wire legacy tiles missing");
+  EXPECT(xWire->tile.x == 111 && xWire->tile.y == 64,
+         "layer_tile_x wire coordinates mismatch: %d,%d", xWire->tile.x,
+         xWire->tile.y);
+  EXPECT(yWire->tile.x == 32 && yWire->tile.y == 222,
+         "layer_tile_y wire coordinates mismatch: %d,%d", yWire->tile.x,
+         yWire->tile.y);
   if (!restore_fixture(fixture, snapshot)) {
     SemanticSnapshot_free(snapshot);
     return;
   }
 
-  element = find_element(fixture->runner.runtimeLayers, 1200,
-                         RuntimeLayerElementType_Tile);
-  REQUIRE(element != nullptr && element->tileElement != nullptr,
-          "restored legacy tile runtime element missing");
-  EXPECT(element->tileElement->x == 111 && element->tileElement->y == 222,
-         "restored legacy tile coordinates mismatch: %d,%d",
-         element->tileElement->x, element->tileElement->y);
-  EXPECT(donor->x == 32 && donor->y == 64,
-         "donor legacy tile changed across restore: %d,%d", donor->x, donor->y);
+  xElement = find_legacy_tile_element(fixture->runner.runtimeLayers, 1200, 0);
+  yElement = find_legacy_tile_element(fixture->runner.runtimeLayers, 1200, 1);
+  REQUIRE(xElement != nullptr && xElement->tileElement != nullptr &&
+              yElement != nullptr && yElement->tileElement != nullptr,
+          "restored legacy tile runtime elements missing");
+  EXPECT(xElement->tileElement->x == 111 && xElement->tileElement->y == 64,
+         "restored layer_tile_x coordinates mismatch: %d,%d",
+         xElement->tileElement->x, xElement->tileElement->y);
+  EXPECT(yElement->tileElement->x == 32 && yElement->tileElement->y == 222,
+         "restored layer_tile_y coordinates mismatch: %d,%d",
+         yElement->tileElement->x, yElement->tileElement->y);
+  EXPECT(xDonor->x == 32 && xDonor->y == 64 && yDonor->x == 32 &&
+             yDonor->y == 64,
+         "donor legacy tiles changed across restore: %d,%d / %d,%d",
+         xDonor->x, xDonor->y, yDonor->x, yDonor->y);
   SemanticSnapshot_free(snapshot);
 }
 
@@ -908,6 +1106,7 @@ int main(void) {
   enter_room(&fixture, 0);
   SemanticSnapshot *snapshot = capture_fixture(&fixture);
   expect_rebind_reject(&fixture, snapshot);
+  expect_divergent_borrowed_tile_installs_owned(&fixture, snapshot);
   SemanticSnapshot_free(snapshot);
 
   Runner_teardownSemanticWorld(&fixture.runner, nullptr);
@@ -924,6 +1123,6 @@ int main(void) {
     fprintf(stderr, "FAIL test_tilemap_persistent (%d failures)\n", failures);
     return 1;
   }
-  printf("PASS test_tilemap_persistent (4 tile persistence choreographies)\n");
+  printf("PASS test_tilemap_persistent (5 tile persistence choreographies)\n");
   return 0;
 }

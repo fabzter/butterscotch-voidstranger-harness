@@ -1545,6 +1545,36 @@ if(PLATFORM STREQUAL "cli")
             target_link_libraries(test_render_state PRIVATE m)
         endif()
         add_test(NAME render_state COMMAND test_render_state)
+
+        add_executable(test_legacy_render_state
+            tests/test_legacy_render_state.c
+            src/gl_legacy/gl_legacy_renderer.c
+            src/gl_common/gl_common.c
+            src/backends/sdl2.c
+            src/default_font/default_font.c
+            src/default_font/jetbrains_mono_extrabold_font.c
+            src/log.c
+            src/gettime.c
+        )
+        target_include_directories(test_legacy_render_state PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gl_legacy
+            ${CMAKE_SOURCE_DIR}/src/gl_common
+            ${CMAKE_SOURCE_DIR}/src/image
+            ${CMAKE_SOURCE_DIR}/vendor/glad/include
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/image
+            ${SDL2_INCLUDE_DIRS}
+        )
+        target_link_directories(test_legacy_render_state PRIVATE ${SDL2_LIBRARY_DIRS})
+        target_link_libraries(test_legacy_render_state PRIVATE glad butterscotch_miniz ${SDL2_LIBRARIES} ${CMAKE_DL_LIBS})
+        if(TARGET butterscotch_asan_opts)
+            target_link_libraries(test_legacy_render_state PRIVATE butterscotch_asan_opts)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(test_legacy_render_state PRIVATE m)
+        endif()
+        add_test(NAME legacy_render_state COMMAND test_legacy_render_state)
     endif()
 
     # rr2-C-P1-10: compile every install/teardown workload translation unit
