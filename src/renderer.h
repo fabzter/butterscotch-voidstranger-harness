@@ -315,6 +315,13 @@ struct Renderer {
     Runner* runner;
     Matrix4f gmlMatrices[MATRICES_MAX];
     int32_t currentShader;
+    // Opt-in per-frame shader activity evidence, used only by the
+    // VS_SHADER_TRACE diagnostic lane. The mask records shader resource
+    // indices 0..63 that were bound at any point in the current frame;
+    // shaderTraceOverflow marks a positive index outside that compact range.
+    bool shaderTraceEnabled;
+    uint64_t shaderTraceMask;
+    bool shaderTraceOverflow;
     bool texFilter;
     BlendFactors blendFactors;
     int32_t cameraCurrent;
@@ -322,6 +329,43 @@ struct Renderer {
     float drawDepth;
     bool legacyTextureCoordinates;
 };
+
+// VS_SHADER_TRACE is evidence instrumentation only. When the lane is disabled
+// these helpers reduce to one predictable branch at the external shader-bind
+// call sites; no file or renderer state is touched.
+static inline void Renderer_noteShaderActivity(Renderer* renderer, int32_t shaderIndex) {
+    if (renderer == nullptr || !renderer->shaderTraceEnabled || shaderIndex == -1) return;
+    if (shaderIndex >= 0 && shaderIndex < 64) {
+        renderer->shaderTraceMask |= 1ULL << shaderIndex;
+    } else {
+        renderer->shaderTraceOverflow = true;
+    }
+}
+
+// Reset the per-frame accumulator, seeding it with any shader left bound across
+// the frame boundary. A persistent binding is shader-active rendering in every
+// frame it covers, not only in the frame that originally called shader_set.
+static inline void Renderer_beginShaderTraceFrame(Renderer* renderer) {
+    if (renderer == nullptr || !renderer->shaderTraceEnabled) return;
+    renderer->shaderTraceMask = 0;
+    renderer->shaderTraceOverflow = false;
+    Renderer_noteShaderActivity(renderer, renderer->currentShader);
+}
+
+static inline void Renderer_gpuSetShaderTraced(Renderer* renderer, int32_t shaderIndex) {
+    Renderer_noteShaderActivity(renderer, shaderIndex);
+    renderer->vtable->gpuSetShader(renderer, shaderIndex);
+}
+
+static inline void Renderer_gpuResetShaderTraced(Renderer* renderer) {
+    // A reset proves the pre-reset shader was bound during this frame even when
+    // the set call happened in an earlier frame. Seeding normally catches that
+    // case too; this keeps the accumulator correct for unusual direct state
+    // transitions.
+    if (renderer != nullptr && renderer->currentShader != -1)
+        Renderer_noteShaderActivity(renderer, renderer->currentShader);
+    renderer->vtable->gpuResetShader(renderer);
+}
 
 // ===[ Shared Helpers (platform-agnostic) ]===
 

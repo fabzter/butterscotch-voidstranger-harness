@@ -20981,12 +20981,12 @@ static RValue builtin_shader_set(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYB
     int32_t ShaderID = (int32_t) RValue_toReal(args[0]);
     // logInfo("Set Shader ID %u\n", ShaderID);
     // gpuSetShader
-    ctx->runner->renderer->vtable->gpuSetShader(ctx->runner->renderer, ShaderID);
+    Renderer_gpuSetShaderTraced(ctx->runner->renderer, ShaderID);
     return RValue_makeUndefined();
 }
 
 static RValue builtin_shader_reset(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    ctx->runner->renderer->vtable->gpuResetShader(ctx->runner->renderer);
+    Renderer_gpuResetShaderTraced(ctx->runner->renderer);
     return RValue_makeUndefined();
 }
 

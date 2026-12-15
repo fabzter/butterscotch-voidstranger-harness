@@ -614,7 +614,7 @@ static int32_t Runner_pushLayerShader(Runner* runner, int32_t layerId) {
 
     int32_t previousShader = renderer->currentShader;
     if (previousShader != runtimeLayer->shaderIndex)
-        renderer->vtable->gpuSetShader(renderer, runtimeLayer->shaderIndex);
+        Renderer_gpuSetShaderTraced(renderer, runtimeLayer->shaderIndex);
     return previousShader;
 }
 
@@ -623,7 +623,7 @@ static void Runner_popLayerShader(Runner* runner, int32_t previousShader) {
     if (renderer == nullptr || previousShader == -1) return;
     if (renderer->currentShader == previousShader) return;
 
-    renderer->vtable->gpuSetShader(renderer, previousShader);
+    Renderer_gpuSetShaderTraced(renderer, previousShader);
 }
 
 static void fireDrawSubtype(Runner* runner, Drawable* drawables, int32_t drawableCount, int32_t subtype) {

@@ -945,6 +945,45 @@ static bool saveStateMkdirsForFile(const char* path) {
     return saveStateMkdirs(copy);
 }
 
+// VS_SHADER_TRACE is an opt-in diagnostic evidence lane. Unset, empty, or "0"
+// disables it completely; "1" selects shader-trace.jsonl in the process cwd,
+// and any other value is the exact output path. The file is truncated once per
+// engine process and every frame record is flushed immediately because oracle
+// lanes intentionally park the process in-process at their terminal frame.
+static FILE* shaderTraceOpenFromEnvironment(void) {
+    const char* spec = getenv("VS_SHADER_TRACE");
+    if (spec == nullptr || spec[0] == '\0' || strcmp(spec, "0") == 0) return nullptr;
+    const char* path = strcmp(spec, "1") == 0 ? "shader-trace.jsonl" : spec;
+    if (!saveStateMkdirsForFile(path)) {
+        logWarn("Shader trace disabled: could not create parent directories for '%s'\n", path);
+        return nullptr;
+    }
+    FILE* file = fopen(path, "wb");
+    if (file == nullptr) {
+        logWarn("Shader trace disabled: could not open '%s' for writing\n", path);
+        return nullptr;
+    }
+    logInfo("Shader trace writing per-frame activity to %s\n", path);
+    return file;
+}
+
+static void shaderTraceWriteFrame(FILE* traceFile, Renderer* renderer, int32_t generation, int32_t frame) {
+    if (traceFile == nullptr || renderer == nullptr || !renderer->shaderTraceEnabled) return;
+
+    bool shaderActive = renderer->shaderTraceMask != 0 || renderer->shaderTraceOverflow;
+    fprintf(traceFile, "{\"schema\":1,\"generation\":%d,\"frame\":%d,\"shader_active\":%s,\"shader_indices\":[",
+        generation, frame, shaderActive ? "true" : "false");
+    bool first = true;
+    for (int32_t shaderIndex = 0; shaderIndex < 64; shaderIndex++) {
+        if ((renderer->shaderTraceMask & (1ULL << shaderIndex)) == 0) continue;
+        fprintf(traceFile, "%s%d", first ? "" : ",", shaderIndex);
+        first = false;
+    }
+    fprintf(traceFile, "],\"shader_overflow\":%s}\n",
+        renderer->shaderTraceOverflow ? "true" : "false");
+    fflush(traceFile);
+}
+
 // Write one small engine-produced v2 control-plane file atomically
 // (temp+rename), correlated by request id and operation.
 static bool saveStateWriteV2ControlFile(const char* controlDir, const char* leaf,
@@ -2534,6 +2573,7 @@ int loop(CommandLineArgs args, const char *argv0) {
     bool fastForwardActive = false;
     bool fastForwardTabPrev = false;
     bool showDebugOverlay = args.debug;
+    FILE* shaderTraceFile = shaderTraceOpenFromEnvironment();
     while (true) {
         logInfo("Loading %s...\n", args.dataWinPath);
 
@@ -2952,6 +2992,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             PreProcessedStuff_free();
             return 1;
         }
+        renderer->shaderTraceEnabled = shaderTraceFile != nullptr;
 #if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
         if (gfx == LEGACY_GL || gfx == MODERN_GL) {
             switch (args.glTextureFormat) {
@@ -3427,6 +3468,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             uint64_t frameStartTime = 0;
 
             if (shouldStep) {
+                Renderer_beginShaderTraceFrame(renderer);
                 // The semantic neutralization transition consumes exactly on
                 // the first stepped frame entering unrecorded live control.
                 // The emission already happened pre-step so the release edges
@@ -3983,6 +4025,9 @@ int loop(CommandLineArgs args, const char *argv0) {
             // Attribute all entropy through the end of the iteration to the
             // frame that the sim just executed, rather than only to Runner_step.
             TimeRecording_finishFrame(globalTimeRecording, runner);
+            if (shouldStep) {
+                shaderTraceWriteFrame(shaderTraceFile, renderer, saveStateGeneration, runner->frameCount);
+            }
 
             // P1b spike: the canonical post-full-frame boundary. This is
             // deliberately BEFORE save-state control flush/request/wait below:
@@ -4246,6 +4291,10 @@ int loop(CommandLineArgs args, const char *argv0) {
         PreProcessedStuff_free();
 
         if (actuallyShuttingDown) {
+            if (shaderTraceFile != nullptr) {
+                fclose(shaderTraceFile);
+                shaderTraceFile = nullptr;
+            }
             free(currentDataWinPath);
             repeat(arrlen(currentGameArgs), i) {
                 free(currentGameArgs[i]);
