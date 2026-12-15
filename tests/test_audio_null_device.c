@@ -237,7 +237,7 @@ static bool testNullDeviceDeterministic(void) {
   // per-frame rounding would drop one output frame at cumulative time 2752,
   // while the required phase accumulator preserves the exact long-run count
   // 9152. The backend's pumped-frame counter measures output frames pulled by
-  // maUpdate. Sound cursors additionally include the pinned 512-frame mixer
+  // maUpdate. Sound cursors additionally include the pinned 480-frame mixer
   // quantum readahead, so their exact oracle is the output count rounded up
   // to a quantum boundary rather than the output count itself.
   static const uint32_t expectedOutputFrames[PROBE_UPDATE_COUNT] = {
@@ -455,10 +455,11 @@ static bool testHeadlessCliSelection(void) {
         "(log %s)",
         plainLog);
 
-  CHECK(logContains(nullLog, "Audio: miniaudio engine initialized (null device)"),
-        "--headless-audio-null did not initialize the real null-device "
-        "miniaudio backend (log %s)",
-        nullLog);
+  CHECK(
+      logContains(nullLog, "Audio: miniaudio engine initialized (null device)"),
+      "--headless-audio-null did not initialize the real null-device "
+      "miniaudio backend (log %s)",
+      nullLog);
   CHECK(!logContains(nullLog, "Unknown chunk: AUDO"),
         "--headless-audio-null left AUDO unparsed (log %s)", nullLog);
   CHECK(!logContains(nullLog, "Failed to initialize playback device"),
