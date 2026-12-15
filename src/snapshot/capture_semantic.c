@@ -682,6 +682,7 @@ static bool validate_semantic_snapshot(const SemanticSnapshot *snapshot,
   source.vspc = snapshot->vspc;
   source.surf = snapshot->surf;
   source.rndr = snapshot->rndr;
+  source.audi = snapshot->audi;
   source.semanticFeatureFlags = snapshot->meta.semanticFeatureFlags;
   VssnapDigs recomputed;
   memset(&recomputed, 0, sizeof(recomputed));
@@ -712,6 +713,7 @@ static bool decode_and_encode_digs(SemanticSnapshot *snapshot,
   source.vspc = snapshot->vspc;
   source.surf = snapshot->surf;
   source.rndr = snapshot->rndr;
+  source.audi = snapshot->audi;
   source.semanticFeatureFlags = snapshot->meta.semanticFeatureFlags;
   VssnapDigs computed;
   memset(&computed, 0, sizeof(computed));
