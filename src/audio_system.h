@@ -145,6 +145,19 @@ typedef struct {
     // original GML-visible instance id where the backend supports it.
     void (*setVoiceAllocationSuppressed)(AudioSystem* audio, bool suppressed);
     int32_t (*playSoundWithInstanceId)(AudioSystem* audio, int32_t soundIndex, int32_t priority, bool loop, int32_t instanceId);
+    // Optional exact-state capability hooks used by semantic AUDI capture and
+    // restore. Backends without the complete hook set are not AUDI-capable;
+    // capture/realize must fail closed rather than approximate semantic state.
+    int32_t (*getNextInstanceCounter)(AudioSystem* audio);
+    bool (*setNextInstanceCounter)(AudioSystem* audio, int32_t counter);
+    bool (*getListenerPosition)(AudioSystem* audio, float* outX, float* outY, float* outZ);
+    bool (*getListenerGain)(AudioSystem* audio, int32_t listenerId, float* outGain);
+    bool (*getGroupGainState)(AudioSystem* audio, int32_t groupIndex, AudioGroupGain* outGain);
+    bool (*setGroupGainState)(AudioSystem* audio, int32_t groupIndex, const AudioGroupGain* gain);
+    uint64_t (*getLoadedAudioGroupMask)(AudioSystem* audio);
+    bool (*getVoiceGmlPaused)(AudioSystem* audio, int32_t instanceId, bool* outPaused);
+    void (*setEnginePaused)(AudioSystem* audio, bool paused);
+    bool (*setVoiceFadeState)(AudioSystem* audio, int32_t instanceId, const AudioTrackPosition* position);
 } AudioSystemVtable;
 
 // ===[ AudioSystem Base Struct ]===

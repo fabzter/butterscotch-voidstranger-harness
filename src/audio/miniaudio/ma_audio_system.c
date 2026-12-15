@@ -206,10 +206,11 @@ static void maDestroy(AudioSystem* audio) {
     // Free loaded audio groups. The main data.win is owned by the caller, so skip index 0.
     if (arrlen(ma->base.audioGroups) > 1) {
         for (int32_t i = 1; i < (int32_t) arrlen(ma->base.audioGroups); i++) {
-            DataWin_free(ma->base.audioGroups[i]);
+            if (ma->base.audioGroups[i] != nullptr) DataWin_free(ma->base.audioGroups[i]);
         }
     }
     arrfree(ma->base.audioGroups);
+    arrfree(ma->audioGroupLoadAttempted);
 
     if (!ma->noDevice)
         ma_device_uninit(&ma->device);
@@ -496,7 +497,7 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
     // Track unique IDs for disambiguation
     ma->nextInstanceCounter++;
 
-    if (!isStream) ma_sound_start(&slot->maSound);
+    if (!isStream && !ma->enginePaused) ma_sound_start(&slot->maSound);
 
     return slot->instanceId;
 }
@@ -551,6 +552,9 @@ static void maSetSoundSpatial(AudioSystem* audio, int32_t instanceId, float x, f
 }
 
 static void maSetListenerPosition(AudioSystem* audio, float x, float y, float z) {
+    audio->listenerX = x;
+    audio->listenerY = y;
+    audio->listenerZ = z;
     ma_engine_listener_set_position(&((MaAudioSystem*)audio)->engine, 0, x, y, z);
 }
 
@@ -625,6 +629,7 @@ static void maPauseSound(AudioSystem* audio, int32_t soundOrInstance) {
     if (isValidSoundInstanceId(soundOrInstance)) {
         SoundInstance* inst = findInstanceById(ma, soundOrInstance);
         if (inst != nullptr) {
+            inst->gmlPaused = true;
             inst->pendingStart = false;
             ma_sound_stop(&inst->maSound);
         }
@@ -632,6 +637,7 @@ static void maPauseSound(AudioSystem* audio, int32_t soundOrInstance) {
         repeat(MAX_SOUND_INSTANCES, i) {
             SoundInstance* inst = &ma->instances[i];
             if (inst->active && inst->soundIndex == soundOrInstance) {
+                inst->gmlPaused = true;
                 inst->pendingStart = false;
                 ma_sound_stop(&inst->maSound);
             }
@@ -645,13 +651,15 @@ static void maResumeSound(AudioSystem* audio, int32_t soundOrInstance) {
     if (isValidSoundInstanceId(soundOrInstance)) {
         SoundInstance* inst = findInstanceById(ma, soundOrInstance);
         if (inst != nullptr) {
-            startInstance(inst);
+            inst->gmlPaused = false;
+            if (!ma->enginePaused) startInstance(inst);
         }
     } else {
         repeat(MAX_SOUND_INSTANCES, i) {
             SoundInstance* inst = &ma->instances[i];
             if (inst->active && inst->soundIndex == soundOrInstance) {
-                startInstance(inst);
+                inst->gmlPaused = false;
+                if (!ma->enginePaused) startInstance(inst);
             }
         }
     }
@@ -662,7 +670,8 @@ static void maPauseAll(AudioSystem* audio) {
 
     repeat(MAX_SOUND_INSTANCES, i) {
         SoundInstance* inst = &ma->instances[i];
-        if (inst->active && inst->soundIndex >= 0 && isInstancePlaying(inst)) {
+        if (inst->active && inst->soundIndex >= 0) {
+            inst->gmlPaused = true;
             inst->pendingStart = false;
             ma_sound_stop(&inst->maSound);
         }
@@ -675,6 +684,23 @@ static void maResumeAll(AudioSystem* audio) {
     repeat(MAX_SOUND_INSTANCES, i) {
         SoundInstance* inst = &ma->instances[i];
         if (inst->active && inst->soundIndex >= 0) {
+            inst->gmlPaused = false;
+            if (!ma->enginePaused) startInstance(inst);
+        }
+    }
+}
+
+static void maSetEnginePaused(AudioSystem* audio, bool paused) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (ma->enginePaused == paused) return;
+    ma->enginePaused = paused;
+    repeat(MAX_SOUND_INSTANCES, i) {
+        SoundInstance* inst = &ma->instances[i];
+        if (!inst->active || inst->soundIndex < 0) continue;
+        if (paused || inst->gmlPaused) {
+            inst->pendingStart = false;
+            ma_sound_stop(&inst->maSound);
+        } else {
             startInstance(inst);
         }
     }
@@ -1022,58 +1048,67 @@ static void maSetGroupGain(AudioSystem* audio, int32_t groupIndex, float gain, u
 }
 
 static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
-    if (groupIndex > 0 && audio->dw->agrp.count > (uint32_t) groupIndex) {
-        AudioGroup* audioGroupEntry = &audio->dw->agrp.audioGroups[groupIndex];
-
-        char* buf;
-        if (audioGroupEntry->path == nullptr) {
-            int sz = snprintf(nullptr, 0, "audiogroup%d.dat", groupIndex);
-            buf = (char *)safeMalloc(sz + 1);
-            snprintf(buf, sz + 1, "audiogroup%d.dat", groupIndex);
-        } else {
-            size_t length = strlen(audioGroupEntry->path);
-            buf = (char *)safeMalloc(length + 1);
-            memcpy(buf, audioGroupEntry->path, length);
-            buf[length] = '\0';
-        }
-
-        // The original runner does not care if the file doesn't exist (this may happen if someone uses "audio_group_load" on a non-existent group)
-        FileSystem* fileSystem = ((MaAudioSystem*)audio)->fileSystem;
-        if (!fileSystem->vtable->fileExists(fileSystem, buf)) {
-            logWarn("Audio: Wanted to load Audio Group %d, but Audio Group %d does not exist in the file system!\n", groupIndex, groupIndex);
-            free(buf);
-            DataWin* dw = (DataWin *)safeCalloc(1, sizeof(DataWin));
-            arrput(audio->audioGroups, dw);
-            return;
-        }
-
-        DataWinParserOptions options = {0};
-        options.parseAudo = true;
-        options.lazyLoadAudio = audio->dw->lazyLoadAudio;
-        if (audio->dw->mappedFile)
-            options.loadType = DATAWINLOADTYPE_MAP_FILE;
-        char* resolvedGroupPath = ((MaAudioSystem*)audio)->fileSystem->vtable->resolvePath(((MaAudioSystem*)audio)->fileSystem, buf);
-        if (resolvedGroupPath == nullptr) {
-            // Resolution refused the path outright (containment violation);
-            // the group cannot load, so keep the group list consistent with
-            // the not-found path above by leaving it absent.
-            logWarn("Audio: path resolution refused audio group file '%s'\n", buf);
-            free(buf);
-            return;
-        }
-        // NOTE: resolvedGroupPath ownership transfers into the parser (lazy
-        // audio loading retains it); it is deliberately not freed here, same
-        // as the pre-guard code.
-        DataWin *audioGroup = DataWin_parse(resolvedGroupPath, options);
-        arrput(audio->audioGroups, audioGroup);
-        free(buf);
-    } else {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (groupIndex <= 0) return;
+    if (audio->dw == nullptr || audio->dw->agrp.count <= (uint32_t) groupIndex ||
+        audio->dw->agrp.audioGroups == nullptr) {
         logWarn("Audio: Wanted to load Audio Group %d, but Audio Group %d does not exist in the AGPR!\n", groupIndex, groupIndex);
+        return;
     }
+    // Index-addressed and idempotent: sparse groups must never shift indices,
+    // and restore preloading must never duplicate a loaded group's DataWin.
+    if ((int32_t)arrlen(ma->audioGroupLoadAttempted) <= groupIndex) {
+        ptrdiff_t oldLen = arrlen(ma->audioGroupLoadAttempted);
+        arrsetlen(ma->audioGroupLoadAttempted, groupIndex + 1);
+        for (ptrdiff_t i = oldLen; i < arrlen(ma->audioGroupLoadAttempted); i++) ma->audioGroupLoadAttempted[i] = false;
+    }
+    if ((int32_t)arrlen(ma->base.audioGroups) <= groupIndex) {
+        ptrdiff_t oldLen = arrlen(ma->base.audioGroups);
+        arrsetlen(ma->base.audioGroups, groupIndex + 1);
+        for (ptrdiff_t i = oldLen; i < arrlen(ma->base.audioGroups); i++) ma->base.audioGroups[i] = nullptr;
+    }
+    if (ma->audioGroupLoadAttempted[groupIndex]) return;
+    ma->audioGroupLoadAttempted[groupIndex] = true;
+
+    AudioGroup* audioGroupEntry = &audio->dw->agrp.audioGroups[groupIndex];
+    char* buf;
+    if (audioGroupEntry->path == nullptr) {
+        int sz = snprintf(nullptr, 0, "audiogroup%d.dat", groupIndex);
+        buf = (char *)safeMalloc(sz + 1);
+        snprintf(buf, sz + 1, "audiogroup%d.dat", groupIndex);
+    } else {
+        size_t length = strlen(audioGroupEntry->path);
+        buf = (char *)safeMalloc(length + 1);
+        memcpy(buf, audioGroupEntry->path, length);
+        buf[length] = '\0';
+    }
+    FileSystem* fileSystem = ma->fileSystem;
+    if (!fileSystem->vtable->fileExists(fileSystem, buf)) {
+        logWarn("Audio: Wanted to load Audio Group %d, but Audio Group %d does not exist in the file system!\n", groupIndex, groupIndex);
+        free(buf);
+        ma->base.audioGroups[groupIndex] = (DataWin *)safeCalloc(1, sizeof(DataWin));
+        return;
+    }
+    DataWinParserOptions options = {0};
+    options.parseAudo = true;
+    options.lazyLoadAudio = audio->dw->lazyLoadAudio;
+    if (audio->dw->mappedFile) options.loadType = DATAWINLOADTYPE_MAP_FILE;
+    char* resolvedGroupPath = fileSystem->vtable->resolvePath(fileSystem, buf);
+    if (resolvedGroupPath == nullptr) {
+        logWarn("Audio: path resolution refused audio group file '%s'\n", buf);
+        free(buf);
+        ma->base.audioGroups[groupIndex] = (DataWin *)safeCalloc(1, sizeof(DataWin));
+        return;
+    }
+    // resolvedGroupPath ownership transfers into the parser.
+    ma->base.audioGroups[groupIndex] = DataWin_parse(resolvedGroupPath, options);
+    free(buf);
 }
 
 static bool maGroupIsLoaded(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED int32_t groupIndex) {
-    return (arrlen(audio->audioGroups) > groupIndex);
+    if (groupIndex == 0) return true;
+    MaAudioSystem* ma = (MaAudioSystem*)audio;
+    return groupIndex < (int32_t)arrlen(ma->audioGroupLoadAttempted) && ma->audioGroupLoadAttempted[groupIndex];
 }
 
 static void maStopGroup(AudioSystem* audio, int32_t groupIndex) {
@@ -1233,6 +1268,61 @@ static AudioSystemVtable maAudioSystemVtable;
 
 // ===[ Lifecycle ]===
 
+// ---[ Exact semantic-state capability hooks ]---
+static int32_t maGetNextInstanceCounter(AudioSystem* audio) { return ((MaAudioSystem*)audio)->nextInstanceCounter; }
+static bool maSetNextInstanceCounter(AudioSystem* audio, int32_t counter) {
+    if (counter < 0) return false;
+    ((MaAudioSystem*)audio)->nextInstanceCounter = counter;
+    return true;
+}
+static bool maGetListenerPosition(AudioSystem* audio, float* outX, float* outY, float* outZ) {
+    if (outX == nullptr || outY == nullptr || outZ == nullptr) return false;
+    *outX = audio->listenerX; *outY = audio->listenerY; *outZ = audio->listenerZ;
+    return true;
+}
+static bool maGetListenerGain(AudioSystem* audio, int32_t listenerId, float* outGain) {
+    MaAudioSystem* ma = (MaAudioSystem*)audio;
+    if (listenerId < 0 || listenerId >= MAX_LISTENERS || outGain == nullptr) return false;
+    *outGain = ma->listenerGains[listenerId];
+    return true;
+}
+static bool maGetGroupGainState(AudioSystem* audio, int32_t groupIndex, AudioGroupGain* outGain) {
+    if (outGain == nullptr || groupIndex < 0 || groupIndex >= (int32_t)audio->groupGainCount) return false;
+    *outGain = audio->groupGains[groupIndex];
+    return true;
+}
+static bool maSetGroupGainState(AudioSystem* audio, int32_t groupIndex, const AudioGroupGain* gain) {
+    if (gain == nullptr || groupIndex < 0 || groupIndex >= (int32_t)audio->groupGainCount) return false;
+    audio->groupGains[groupIndex] = *gain;
+    return true;
+}
+static uint64_t maGetLoadedAudioGroupMask(AudioSystem* audio) {
+    MaAudioSystem* ma = (MaAudioSystem*)audio;
+    uint64_t mask = UINT64_C(1);
+    ptrdiff_t count = arrlen(ma->audioGroupLoadAttempted);
+    for (ptrdiff_t i = 1; i < count && i < 64; i++)
+        if (ma->audioGroupLoadAttempted[i]) mask |= UINT64_C(1) << i;
+    return mask;
+}
+static bool maGetVoiceGmlPaused(AudioSystem* audio, int32_t instanceId, bool* outPaused) {
+    SoundInstance* inst = findInstanceById((MaAudioSystem*)audio, instanceId);
+    if (inst == nullptr || outPaused == nullptr) return false;
+    *outPaused = inst->gmlPaused;
+    return true;
+}
+static bool maSetVoiceFadeState(AudioSystem* audio, int32_t instanceId, const AudioTrackPosition* position) {
+    MaAudioSystem* ma = (MaAudioSystem*)audio;
+    SoundInstance* inst = findInstanceById(ma, instanceId);
+    if (inst == nullptr || position == nullptr) return false;
+    inst->currentGain = position->gain;
+    inst->startGain = position->fadeStartGain;
+    inst->targetGain = position->fadeTargetGain;
+    inst->fadeTimeRemaining = position->fadeTimeRemainingSeconds;
+    inst->fadeTotalTime = position->fadeTotalTimeSeconds;
+    ma_sound_set_volume(&inst->maSound, inst->currentGain * AudioSystem_soundGroupGain(audio, inst->soundIndex));
+    return true;
+}
+
 static MaAudioSystem* MaAudioSystem_createWithMode(DataWin* dataWin, bool noDevice) {
     MaAudioSystem* ma = (MaAudioSystem *)safeCalloc(1, sizeof(MaAudioSystem));
     ma->base.dw = dataWin;
@@ -1273,6 +1363,16 @@ static MaAudioSystem* MaAudioSystem_createWithMode(DataWin* dataWin, bool noDevi
     maAudioSystemVtable.hasActiveStreams = maHasActiveStreams;
     maAudioSystemVtable.setVoiceAllocationSuppressed = maSetVoiceAllocationSuppressed;
     maAudioSystemVtable.playSoundWithInstanceId = maPlaySoundWithInstanceId;
+    maAudioSystemVtable.getNextInstanceCounter = maGetNextInstanceCounter;
+    maAudioSystemVtable.setNextInstanceCounter = maSetNextInstanceCounter;
+    maAudioSystemVtable.getListenerPosition = maGetListenerPosition;
+    maAudioSystemVtable.getListenerGain = maGetListenerGain;
+    maAudioSystemVtable.getGroupGainState = maGetGroupGainState;
+    maAudioSystemVtable.setGroupGainState = maSetGroupGainState;
+    maAudioSystemVtable.getLoadedAudioGroupMask = maGetLoadedAudioGroupMask;
+    maAudioSystemVtable.getVoiceGmlPaused = maGetVoiceGmlPaused;
+    maAudioSystemVtable.setEnginePaused = maSetEnginePaused;
+    maAudioSystemVtable.setVoiceFadeState = maSetVoiceFadeState;
     ma->base.vtable = &maAudioSystemVtable;
     return ma;
 }

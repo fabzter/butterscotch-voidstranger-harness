@@ -508,6 +508,62 @@ typedef struct {
   VssnapSurfSlot *slots;
 } VssnapSurf;
 
+/* ===[ AUDI logical wire schema (schema version 1) ]===
+ * AUDI is the semantic audio state table. The payload has no embedded
+ * wire-version field: the container directory schemaVersion is authoritative.
+ * Layout is little-endian u32 voiceCount, u32 groupCount, u64
+ * loadedAudioGroupMask, i32 nextInstanceCounter, i32 lastMusicInstance, f32
+ * listenerX/Y/Z, f32 listenerGains[4], f32 requestedMasterGain, then
+ * voiceCount voice records in captured order, then groupCount 5-float group
+ * gain tuples. Voice records are i32 instanceId, i32 soundIndex, f32
+ * positionSeconds, u8 playing, u8 looping, f32 gain, f32 pitch, and the four
+ * fade fields. Stream voices are outside this schema in the initial era.
+ */
+#define VSSNAP_AUDI_WIRE_VERSION 1u
+#define VSSNAP_AUDI_LISTENER_COUNT 4u
+#define VSSNAP_AUDI_MAX_VOICES 1024u
+#define VSSNAP_AUDI_MAX_GROUPS 64u
+#define VSSNAP_AUDI_MAX_DECODE_BYTES (UINT64_C(1024) * UINT64_C(1024))
+#define VSSNAP_AUDI_INSTANCE_ID_BASE 100000
+#define VSSNAP_AUDI_STREAM_INDEX_BASE 300000
+
+typedef struct {
+  int32_t instanceId;
+  int32_t soundIndex;
+  float positionSeconds;
+  uint8_t playing;
+  uint8_t looping;
+  float gain;
+  float pitch;
+  float fadeStartGain;
+  float fadeTargetGain;
+  float fadeTimeRemainingSeconds;
+  float fadeTotalTimeSeconds;
+} VssnapAudiVoice;
+
+typedef struct {
+  float current;
+  float start;
+  float target;
+  float timeRemaining;
+  float totalTime;
+} VssnapAudiGroupGain;
+
+typedef struct {
+  uint32_t voiceCount;
+  uint32_t groupCount;
+  uint64_t loadedAudioGroupMask;
+  int32_t nextInstanceCounter;
+  int32_t lastMusicInstance;
+  float listenerX;
+  float listenerY;
+  float listenerZ;
+  float listenerGains[VSSNAP_AUDI_LISTENER_COUNT];
+  float requestedMasterGain;
+  VssnapAudiVoice *voices;
+  VssnapAudiGroupGain *groupGains;
+} VssnapAudi;
+
 /* ===[ RNDR logical wire schema (schema version 1) ]===
  * RNDR carries GML-visible draw state plus backend-independent GPU state as
  * one fixed 408-byte record with no embedded wire-version field (the
@@ -567,6 +623,7 @@ typedef struct {
 #define VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA UINT64_C(0x0000000000000001)
 #define VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS UINT64_C(0x0000000000000002)
 #define VSSNAP_SEMANTIC_FEATURE_RENDER_STATE UINT64_C(0x0000000000000004)
+#define VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE UINT64_C(0x0000000000000008)
 
 /* ===[ DIGS logical wire schema (schema version 1) ]===
  * DIGS is a fixed table of independently domain-separated SHA-256 channel
@@ -619,6 +676,7 @@ typedef struct {
    * computation closed. Both may stay NULL when neither bit is set. */
   const VssnapSurf *surf;
   const VssnapRndr *rndr;
+  const VssnapAudi *audi;
   uint64_t semanticFeatureFlags;
 } VssnapDigsSource;
 
@@ -684,6 +742,14 @@ bool vssnap_surf_decode_wire(const uint8_t *bytes, size_t len,
 bool vssnap_surf_decode_wire_ex(const uint8_t *bytes, size_t len,
                                 VssnapSurf **outSurf, const char **outReason);
 void vssnap_surf_free(VssnapSurf *surf);
+
+const char *vssnap_audi_validate_wire_shape(const VssnapAudi *audi);
+bool vssnap_audi_encode_wire(const VssnapAudi *audi, VssnapWireWriter *writer);
+bool vssnap_audi_decode_wire(const uint8_t *bytes, size_t len,
+                             VssnapAudi **outAudi);
+bool vssnap_audi_decode_wire_ex(const uint8_t *bytes, size_t len,
+                                VssnapAudi **outAudi, const char **outReason);
+void vssnap_audi_free(VssnapAudi *audi);
 
 const char *vssnap_rndr_validate_wire_shape(const VssnapRndr *rndr);
 bool vssnap_rndr_encode_wire(const VssnapRndr *rndr, VssnapWireWriter *writer);

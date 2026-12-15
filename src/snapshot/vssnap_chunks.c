@@ -3033,3 +3033,272 @@ bool vssnap_rndr_decode_wire_ex(const uint8_t *bytes, size_t len,
   *outRndr = rndr;
   return true;
 }
+
+
+/* ===[ AUDI codec ]=== */
+
+static bool audi_finite(float value) { return isfinite((double)value); }
+
+static bool audi_voice_fade_valid(const VssnapAudiVoice *voice) {
+  if (!audi_finite(voice->fadeStartGain) ||
+      !audi_finite(voice->fadeTargetGain) ||
+      !audi_finite(voice->fadeTimeRemainingSeconds) ||
+      !audi_finite(voice->fadeTotalTimeSeconds))
+    return false;
+  if (voice->fadeTimeRemainingSeconds < 0.0f ||
+      voice->fadeTotalTimeSeconds < 0.0f)
+    return false;
+  if (voice->fadeTimeRemainingSeconds > 0.0f) {
+    return voice->fadeTotalTimeSeconds > 0.0f &&
+           voice->fadeTimeRemainingSeconds <= voice->fadeTotalTimeSeconds;
+  }
+  return voice->fadeTotalTimeSeconds == 0.0f;
+}
+
+const char *vssnap_audi_validate_wire_shape(const VssnapAudi *audi) {
+  if (audi == NULL)
+    return "AUDI object is null";
+  if (audi->voiceCount > VSSNAP_AUDI_MAX_VOICES)
+    return "AUDI voiceCount exceeds decode cap";
+  if (audi->groupCount == 0 || audi->groupCount > VSSNAP_AUDI_MAX_GROUPS)
+    return "AUDI groupCount outside 1..64";
+  if (audi->voiceCount != 0 && audi->voices == NULL)
+    return "AUDI voiceCount nonzero with null voice table";
+  if (audi->groupGains == NULL)
+    return "AUDI group gain table is null";
+  if (audi->nextInstanceCounter < 0)
+    return "AUDI nextInstanceCounter is negative";
+  if (audi->lastMusicInstance < -1 ||
+      (audi->lastMusicInstance >= 0 &&
+       (audi->lastMusicInstance < VSSNAP_AUDI_INSTANCE_ID_BASE ||
+        audi->lastMusicInstance >= VSSNAP_AUDI_STREAM_INDEX_BASE)))
+    return "AUDI lastMusicInstance outside native voice handle space";
+  if ((audi->loadedAudioGroupMask & UINT64_C(1)) == 0)
+    return "AUDI loadedAudioGroupMask lacks required base group bit";
+  if (audi->groupCount < 64 &&
+      (audi->loadedAudioGroupMask >> audi->groupCount) != 0)
+    return "AUDI loadedAudioGroupMask has bits outside groupCount";
+  if (!audi_finite(audi->listenerX) || !audi_finite(audi->listenerY) ||
+      !audi_finite(audi->listenerZ) ||
+      !audi_finite(audi->requestedMasterGain))
+    return "AUDI listener/master scalar is not finite";
+  for (uint32_t i = 0; i < VSSNAP_AUDI_LISTENER_COUNT; i++) {
+    if (!audi_finite(audi->listenerGains[i]))
+      return "AUDI listener gain is not finite";
+  }
+  for (uint32_t i = 0; i < audi->voiceCount; i++) {
+    const VssnapAudiVoice *voice = &audi->voices[i];
+    if (voice->instanceId < VSSNAP_AUDI_INSTANCE_ID_BASE ||
+        voice->instanceId >= VSSNAP_AUDI_STREAM_INDEX_BASE)
+      return "AUDI voice instanceId outside native voice handle space";
+    if (voice->soundIndex < 0 ||
+        voice->soundIndex >= VSSNAP_AUDI_STREAM_INDEX_BASE)
+      return "AUDI voice soundIndex is negative or a stream handle";
+    if (!chunk_bool(voice->playing) || !chunk_bool(voice->looping))
+      return "AUDI voice bool payload invalid";
+    if (!audi_finite(voice->positionSeconds) || voice->positionSeconds < 0.0f)
+      return "AUDI voice positionSeconds invalid";
+    if (!audi_finite(voice->gain) || !audi_finite(voice->pitch))
+      return "AUDI voice gain/pitch is not finite";
+    if (!audi_voice_fade_valid(voice))
+      return "AUDI voice fade tuple invalid";
+    for (uint32_t j = i + 1; j < audi->voiceCount; j++) {
+      if (audi->voices[j].instanceId == voice->instanceId)
+        return "AUDI duplicate voice instanceId";
+    }
+  }
+  for (uint32_t i = 0; i < audi->groupCount; i++) {
+    const VssnapAudiGroupGain *gain = &audi->groupGains[i];
+    if (!audi_finite(gain->current) || !audi_finite(gain->start) ||
+        !audi_finite(gain->target) || !audi_finite(gain->timeRemaining) ||
+        !audi_finite(gain->totalTime))
+      return "AUDI group gain tuple is not finite";
+    if (gain->timeRemaining < 0.0f || gain->totalTime < 0.0f)
+      return "AUDI group gain fade time is negative";
+    if (gain->timeRemaining > gain->totalTime)
+      return "AUDI group gain remaining time exceeds total time";
+    if (gain->timeRemaining > 0.0f && gain->totalTime == 0.0f)
+      return "AUDI group gain active fade lacks total time";
+  }
+  return NULL;
+}
+
+bool vssnap_audi_encode_wire(const VssnapAudi *audi, VssnapWireWriter *writer) {
+  if (writer == NULL || vssnap_audi_validate_wire_shape(audi) != NULL)
+    return false;
+  if (!vssnap_wire_write_u32(writer, audi->voiceCount) ||
+      !vssnap_wire_write_u32(writer, audi->groupCount) ||
+      !vssnap_wire_write_u64(writer, audi->loadedAudioGroupMask) ||
+      !chunk_write_i32(writer, audi->nextInstanceCounter) ||
+      !chunk_write_i32(writer, audi->lastMusicInstance) ||
+      !vssnap_wire_write_f32(writer, audi->listenerX) ||
+      !vssnap_wire_write_f32(writer, audi->listenerY) ||
+      !vssnap_wire_write_f32(writer, audi->listenerZ))
+    return false;
+  for (uint32_t i = 0; i < VSSNAP_AUDI_LISTENER_COUNT; i++) {
+    if (!vssnap_wire_write_f32(writer, audi->listenerGains[i]))
+      return false;
+  }
+  if (!vssnap_wire_write_f32(writer, audi->requestedMasterGain))
+    return false;
+  for (uint32_t i = 0; i < audi->voiceCount; i++) {
+    const VssnapAudiVoice *voice = &audi->voices[i];
+    if (!chunk_write_i32(writer, voice->instanceId) ||
+        !chunk_write_i32(writer, voice->soundIndex) ||
+        !vssnap_wire_write_f32(writer, voice->positionSeconds) ||
+        !vssnap_wire_write_u8(writer, voice->playing) ||
+        !vssnap_wire_write_u8(writer, voice->looping) ||
+        !vssnap_wire_write_f32(writer, voice->gain) ||
+        !vssnap_wire_write_f32(writer, voice->pitch) ||
+        !vssnap_wire_write_f32(writer, voice->fadeStartGain) ||
+        !vssnap_wire_write_f32(writer, voice->fadeTargetGain) ||
+        !vssnap_wire_write_f32(writer, voice->fadeTimeRemainingSeconds) ||
+        !vssnap_wire_write_f32(writer, voice->fadeTotalTimeSeconds))
+      return false;
+  }
+  for (uint32_t i = 0; i < audi->groupCount; i++) {
+    const VssnapAudiGroupGain *gain = &audi->groupGains[i];
+    if (!vssnap_wire_write_f32(writer, gain->current) ||
+        !vssnap_wire_write_f32(writer, gain->start) ||
+        !vssnap_wire_write_f32(writer, gain->target) ||
+        !vssnap_wire_write_f32(writer, gain->timeRemaining) ||
+        !vssnap_wire_write_f32(writer, gain->totalTime))
+      return false;
+  }
+  return !writer->error;
+}
+
+void vssnap_audi_free(VssnapAudi *audi) {
+  if (audi == NULL)
+    return;
+  free(audi->voices);
+  free(audi->groupGains);
+  free(audi);
+}
+
+bool vssnap_audi_decode_wire(const uint8_t *bytes, size_t len,
+                             VssnapAudi **outAudi) {
+  return vssnap_audi_decode_wire_ex(bytes, len, outAudi, NULL);
+}
+
+bool vssnap_audi_decode_wire_ex(const uint8_t *bytes, size_t len,
+                                VssnapAudi **outAudi,
+                                const char **outReason) {
+  if (outReason != NULL)
+    *outReason = "unknown AUDI decode failure";
+  if (bytes == NULL || outAudi == NULL) {
+    if (outReason != NULL)
+      *outReason = "AUDI decode argument is null";
+    return false;
+  }
+  *outAudi = NULL;
+  if (len > VSSNAP_AUDI_MAX_DECODE_BYTES) {
+    if (outReason != NULL)
+      *outReason = "AUDI payload exceeds decode byte cap";
+    return false;
+  }
+  if (len < 56u) {
+    if (outReason != NULL)
+      *outReason = "AUDI payload truncated";
+    return false;
+  }
+
+  VssnapWireReader reader;
+  vssnap_wire_reader_init(&reader, bytes, len);
+  uint32_t voiceCount = 0;
+  uint32_t groupCount = 0;
+  if (!vssnap_wire_read_u32(&reader, &voiceCount) ||
+      !vssnap_wire_read_u32(&reader, &groupCount)) {
+    if (outReason != NULL)
+      *outReason = "AUDI payload truncated";
+    return false;
+  }
+  if (voiceCount > VSSNAP_AUDI_MAX_VOICES || groupCount == 0 ||
+      groupCount > VSSNAP_AUDI_MAX_GROUPS) {
+    if (outReason != NULL)
+      *outReason = "AUDI counts exceed schema caps";
+    return false;
+  }
+  uint64_t expected = UINT64_C(56) + (uint64_t)voiceCount * UINT64_C(38) +
+                      (uint64_t)groupCount * UINT64_C(20);
+  if ((uint64_t)len != expected) {
+    if (outReason != NULL)
+      *outReason = "AUDI payload length does not exactly match counts";
+    return false;
+  }
+
+  VssnapAudi *audi = calloc(1, sizeof(*audi));
+  if (audi == NULL) {
+    if (outReason != NULL)
+      *outReason = "AUDI allocation failed";
+    return false;
+  }
+  audi->voiceCount = voiceCount;
+  audi->groupCount = groupCount;
+  if (voiceCount != 0) {
+    audi->voices = calloc(voiceCount, sizeof(*audi->voices));
+  }
+  audi->groupGains = calloc(groupCount, sizeof(*audi->groupGains));
+  if ((voiceCount != 0 && audi->voices == NULL) || audi->groupGains == NULL) {
+    vssnap_audi_free(audi);
+    if (outReason != NULL)
+      *outReason = "AUDI table allocation failed";
+    return false;
+  }
+
+  uint32_t nextCounterRaw = 0;
+  uint32_t lastMusicRaw = 0;
+  bool readOk = vssnap_wire_read_u64(&reader, &audi->loadedAudioGroupMask) &&
+                vssnap_wire_read_u32(&reader, &nextCounterRaw) &&
+                vssnap_wire_read_u32(&reader, &lastMusicRaw) &&
+                vssnap_wire_read_f32(&reader, &audi->listenerX) &&
+                vssnap_wire_read_f32(&reader, &audi->listenerY) &&
+                vssnap_wire_read_f32(&reader, &audi->listenerZ);
+  for (uint32_t i = 0; readOk && i < VSSNAP_AUDI_LISTENER_COUNT; i++)
+    readOk = vssnap_wire_read_f32(&reader, &audi->listenerGains[i]);
+  readOk = readOk &&
+           vssnap_wire_read_f32(&reader, &audi->requestedMasterGain);
+  for (uint32_t i = 0; readOk && i < voiceCount; i++) {
+    VssnapAudiVoice *voice = &audi->voices[i];
+    uint32_t instanceRaw = 0;
+    uint32_t soundRaw = 0;
+    readOk = vssnap_wire_read_u32(&reader, &instanceRaw) &&
+             vssnap_wire_read_u32(&reader, &soundRaw) &&
+             vssnap_wire_read_f32(&reader, &voice->positionSeconds) &&
+             vssnap_wire_read_u8(&reader, &voice->playing) &&
+             vssnap_wire_read_u8(&reader, &voice->looping) &&
+             vssnap_wire_read_f32(&reader, &voice->gain) &&
+             vssnap_wire_read_f32(&reader, &voice->pitch) &&
+             vssnap_wire_read_f32(&reader, &voice->fadeStartGain) &&
+             vssnap_wire_read_f32(&reader, &voice->fadeTargetGain) &&
+             vssnap_wire_read_f32(&reader, &voice->fadeTimeRemainingSeconds) &&
+             vssnap_wire_read_f32(&reader, &voice->fadeTotalTimeSeconds);
+    voice->instanceId = (int32_t)instanceRaw;
+    voice->soundIndex = (int32_t)soundRaw;
+  }
+  for (uint32_t i = 0; readOk && i < groupCount; i++) {
+    VssnapAudiGroupGain *gain = &audi->groupGains[i];
+    readOk = vssnap_wire_read_f32(&reader, &gain->current) &&
+             vssnap_wire_read_f32(&reader, &gain->start) &&
+             vssnap_wire_read_f32(&reader, &gain->target) &&
+             vssnap_wire_read_f32(&reader, &gain->timeRemaining) &&
+             vssnap_wire_read_f32(&reader, &gain->totalTime);
+  }
+  if (!readOk) {
+    vssnap_audi_free(audi);
+    if (outReason != NULL)
+      *outReason = "AUDI payload truncated";
+    return false;
+  }
+  audi->nextInstanceCounter = (int32_t)nextCounterRaw;
+  audi->lastMusicInstance = (int32_t)lastMusicRaw;
+  const char *failure = vssnap_audi_validate_wire_shape(audi);
+  if (failure != NULL) {
+    vssnap_audi_free(audi);
+    if (outReason != NULL)
+      *outReason = failure;
+    return false;
+  }
+  *outAudi = audi;
+  return true;
+}

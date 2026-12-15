@@ -27,6 +27,10 @@ typedef struct {
     float fadeTotalTime;
     float startGain;
     int32_t priority;
+    // GML-owned pause state. Engine/runner pausing is tracked separately so
+    // semantic capture can distinguish a user-paused voice from a voice that
+    // is merely silent because the whole runner is paused.
+    bool gmlPaused;
 } SoundInstance;
 
 typedef struct {
@@ -54,6 +58,11 @@ typedef struct {
     AudioStreamEntry streams[MAX_AUDIO_STREAMS];
     ma_sound_group listenerGroups[MAX_LISTENERS];
     float listenerGains[MAX_LISTENERS];
+    // Sparse parallel table for index-addressed audio-group loading. A set
+    // entry means load was attempted, whether it produced a real DataWin, a
+    // missing-file empty object, or a parse failure.
+    bool* audioGroupLoadAttempted;
+    bool enginePaused;
     // Restore fast-forward mode: GML-visible instance ids keep advancing, but
     // no finite realtime mixer voice is allocated until interactive handback.
     bool voiceAllocationSuppressed;
