@@ -3039,6 +3039,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 audioSystem = (AudioSystem*) NoopAudioSystem_create();
             }
 #else
+            if (args.headlessAudioNull) {
+                logWarn("Audio: --headless-audio-null requested, but this build lacks miniaudio; using NoopAudioSystem\n");
+            }
             audioSystem = (AudioSystem*) NoopAudioSystem_create();
 #endif
         } else {

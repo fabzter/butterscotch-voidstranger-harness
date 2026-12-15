@@ -391,8 +391,9 @@ static int spawnEngine(EngineArgs *args, const char *logPath, int timeoutMs) {
   return 125;
 }
 
-static bool runEngineSelectionCase(bool useNullFlag, const char *caseName,
-                                   char *outLog, size_t outLogSize) {
+static bool runEngineSelectionCase(bool useNullFlag, bool includeHeadless,
+                                   const char *caseName, char *outLog,
+                                   size_t outLogSize) {
   char runDir[4096];
   char saveDir[4096];
   char logPath[4096];
@@ -405,7 +406,8 @@ static bool runEngineSelectionCase(bool useNullFlag, const char *caseName,
   EngineArgs args = {0};
   engineArg(&args, AUDIO_NULL_ENGINE_BIN);
   engineArg(&args, "data.win");
-  engineArg(&args, "--headless");
+  if (includeHeadless)
+    engineArg(&args, "--headless");
   if (useNullFlag)
     engineArg(&args, "--headless-audio-null");
   engineArg(&args, "--seed");
@@ -440,11 +442,16 @@ static bool logContains(const char *path, const char *needle) {
 static bool testHeadlessCliSelection(void) {
   char plainLog[4096] = {0};
   char nullLog[4096] = {0};
-  CHECK(runEngineSelectionCase(false, "plain-headless", plainLog,
+  CHECK(runEngineSelectionCase(false, true, "plain-headless", plainLog,
                                sizeof(plainLog)),
         "plain --headless engine run failed");
-  CHECK(runEngineSelectionCase(true, "null-audio", nullLog, sizeof(nullLog)),
+  CHECK(runEngineSelectionCase(true, true, "null-audio", nullLog,
+                               sizeof(nullLog)),
         "--headless --headless-audio-null engine run failed");
+  char impliedLog[4096] = {0};
+  CHECK(runEngineSelectionCase(true, false, "implied-headless", impliedLog,
+                               sizeof(impliedLog)),
+        "lone --headless-audio-null engine run failed");
 
   CHECK(!logContains(plainLog, "Audio: miniaudio engine initialized"),
         "plain --headless initialized miniaudio; regression invariant broken "
@@ -466,6 +473,13 @@ static bool testHeadlessCliSelection(void) {
         "--headless-audio-null attempted host playback-device initialization "
         "(log %s)",
         nullLog);
+  CHECK(logContains(impliedLog,
+                    "Audio: miniaudio engine initialized (null device)"),
+        "lone --headless-audio-null did not imply --headless and initialize "
+        "the null-device miniaudio backend (log %s)",
+        impliedLog);
+  CHECK(!logContains(impliedLog, "Unknown chunk: AUDO"),
+        "lone --headless-audio-null left AUDO unparsed (log %s)", impliedLog);
   return true;
 }
 
