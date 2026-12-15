@@ -2428,6 +2428,82 @@ static void glLegacySurfaceCopy(Renderer* renderer, int32_t destSurfaceID, int32
     GLCommon_surfaceBlit(gl->surfaces, gl->surfaceWidth, gl->surfaceHeight, gl->surfaceCount, destSurfaceID, destX, destY, srcSurfaceID, srcX, srcY, srcW, srcH, part);
 }
 
+static uint32_t glLegacySurfaceSlotCount(Renderer* renderer) {
+    if (renderer == nullptr) return 0;
+    GLRenderer* gl = (GLRenderer*) renderer;
+    return gl->surfaceCount;
+}
+
+static void glLegacySurfaceTextureSize(const GLRenderer* gl, int32_t logicalWidth, int32_t logicalHeight, int32_t* outTextureWidth, int32_t* outTextureHeight) {
+    const GLLegacyRenderer* legacyGl = (const GLLegacyRenderer*) gl;
+    *outTextureWidth = legacyGl->needsPOT ? nextPow2(logicalWidth) : logicalWidth;
+    *outTextureHeight = legacyGl->needsPOT ? nextPow2(logicalHeight) : logicalHeight;
+}
+
+#if LEGACY_DESKTOP_D3D
+static bool glLegacyCreateSurfaceDepth(int32_t width, int32_t height, GLuint* outDepth, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (outDepth == nullptr) {
+        if (outError != nullptr) *outError = "legacy gl surface install depth output is missing";
+        return false;
+    }
+    *outDepth = 0;
+    GLuint depth = 0;
+    glGenRenderbuffers(1, &depth);
+    if (depth == 0) {
+        if (outError != nullptr) *outError = "legacy gl surface install depth renderbuffer creation failed";
+        return false;
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+
+    GLboolean previousDepthMask = GL_TRUE;
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthMask);
+    GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glClearDepth(1.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthMask(previousDepthMask);
+    if (scissorEnabled) glEnable(GL_SCISSOR_TEST);
+
+    *outDepth = depth;
+    return true;
+}
+
+static void glLegacyDeleteSurfaceDepth(GLuint depth) {
+    if (depth != 0) glDeleteRenderbuffers(1, &depth);
+}
+#endif
+
+static bool glLegacyInstallSurfaceTable(Renderer* renderer, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const char** outError) {
+    if (outError != nullptr) *outError = nullptr;
+    if (renderer == nullptr) {
+        if (outError != nullptr) *outError = "legacy gl surface install missing renderer";
+        return false;
+    }
+    GLRenderer* gl = (GLRenderer*) renderer;
+    if (gl->glMode != GL_MODE_LEGACY) {
+        if (outError != nullptr) *outError = "legacy gl surface install requires the legacy GL renderer";
+        return false;
+    }
+    GLLegacyRenderer* legacyGl = (GLLegacyRenderer*) renderer;
+    GLCommonSurfaceInstallOptions options;
+    options.textureSize = glLegacySurfaceTextureSize;
+    options.textureWrapMode = GL_REPEAT;
+#if LEGACY_DESKTOP_D3D
+    return GLCommon_installSurfaceTableEx(gl, slots, slotCount, serializedApplicationSurfaceId, &options, &legacyGl->surfaceDepth, glLegacyCreateSurfaceDepth, glLegacyDeleteSurfaceDepth, outError);
+#else
+    bool ok = GLCommon_installSurfaceTableEx(gl, slots, slotCount, serializedApplicationSurfaceId, &options, nullptr, nullptr, nullptr, outError);
+    if (ok) {
+        free(legacyGl->surfaceDepth);
+        legacyGl->surfaceDepth = slotCount != 0u ? (GLuint*)safeCalloc((size_t)slotCount, sizeof(GLuint)) : nullptr;
+    }
+    return ok;
+#endif
+}
+
 static bool glLegacySurfaceGetPixels(Renderer* renderer, int32_t surfaceId, uint8_t* outRGBA) {
     GLRenderer* gl = (GLRenderer*) renderer;
     return GLCommon_surfaceGetPixels(gl->surfaces, gl->surfaceWidth, gl->surfaceHeight, gl->surfaceCount, surfaceId, outRGBA);
@@ -2601,6 +2677,8 @@ Renderer* GLLegacyRenderer_create(void) {
     glVtable.surfaceExists = glLegacySurfaceExists;
     glVtable.setRenderTarget = glLegacySetRenderTarget;
     glVtable.ensureApplicationSurface = glLegacyEnsureApplicationSurface;
+    glVtable.surfaceSlotCount = glLegacySurfaceSlotCount;
+    glVtable.installSurfaceTable = glLegacyInstallSurfaceTable;
     glVtable.getSurfaceWidth = glLegacyGetSurfaceWidth;
     glVtable.getSurfaceHeight = glLegacyGetSurfaceHeight;
     glVtable.drawSurface = glLegacyDrawSurface;

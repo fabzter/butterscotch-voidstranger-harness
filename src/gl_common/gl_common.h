@@ -63,12 +63,28 @@ uint32_t GLCommon_allocateSurfaceSlot(GLuint** surfaces, GLuint** surfaceTexture
 typedef bool (*GLCommonSurfaceDepthCreateFunc)(int32_t width, int32_t height, GLuint* outDepth, const char** outError);
 typedef void (*GLCommonSurfaceDepthDeleteFunc)(GLuint depth);
 
+// Optional backend-specific surface texture sizing hook. The logical surface
+// dimensions remain the serialized contract; backends that require padded
+// physical textures (legacy NPOT-incompatible GPUs) map them here. A zero
+// textureWrapMode selects the original modern-GL policy (repeat for power-of-
+// two textures, clamp otherwise); a nonzero value is applied to both axes.
+typedef void (*GLCommonSurfaceTextureSizeFunc)(const GLRenderer* gl, int32_t logicalWidth, int32_t logicalHeight, int32_t* outTextureWidth, int32_t* outTextureHeight);
+typedef struct {
+    GLCommonSurfaceTextureSizeFunc textureSize;
+    GLint textureWrapMode;
+} GLCommonSurfaceInstallOptions;
+
 // Atomically replaces the common append-only surface arrays. Every live slot
 // is first built into temporary parallel arrays and validated for nonzero
 // handles plus GL_FRAMEBUFFER_COMPLETE; any failure deletes only temporaries
 // and leaves the live table untouched. When surfaceDepthIo is non-null its
 // parallel array is kept synchronized through the depth callbacks.
+// GLCommon_installSurfaceTable is the original modern-GL-shaped contract;
+// GLCommon_installSurfaceTableEx additionally lets a backend preserve its own
+// physical texture sizing/wrapping policy while reusing the same atomic
+// fail-close builder.
 bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError);
+bool GLCommon_installSurfaceTableEx(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const GLCommonSurfaceInstallOptions* options, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError);
 
 // Validates that renderer and data.win static asset inventories still match
 // the counts captured during renderer initialization.

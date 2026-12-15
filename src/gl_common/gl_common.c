@@ -448,6 +448,10 @@ bool glCommon_uploadSurfaceRgbaTopDown(GLuint texture, int32_t width, int32_t he
 }
 
 bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError) {
+    return GLCommon_installSurfaceTableEx(gl, slots, slotCount, serializedApplicationSurfaceId, nullptr, surfaceDepthIo, createDepth, deleteDepth, outError);
+}
+
+bool GLCommon_installSurfaceTableEx(GLRenderer* gl, const RendererSurfaceInstallSlot* slots, uint32_t slotCount, int32_t serializedApplicationSurfaceId, const GLCommonSurfaceInstallOptions* options, GLuint** surfaceDepthIo, GLCommonSurfaceDepthCreateFunc createDepth, GLCommonSurfaceDepthDeleteFunc deleteDepth, const char** outError) {
     if (outError != nullptr) *outError = nullptr;
     if (gl == nullptr || (slots == nullptr && slotCount != 0u))
         return glCommon_surfaceInstallError(outError, "gl surface install received invalid arguments");
@@ -525,10 +529,21 @@ bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSl
             break;
         }
 
+        int32_t textureWidth = width;
+        int32_t textureHeight = height;
+        if (options != nullptr && options->textureSize != nullptr) {
+            options->textureSize(gl, width, height, &textureWidth, &textureHeight);
+        }
+        if (textureWidth < width || textureHeight < height || textureWidth <= 0 || textureHeight <= 0) {
+            failureMessage = "gl surface install backend texture dimensions are invalid";
+            break;
+        }
+
         glBindTexture(GL_TEXTURE_2D, newSurfaceTexture[i]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GLCommon_surfaceInternalFormat(gl), width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        bool isPOT = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
+        glTexImage2D(GL_TEXTURE_2D, 0, GLCommon_surfaceInternalFormat(gl), textureWidth, textureHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        bool isPOT = (textureWidth & (textureWidth - 1)) == 0 && (textureHeight & (textureHeight - 1)) == 0;
         GLint wrapMode = isPOT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        if (options != nullptr && options->textureWrapMode != 0) wrapMode = options->textureWrapMode;
         GLCommon_applyTexFilter(gl->base.texFilter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
@@ -538,7 +553,7 @@ bool GLCommon_installSurfaceTable(GLRenderer* gl, const RendererSurfaceInstallSl
 
         if (surfaceDepthIo != nullptr) {
             const char* depthError = nullptr;
-            if (!createDepth(width, height, &newSurfaceDepth[i], &depthError)) {
+            if (!createDepth(textureWidth, textureHeight, &newSurfaceDepth[i], &depthError)) {
                 failureMessage = depthError != nullptr ? depthError : "gl surface install depth renderbuffer creation failed";
                 break;
             }

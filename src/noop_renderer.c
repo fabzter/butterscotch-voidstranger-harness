@@ -370,8 +370,19 @@ static bool noopSetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surface
     if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) return true;
     return noopSurfaceExists(renderer, surfaceID);
 }
-static int32_t noopEnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
-    return APPLICATION_SURFACE_ID;
+static int32_t noopEnsureApplicationSurface(Renderer *renderer, int32_t width, int32_t height) {
+    NoopRenderer *noop = (NoopRenderer *)renderer;
+    int32_t id = renderer->runner->applicationSurfaceId;
+    bool needsCreate = (id < 0) || ((uint32_t)id >= noop->surfaceCount) || !noop->surfaceExistsFlag[id];
+    if (needsCreate) {
+        id = noopCreateSurface(renderer, width, height);
+        renderer->runner->applicationSurfaceId = id;
+        return id;
+    }
+    if (noop->surfaceWidths[id] != width || noop->surfaceHeights[id] != height) {
+        renderer->vtable->surfaceResize(renderer, id, width, height);
+    }
+    return id;
 }
 static uint32_t noopSurfaceSlotCount(Renderer *renderer) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
