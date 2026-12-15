@@ -351,37 +351,6 @@ static char* buildGameChangeTargetPath(const char* currentDataWinPath, const cha
 // ===[ SCREENSHOT ]===
 // Reads the contents of an FBO (use 0 for the default framebuffer) into a PNG file.
 // If forceOpaque is true, the alpha channel is overwritten with 255, fixing any clobbering done by blending modes.
-#ifdef ENABLE_SCREENSHOTS
-// When flipY is true, the image will be flipped vertically.
-static void writeFramebufferAsPng(GLuint fbo, int width, int height, const char* filename, const char* logPrefix, bool forceOpaque, bool flipY) {
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-
-    int stride = width * 4;
-    unsigned char* pixels = (unsigned char *)safeMalloc(stride * height);
-    if (pixels == nullptr) {
-        logWarn("Failed to allocate memory for %s (%dx%d)\n", logPrefix, width, height);
-        return;
-    }
-
-    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-
-    if (forceOpaque) {
-        int totalPixels = width * height;
-        repeat(totalPixels, i) pixels[i * 4 + 3] = 255;
-    }
-
-    if (flipY) {
-        // Use stb's negative stride trick: point to the last row and use a negative stride to flip vertically.
-        unsigned char* lastRow = pixels + (height - 1) * stride;
-        stbi_write_png(filename, width, height, 4, lastRow, -stride);
-    } else {
-        stbi_write_png(filename, width, height, 4, pixels, stride);
-    }
-
-    free(pixels);
-    logInfo("%s: %s (%dx%d)\n", logPrefix, filename, width, height);
-}
-
 // Scan a printf-style filename pattern for supported integer conversions.
 // Returns -1 for malformed/unsafe conversions and otherwise the number of
 // %d/%i conversions. Width forms such as %03d remain supported; '*' and
@@ -416,6 +385,37 @@ static int32_t saveStateScanIntConversions(const char* pattern) {
         conversions++;
     }
     return conversions;
+}
+
+#ifdef ENABLE_SCREENSHOTS
+// When flipY is true, the image will be flipped vertically.
+static void writeFramebufferAsPng(GLuint fbo, int width, int height, const char* filename, const char* logPrefix, bool forceOpaque, bool flipY) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+    int stride = width * 4;
+    unsigned char* pixels = (unsigned char *)safeMalloc(stride * height);
+    if (pixels == nullptr) {
+        logWarn("Failed to allocate memory for %s (%dx%d)\n", logPrefix, width, height);
+        return;
+    }
+
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+
+    if (forceOpaque) {
+        int totalPixels = width * height;
+        repeat(totalPixels, i) pixels[i * 4 + 3] = 255;
+    }
+
+    if (flipY) {
+        // Use stb's negative stride trick: point to the last row and use a negative stride to flip vertically.
+        unsigned char* lastRow = pixels + (height - 1) * stride;
+        stbi_write_png(filename, width, height, 4, lastRow, -stride);
+    } else {
+        stbi_write_png(filename, width, height, 4, pixels, stride);
+    }
+
+    free(pixels);
+    logInfo("%s: %s (%dx%d)\n", logPrefix, filename, width, height);
 }
 
 static void captureScreenshot(GLuint fbo, const char* filenamePattern, int generation, int frameNumber, int width, int height, bool flipY) {
