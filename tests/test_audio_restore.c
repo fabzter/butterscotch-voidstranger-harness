@@ -339,6 +339,36 @@ static bool testAudioRoundTrip(bool enginePaused) {
   CHECK(buildSemanticSnapshot(captured, capturedLen, &snapshot),
         "captured AUDI bytes failed strict decode");
 
+  CHECK(snapshot.audi != nullptr &&
+            vssnap_audi_validate_wire_shape(snapshot.audi) == nullptr,
+        "captured AUDI object failed strict shape validation");
+  {
+    VssnapWireWriter canonical;
+    vssnap_wire_writer_init(&canonical);
+    CHECK(vssnap_audi_encode_wire(snapshot.audi, &canonical),
+          "captured AUDI object failed canonical re-encode");
+    CHECK(canonical.len == capturedLen &&
+              memcmp(canonical.bytes, captured, capturedLen) == 0,
+          "captured AUDI bytes are not canonical re-encode fixed points");
+    vssnap_wire_writer_free(&canonical);
+
+    VssnapAudi mutated = *snapshot.audi;
+    VssnapAudiVoice voiceCopies[3];
+    memcpy(voiceCopies, snapshot.audi->voices, sizeof(voiceCopies));
+    mutated.voices = voiceCopies;
+    voiceCopies[1].instanceId = voiceCopies[0].instanceId;
+    CHECK(vssnap_audi_validate_wire_shape(&mutated) != nullptr,
+          "duplicate voice instanceId passed AUDI validation");
+    memcpy(voiceCopies, snapshot.audi->voices, sizeof(voiceCopies));
+    voiceCopies[0].soundIndex = VSSNAP_AUDI_STREAM_INDEX_BASE;
+    CHECK(vssnap_audi_validate_wire_shape(&mutated) != nullptr,
+          "stream soundIndex passed AUDI validation");
+    memcpy(voiceCopies, snapshot.audi->voices, sizeof(voiceCopies));
+    voiceCopies[0].playing = 2;
+    CHECK(vssnap_audi_validate_wire_shape(&mutated) != nullptr,
+          "non-canonical voice bool passed AUDI validation");
+  }
+
   // A stale pre-restore voice proves realization clears the physical table
   // rather than layering restored voices over it.
   int32_t stale = target.audio->vtable->playSound(target.audio, 0, 0, true);
@@ -418,10 +448,10 @@ static bool testAudioRoundTrip(bool enginePaused) {
 }
 
 int main(void) {
-  makeStereoPcmWav((uint8_t[WAV_BYTES]){0}, 0);
-  uint8_t scratch[WAV_BYTES];
-  g_parseWav1 = scratch;
-  g_parseWav1Len = 0; // group 1 is intentionally an unloaded sparse hole
+  static uint8_t group1Wav[WAV_BYTES];
+  makeStereoPcmWav(group1Wav, -300);
+  g_parseWav1 = group1Wav;
+  g_parseWav1Len = WAV_BYTES; // parseable, but never loaded: the sparse hole
   static uint8_t group2Wav[WAV_BYTES];
   makeStereoPcmWav(group2Wav, 900);
   g_parseWav2 = group2Wav;
