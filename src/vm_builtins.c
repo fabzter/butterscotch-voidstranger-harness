@@ -17210,6 +17210,33 @@ static RoomLayerTilesData* findTilemapData(Runner* runner, int32_t elementId, Ru
     return el->tilemapData;
 }
 
+// Resolves a tilemap element for mutation, copying both the shell and its inner
+// cell storage before the first write to borrowed parsed-room memory. The pointer
+// swap and ownership flip are performed together on the owning element so no
+// reader can observe an owned shell with borrowed cells (or the reverse).
+static RuntimeLayerElement* ensureOwnedTilemapElement(Runner* runner, int32_t elementId, RuntimeLayer** outLayer) {
+    if (outLayer != nullptr) *outLayer = nullptr;
+    RuntimeLayer* owner = nullptr;
+    RuntimeLayerElement* el = Runner_findLayerElementById(runner, elementId, &owner);
+    if (el == nullptr || el->type != RuntimeLayerElementType_Tilemap)
+        return nullptr;
+    if (el->tilemapData != nullptr && !el->tilemapDataOwned) {
+        RoomLayerTilesData* source = el->tilemapData;
+        RoomLayerTilesData* copy = (RoomLayerTilesData *)safeMalloc(sizeof(RoomLayerTilesData));
+        *copy = *source;
+        copy->tileData = nullptr;
+        uint64_t cellCount = (uint64_t)source->tilesX * (uint64_t)source->tilesY;
+        if (cellCount != 0 && source->tileData != nullptr) {
+            copy->tileData = (uint32_t *)safeMalloc((size_t)cellCount * sizeof(uint32_t));
+            memcpy(copy->tileData, source->tileData, (size_t)cellCount * sizeof(uint32_t));
+        }
+        el->tilemapData = copy;
+        el->tilemapDataOwned = true;
+    }
+    if (outLayer != nullptr) *outLayer = owner;
+    return el;
+}
+
 #endif
 
 #define setBackgroundLayerField(id, value, targetParameter) \
@@ -17499,15 +17526,33 @@ static RoomTile* findTileElement(Runner* runner, RValue idArg) {
     return el->tileElement;
 }
 
+// Resolves a legacy tile element for mutation. Borrowed parsed-room tile records
+// are immutable donor memory, so the first write receives an owned copy on the
+// owning runtime element before any coordinate field is changed.
+static RuntimeLayerElement* ensureOwnedTileElement(Runner* runner, RValue idArg) {
+    RuntimeLayerElement* el = Runner_findLayerElementById(runner, RValue_toInt32(idArg), nullptr);
+    if (el == nullptr || el->type != RuntimeLayerElementType_Tile)
+        return nullptr;
+    if (el->tileElement != nullptr && !el->tileElementOwned) {
+        RoomTile* copy = (RoomTile *)safeMalloc(sizeof(RoomTile));
+        *copy = *el->tileElement;
+        el->tileElement = copy;
+        el->tileElementOwned = true;
+    }
+    return el;
+}
+
 static RValue builtin_layer_tile_x(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    RoomTile* tile = findTileElement(ctx->runner, args[0]);
+    RuntimeLayerElement* el = ensureOwnedTileElement(ctx->runner, args[0]);
+    RoomTile* tile = el == nullptr ? nullptr : el->tileElement;
     if (tile != nullptr)
         tile->x = RValue_toInt32(args[1]);
     return RValue_makeUndefined();
 }
 
 static RValue builtin_layer_tile_y(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    RoomTile* tile = findTileElement(ctx->runner, args[0]);
+    RuntimeLayerElement* el = ensureOwnedTileElement(ctx->runner, args[0]);
+    RoomTile* tile = el == nullptr ? nullptr : el->tileElement;
     if (tile != nullptr)
         tile->y = RValue_toInt32(args[1]);
     return RValue_makeUndefined();
@@ -18246,8 +18291,11 @@ static RValue builtin_tilemap_set(VMContext* ctx, RValue* args, MAYBE_UNUSED int
     REQUIRE_ARGC_AT_LEAST("tilemap_set", 4, RValue_makeBool(false));
     Runner* runner = ctx->runner;
     RuntimeLayer* runtimeLayer = nullptr;
-    RoomLayerTilesData* data = findTilemapData(runner, RValue_toInt32(args[0]), &runtimeLayer);
+    RuntimeLayerElement* element = ensureOwnedTilemapElement(runner, RValue_toInt32(args[0]), &runtimeLayer);
     requireNotNullMessage(runtimeLayer, "Missing Runtime Layer! Bug?");
+    if (element == nullptr || element->tilemapData == nullptr)
+        return RValue_makeBool(false);
+    RoomLayerTilesData* data = element->tilemapData;
 
     int32_t cellX = RValue_toInt32(args[2]);
     int32_t cellY = RValue_toInt32(args[3]);
@@ -18275,8 +18323,11 @@ static RValue builtin_tilemap_set_at_pixel(VMContext* ctx, RValue* args, MAYBE_U
     REQUIRE_ARGC_AT_LEAST("tilemap_set_at_pixel", 4, RValue_makeBool(false));
     Runner* runner = ctx->runner;
     RuntimeLayer* runtimeLayer = nullptr;
-    RoomLayerTilesData* data = findTilemapData(runner, RValue_toInt32(args[0]), &runtimeLayer);
+    RuntimeLayerElement* element = ensureOwnedTilemapElement(runner, RValue_toInt32(args[0]), &runtimeLayer);
     requireNotNullMessage(runtimeLayer, "Missing Runtime Layer! Bug?");
+    if (element == nullptr || element->tilemapData == nullptr)
+        return RValue_makeBool(false);
+    RoomLayerTilesData* data = element->tilemapData;
 
     Background* tileset = nullptr;
     int32_t cellIndex = tilemapGetCellIndexAtPixel(ctx->dataWin, data, runtimeLayer, RValue_toReal(args[2]), RValue_toReal(args[3]), &tileset);
@@ -26688,3 +26739,24 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "video_get_duration", builtin_video_get_duration);
     VM_registerBuiltin(ctx, "video_get_position", builtin_video_get_position);
 }
+
+#ifdef BUTTERSCOTCH_TILEMAP_TEST_HOOKS
+/* Direct test access to the real builtin implementations. Production builds do
+ * not compile these hooks; the tile persistence test dead-strips the rest of
+ * this translation unit and supplies the small runner lookup closure itself. */
+RValue VMTest_builtin_tilemap_set(VMContext* ctx, RValue* args, int32_t argCount) {
+    return builtin_tilemap_set(ctx, args, argCount);
+}
+
+RValue VMTest_builtin_tilemap_set_at_pixel(VMContext* ctx, RValue* args, int32_t argCount) {
+    return builtin_tilemap_set_at_pixel(ctx, args, argCount);
+}
+
+RValue VMTest_builtin_layer_tile_x(VMContext* ctx, RValue* args, int32_t argCount) {
+    return builtin_layer_tile_x(ctx, args, argCount);
+}
+
+RValue VMTest_builtin_layer_tile_y(VMContext* ctx, RValue* args, int32_t argCount) {
+    return builtin_layer_tile_y(ctx, args, argCount);
+}
+#endif

@@ -731,8 +731,70 @@ static bool install_resolve_tile(DataWin *donor, const VssnapRoomRebind *rebind,
   return true;
 }
 
+static bool install_validate_tilemap_rebind(DataWin *donor,
+                                            const VssnapRoomTilemapData *tilemap,
+                                            bool dynamicLayer,
+                                            CaptureInstancesError *error) {
+  const VssnapRoomRebind *rebind = &tilemap->rebind;
+  if (!rebind->present) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "tilemap has no rebind identity");
+  }
+  // Runtime-created layers have no parsed donor layer to rebind to. Capture
+  // still writes their original parsed-room identity as provenance, but donor
+  // resolution is meaningful only for parsed-backed layers.
+  if (dynamicLayer)
+    return true;
+  RoomLayer *layer = nullptr;
+  if (!install_find_parsed_layer(donor, rebind->roomIndex, rebind->layerId,
+                                 &layer, error))
+    return false;
+  if (rebind->elementIndex != 0) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "tilemap rebind elementIndex %u is malformed",
+                         rebind->elementIndex);
+  }
+  if (layer->tilesData == nullptr) {
+    return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                         "tilemap rebind layer %u in room %d has no tilesData",
+                         rebind->layerId, rebind->roomIndex);
+  }
+  return true;
+}
+
+static void install_copy_room_tile(const VssnapRoomTile *src, RoomTile *out) {
+  out->x = src->x;
+  out->y = src->y;
+  out->useSpriteDefinition = src->useSpriteDefinition != 0;
+  out->backgroundDefinition = src->backgroundDefinition;
+  out->sourceX = src->sourceX;
+  out->sourceY = src->sourceY;
+  out->width = src->width;
+  out->height = src->height;
+  out->tileDepth = src->tileDepth;
+  out->instanceID = src->instanceID;
+  out->scaleX = src->scaleX;
+  out->scaleY = src->scaleY;
+  out->color = src->color;
+  out->alpha = src->alpha;
+}
+
+static bool install_wire_tile_matches_donor(const VssnapRoomTile *wire,
+                                            const RoomTile *donor) {
+  return wire->x == donor->x && wire->y == donor->y &&
+         (wire->useSpriteDefinition != 0) == donor->useSpriteDefinition &&
+         wire->backgroundDefinition == donor->backgroundDefinition &&
+         wire->sourceX == donor->sourceX && wire->sourceY == donor->sourceY &&
+         wire->width == donor->width && wire->height == donor->height &&
+         wire->tileDepth == donor->tileDepth &&
+         wire->instanceID == donor->instanceID &&
+         wire->scaleX == donor->scaleX && wire->scaleY == donor->scaleY &&
+         wire->color == donor->color && wire->alpha == donor->alpha;
+}
+
 static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
                                         const VssnapRoomElement *wire,
+                                        bool dynamicLayer,
                                         RuntimeLayerElement *out,
                                         CaptureInstancesError *error) {
   DataWin *donor = prepared->donor;
@@ -813,8 +875,22 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
       const RoomTile *borrowed = nullptr;
       if (!install_resolve_tile(donor, &wire->tileRebind, &borrowed, error))
         return false;
-      out->tileElement = (RoomTile *)borrowed;
-      out->tileElementOwned = false;
+      if (install_wire_tile_matches_donor(&wire->tile, borrowed)) {
+        out->tileElement = (RoomTile *)borrowed;
+        out->tileElementOwned = false;
+        out->tileElementDynamic = false;
+        return true;
+      }
+      // Correctly implemented copy-on-write means a borrowed parsed tile can no
+      // longer diverge from donor memory at runtime. If such divergence is
+      // serialized anyway, the wire bytes are the semantic state and must not be
+      // silently discarded: install them as the owned persisted-parsed shape.
+      out->tileElement = (RoomTile *)calloc(1, sizeof(*out->tileElement));
+      if (out->tileElement == nullptr)
+        return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
+                             "divergent tile element allocation failed");
+      install_copy_room_tile(&wire->tile, out->tileElement);
+      out->tileElementOwned = true;
       out->tileElementDynamic = false;
       return true;
     }
@@ -829,20 +905,7 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
     if (out->tileElement == nullptr)
       return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
                            "tile element allocation failed");
-    out->tileElement->x = wire->tile.x;
-    out->tileElement->y = wire->tile.y;
-    out->tileElement->useSpriteDefinition = wire->tile.useSpriteDefinition != 0;
-    out->tileElement->backgroundDefinition = wire->tile.backgroundDefinition;
-    out->tileElement->sourceX = wire->tile.sourceX;
-    out->tileElement->sourceY = wire->tile.sourceY;
-    out->tileElement->width = wire->tile.width;
-    out->tileElement->height = wire->tile.height;
-    out->tileElement->tileDepth = wire->tile.tileDepth;
-    out->tileElement->instanceID = wire->tile.instanceID;
-    out->tileElement->scaleX = wire->tile.scaleX;
-    out->tileElement->scaleY = wire->tile.scaleY;
-    out->tileElement->color = wire->tile.color;
-    out->tileElement->alpha = wire->tile.alpha;
+    install_copy_room_tile(&wire->tile, out->tileElement);
     out->tileElementOwned = true;
     out->tileElementDynamic =
         wire->tileProvenance == VSSNAP_ROOM_TILE_PROVENANCE_OWNED_DYNAMIC;
@@ -881,8 +944,15 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
       memcpy(out->tilemapData->tileData, wire->tilemap.tileData,
              (size_t)wire->tilemap.cellCount * sizeof(uint32_t));
     }
-    // R8a: every installed tilemap is an owned payload copy. The rebind
-    // remains informational identity only in Phase 2.
+    if (!install_validate_tilemap_rebind(donor, &wire->tilemap, dynamicLayer,
+                                         error)) {
+      free(out->tilemapData->tileData);
+      free(out->tilemapData);
+      out->tilemapData = nullptr;
+      return false;
+    }
+    // R8a: every installed tilemap is an owned payload copy. The rebind is
+    // validated donor identity even though the payload remains an owned copy.
     out->tilemapDataOwned = true;
     return true;
   }
@@ -927,8 +997,8 @@ install_materialize_runtime_layers(PreparedSemanticSnapshot *prepared,
     arrsetcap(layer.elements, src->elementCount);
     for (uint32_t j = 0; j < src->elementCount; j++) {
       RuntimeLayerElement element;
-      if (!install_materialize_element(prepared, &src->elements[j], &element,
-                                       error)) {
+      if (!install_materialize_element(prepared, &src->elements[j],
+                                       src->dynamic != 0, &element, error)) {
         Runner_freeRuntimeLayer(&layer);
         return false;
       }

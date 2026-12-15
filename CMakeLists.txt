@@ -1369,6 +1369,50 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME capture_completeness COMMAND test_capture_completeness)
 
+    # Tilemap copy-on-write, rebind validation, and persistent inactive-room
+    # choreography oracle. vm_builtins is compiled into this target with dead
+    # stripping so the test invokes the real builtin implementations while the
+    # test supplies only the tiny runner lookup closure.
+    add_executable(test_tilemap_persistent
+        tests/test_tilemap_persistent.c
+        src/vm_builtins.c
+    )
+    target_include_directories(test_tilemap_persistent PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/video
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+        ${CMAKE_SOURCE_DIR}/vendor/stb/vorbis
+        ${CMAKE_SOURCE_DIR}/vendor/box2d/include
+        ${CMAKE_SOURCE_DIR}/vendor/md5
+        ${CMAKE_SOURCE_DIR}/vendor/sha1
+        ${CMAKE_SOURCE_DIR}/vendor/base64
+        ${CMAKE_SOURCE_DIR}/vendor/miniz
+    )
+    target_compile_definitions(test_tilemap_persistent PRIVATE
+        BUTTERSCOTCH_TILEMAP_TEST_HOOKS
+    )
+    if(NOT MSVC)
+        target_compile_options(test_tilemap_persistent PRIVATE
+            -ffunction-sections -fdata-sections
+        )
+        if(APPLE)
+            target_link_options(test_tilemap_persistent PRIVATE -Wl,-dead_strip)
+        else()
+            target_link_options(test_tilemap_persistent PRIVATE -Wl,--gc-sections)
+        endif()
+    endif()
+    target_link_libraries(test_tilemap_persistent PRIVATE
+        butterscotch_snapshot_core
+        p1b_test_engine_model
+    )
+    if(TARGET butterscotch_asan_opts)
+        target_link_libraries(test_tilemap_persistent PRIVATE butterscotch_asan_opts)
+    endif()
+    if(NOT MSVC)
+        target_link_libraries(test_tilemap_persistent PRIVATE m)
+    endif()
+    add_test(NAME tilemap_persistent COMMAND test_tilemap_persistent)
+
     add_executable(test_paths_refer_to_same_file
         tests/test_paths_refer_to_same_file.c
         src/cli/path_utils.c
