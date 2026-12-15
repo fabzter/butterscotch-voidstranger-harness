@@ -2627,7 +2627,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         } while(0);
 #endif
 #if defined(USE_MINIAUDIO) || defined(USE_OPENAL)
-        if (!args.headless)
+        if (!args.headless || args.headlessAudioNull)
             options.parseAudo = true;
 #endif
         options.skipLoadingPreciseMasksForNonPreciseSprites = true;
@@ -3032,7 +3032,15 @@ int loop(CommandLineArgs args, const char *argv0) {
         // Initialize the audio system
         AudioSystem* audioSystem = nullptr;
         if (args.headless) {
+#if defined(USE_MINIAUDIO)
+            if (args.headlessAudioNull) {
+                audioSystem = (AudioSystem*) MaAudioSystem_createNoDevice(dataWin);
+            } else {
+                audioSystem = (AudioSystem*) NoopAudioSystem_create();
+            }
+#else
             audioSystem = (AudioSystem*) NoopAudioSystem_create();
+#endif
         } else {
 #if defined(USE_OPENAL)
             audioSystem = (AudioSystem*) AlAudioSystem_create();

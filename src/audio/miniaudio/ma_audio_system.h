@@ -41,6 +41,13 @@ typedef struct {
     AudioSystem base;
     ma_engine engine;
     ma_device device;
+    // Null-device mode runs the real miniaudio node graph without an OS audio
+    // device. maUpdate manually pumps this many deterministic PCM frames.
+    bool noDevice;
+    float* noDevicePcmBuffer;
+    ma_uint64 noDevicePcmBufferFrames;
+    ma_uint64 noDevicePumpedFrames;
+    double noDeviceFractionalFrames;
     SoundInstance instances[MAX_SOUND_INSTANCES];
     int32_t nextInstanceCounter;
     FileSystem* fileSystem;
@@ -53,5 +60,6 @@ typedef struct {
 } MaAudioSystem;
 
 MaAudioSystem* MaAudioSystem_create(DataWin* dataWin);
+MaAudioSystem* MaAudioSystem_createNoDevice(DataWin* dataWin);
 
 #endif /* _BS_MA_AUDIO_SYSTEM_H_ */

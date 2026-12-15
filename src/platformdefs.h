@@ -133,6 +133,9 @@ typedef struct {
   bool alwaysLogStubbedFunctions;
 #endif
   bool headless;
+  // Deterministic test mode: run headless while driving the real miniaudio
+  // backend without an operating-system audio device.
+  bool headlessAudioNull;
   bool traceFrames;
   bool printRooms;
   bool printObjects;

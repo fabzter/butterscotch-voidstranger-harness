@@ -2,9 +2,8 @@
 // proof. The direct backend harness drives fixed frame deltas through two
 // independent noDevice instances and compares observable voice state
 // bit-for-bit. The POSIX blackbox harness additionally proves that CLI backend
-// selection keeps plain
-// --headless on NoopAudioSystem while --headless-audio-null selects miniaudio
-// and parses AUDO.
+// selection keeps plain --headless on NoopAudioSystem while
+// --headless-audio-null selects miniaudio and parses AUDO.
 
 #include "data_win.h"
 #include "log.h"
@@ -85,8 +84,8 @@ void Fmod_audioDestroy(AudioSystem *audio) {
 #endif
 
 #define WAV_SAMPLE_RATE 48000
-#define WAV_FRAMES 9600
-#define WAV_BYTES (44 + WAV_FRAMES * 2)
+#define WAV_FRAMES 19200
+#define WAV_BYTES (44 + WAV_FRAMES * 4)
 #define PROBE_UPDATE_COUNT 6
 
 typedef struct {
@@ -96,6 +95,7 @@ typedef struct {
   int32_t voiceId;
   int32_t counts[PROBE_UPDATE_COUNT];
   int32_t instanceIds[PROBE_UPDATE_COUNT];
+  uint64_t pumpedFrames[PROBE_UPDATE_COUNT];
   uint32_t positionBits[PROBE_UPDATE_COUNT];
   uint32_t gainBits[PROBE_UPDATE_COUNT];
   uint32_t pitchBits[PROBE_UPDATE_COUNT];
@@ -115,28 +115,29 @@ static void writeU32LE(uint8_t *out, uint32_t value) {
   out[3] = (uint8_t)((value >> 24) & 0xff);
 }
 
-static size_t makeMonoPcmWav(uint8_t *out, size_t capacity) {
+static size_t makeStereoPcmWav(uint8_t *out, size_t capacity) {
   if (capacity < WAV_BYTES)
     return 0;
   memset(out, 0, WAV_BYTES);
   memcpy(out + 0, "RIFF", 4);
-  writeU32LE(out + 4, 36 + WAV_FRAMES * 2);
+  writeU32LE(out + 4, 36 + WAV_FRAMES * 4);
   memcpy(out + 8, "WAVE", 4);
   memcpy(out + 12, "fmt ", 4);
   writeU32LE(out + 16, 16);
   writeU16LE(out + 20, 1); // PCM
-  writeU16LE(out + 22, 1); // mono
+  writeU16LE(out + 22, 2); // stereo, matching the fixed engine format
   writeU32LE(out + 24, WAV_SAMPLE_RATE);
-  writeU32LE(out + 28, WAV_SAMPLE_RATE * 2);
-  writeU16LE(out + 32, 2);
+  writeU32LE(out + 28, WAV_SAMPLE_RATE * 4);
+  writeU16LE(out + 32, 4);
   writeU16LE(out + 34, 16);
   memcpy(out + 36, "data", 4);
-  writeU32LE(out + 40, WAV_FRAMES * 2);
+  writeU32LE(out + 40, WAV_FRAMES * 4);
   for (uint32_t i = 0; i < WAV_FRAMES; i++) {
     // A nonzero but trivially deterministic waveform. The mixer output is not
     // oracle state here; the voice cursor is.
     int16_t sample = (int16_t)((i % 96) * 100 - 4800);
-    writeU16LE(out + 44 + i * 2, (uint16_t)sample);
+    writeU16LE(out + 44 + i * 4, (uint16_t)sample);
+    writeU16LE(out + 46 + i * 4, (uint16_t)sample);
   }
   return WAV_BYTES;
 }
@@ -150,7 +151,7 @@ static uint32_t floatBits(float value) {
 static bool runNullDeviceProbe(NullDeviceProbe *probe) {
   memset(probe, 0, sizeof(*probe));
   uint8_t wav[WAV_BYTES];
-  size_t wavBytes = makeMonoPcmWav(wav, sizeof(wav));
+  size_t wavBytes = makeStereoPcmWav(wav, sizeof(wav));
   CHECK(wavBytes == WAV_BYTES, "synthetic WAV generation failed");
 
   DataWin dataWin;
@@ -179,6 +180,7 @@ static bool runNullDeviceProbe(NullDeviceProbe *probe) {
       audio->vtable->resume(audio);
     }
     audio->vtable->update(audio, deltas[frame]);
+    probe->pumpedFrames[frame] = (uint64_t)ma->noDevicePumpedFrames;
 
     AudioTrackPosition positions[4];
     memset(positions, 0, sizeof(positions));
@@ -202,6 +204,7 @@ static bool probeVoiceBitsEqual(const NullDeviceProbe *a,
                                 const NullDeviceProbe *b, int32_t frame) {
   return a->counts[frame] == b->counts[frame] &&
          a->instanceIds[frame] == b->instanceIds[frame] &&
+         a->pumpedFrames[frame] == b->pumpedFrames[frame] &&
          a->positionBits[frame] == b->positionBits[frame] &&
          a->gainBits[frame] == b->gainBits[frame] &&
          a->pitchBits[frame] == b->pitchBits[frame] &&
@@ -230,6 +233,19 @@ static bool testNullDeviceDeterministic(void) {
         "voice ids differ across identical noDevice runs: %d vs %d",
         first.voiceId, second.voiceId);
 
+  // The mixed cadence deliberately crosses fractional PCM-frame boundaries:
+  // per-frame rounding would drop one output frame at cumulative time 2752,
+  // while the required phase accumulator preserves the exact long-run count
+  // 9152. The backend's pumped-frame counter measures output frames pulled by
+  // maUpdate. Sound cursors additionally include the pinned 512-frame mixer
+  // quantum readahead, so their exact oracle is the output count rounded up
+  // to a quantum boundary rather than the output count itself.
+  static const uint32_t expectedOutputFrames[PROBE_UPDATE_COUNT] = {
+      800, 1600, 1792, 2752, 7552, 9152,
+  };
+  static const uint32_t expectedCursorFrames[PROBE_UPDATE_COUNT] = {
+      960, 1920, 1920, 2880, 7680, 9600,
+  };
   bool observedForwardMotion = false;
   for (int32_t frame = 0; frame < PROBE_UPDATE_COUNT; frame++) {
     CHECK(probeVoiceBitsEqual(&first, &second, frame),
@@ -237,6 +253,17 @@ static bool testNullDeviceDeterministic(void) {
           "0x%08x/0x%08x",
           frame, first.counts[frame], second.counts[frame],
           first.positionBits[frame], second.positionBits[frame]);
+    CHECK(first.pumpedFrames[frame] == expectedOutputFrames[frame],
+          "probe frame %d pumped frames %llu, want exact output frame %u",
+          frame, (unsigned long long)first.pumpedFrames[frame],
+          expectedOutputFrames[frame]);
+    float expectedPosition =
+        (float)expectedCursorFrames[frame] / (float)WAV_SAMPLE_RATE;
+    CHECK(first.positionBits[frame] == floatBits(expectedPosition),
+          "probe frame %d cursor bits 0x%08x, want cache-readahead frame %u "
+          "bits 0x%08x",
+          frame, first.positionBits[frame], expectedCursorFrames[frame],
+          floatBits(expectedPosition));
     CHECK(first.counts[frame] == 1,
           "probe frame %d has %d active voices, want exactly one", frame,
           first.counts[frame]);
@@ -428,9 +455,9 @@ static bool testHeadlessCliSelection(void) {
         "(log %s)",
         plainLog);
 
-  CHECK(logContains(nullLog, "Audio: miniaudio engine initialized"),
-        "--headless-audio-null did not initialize the real miniaudio backend "
-        "(log %s)",
+  CHECK(logContains(nullLog, "Audio: miniaudio engine initialized (null device)"),
+        "--headless-audio-null did not initialize the real null-device "
+        "miniaudio backend (log %s)",
         nullLog);
   CHECK(!logContains(nullLog, "Unknown chunk: AUDO"),
         "--headless-audio-null left AUDO unparsed (log %s)", nullLog);

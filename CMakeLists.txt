@@ -1161,6 +1161,59 @@ if(PLATFORM STREQUAL "cli")
     endif()
     add_test(NAME time_replay COMMAND test_time_replay)
 
+    # P1b Phase 4 hermetic audio harness. The direct lane links the real
+    # miniaudio backend with only tiny DataWin/FMOD linkage stubs, while the
+    # blackbox lane spawns the engine binary from this same build. The donor
+    # fixture is external to the engine checkout, so incomplete checkouts get an
+    # explicit CTest skip rather than a misleading runner failure.
+    if(AUDIO_BACKEND STREQUAL "miniaudio")
+        get_filename_component(AUDIO_NULL_DONOR_DIR "${CMAKE_SOURCE_DIR}/../original" REALPATH)
+        add_executable(test_audio_null_device
+            tests/test_audio_null_device.c
+            src/audio/miniaudio/ma_audio_system.c
+            src/log.c
+            src/stb_ds.c
+        )
+        add_dependencies(test_audio_null_device butterscotch)
+        target_include_directories(test_audio_null_device PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/audio/miniaudio
+            ${CMAKE_SOURCE_DIR}/vendor/miniaudio
+            ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+            ${CMAKE_SOURCE_DIR}/vendor/stb/vorbis
+        )
+        target_compile_definitions(test_audio_null_device PRIVATE
+            AUDIO_NULL_ENGINE_BIN="$<TARGET_FILE:butterscotch>"
+            AUDIO_NULL_DONOR_DIR="${AUDIO_NULL_DONOR_DIR}"
+            AUDIO_NULL_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}/audio-null-e2e"
+        )
+        if(TARGET butterscotch_asan_opts)
+            target_link_libraries(test_audio_null_device PRIVATE butterscotch_asan_opts)
+        endif()
+        if(NOT MSVC)
+            target_link_libraries(test_audio_null_device PRIVATE m pthread ${CMAKE_DL_LIBS})
+        endif()
+        set(AUDIO_NULL_FIXTURES_PRESENT TRUE)
+        foreach(AUDIO_NULL_FIXTURE IN ITEMS
+            "${AUDIO_NULL_DONOR_DIR}/data.win"
+            "${AUDIO_NULL_DONOR_DIR}/audiogroup1.dat"
+            "${AUDIO_NULL_DONOR_DIR}/audiogroup2.dat"
+            "${AUDIO_NULL_DONOR_DIR}/voidstranger_data.csv"
+        )
+            if(NOT EXISTS "${AUDIO_NULL_FIXTURE}")
+                set(AUDIO_NULL_FIXTURES_PRESENT FALSE)
+            endif()
+        endforeach()
+        if(AUDIO_NULL_FIXTURES_PRESENT)
+            add_test(NAME audio_null_device COMMAND test_audio_null_device)
+        else()
+            add_test(NAME audio_null_device
+                COMMAND ${CMAKE_COMMAND} -E echo "SKIP: audio_null_device requires the complete pinned donor fixture set")
+            set_tests_properties(audio_null_device PROPERTIES
+                SKIP_REGULAR_EXPRESSION "^SKIP:")
+        endif()
+    endif()
+
     # P1b Phase 2 Task 4 loop-reconciliation blackbox harness. Forks the real
     # engine binary from this same build against the donor game and drives the
     # v2 restore control-plane file protocol from an in-process controller

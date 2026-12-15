@@ -32,6 +32,13 @@
 #define BS_SOUND_FLAG_ASYNC  MA_SOUND_FLAG_ASYNC
 #endif
 
+#define MA_OUTPUT_CHANNELS 2
+#define MA_NULL_DEVICE_SAMPLE_RATE 48000
+// miniaudio treats a zero processing size as caller-shape dependent. Pin the
+// same nominal 10ms quantum requested for realtime devices so null-device
+// mixing is well-defined and repeatable.
+#define MA_NULL_DEVICE_PERIOD_FRAMES 480
+
 #include "ma_audio_system.h"
 #include "fmod/fmod.h"
 #include "data_win.h"
@@ -125,25 +132,33 @@ static void maInit(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem)
     arrput(ma->base.audioGroups, dataWin);
     ma->fileSystem = fileSystem;
 
-    ma_device_config deviceConfig = ma_device_config_init(ma_device_type_playback);
-    deviceConfig.playback.format   = ma_format_f32;
-    deviceConfig.playback.channels = 2;
-    deviceConfig.periods           = 3;
-    deviceConfig.periodSizeInMilliseconds = 10;
-    deviceConfig.dataCallback = ma_engine_data_callback_internal;
-    deviceConfig.pUserData    = &ma->engine;
-    ma_result deviceResult = ma_device_init(NULL, &deviceConfig, &ma->device);
-    if (deviceResult != MA_SUCCESS) {
-        logError("Audio: Failed to initialize playback device (error %d)\n", deviceResult);
-        return;
-    }
     ma_engine_config config = ma_engine_config_init();
-    config.pDevice = &ma->device;
-    
+    if (ma->noDevice) {
+        config.noDevice = MA_TRUE;
+        config.channels = MA_OUTPUT_CHANNELS;
+        config.sampleRate = MA_NULL_DEVICE_SAMPLE_RATE;
+        config.periodSizeInFrames = MA_NULL_DEVICE_PERIOD_FRAMES;
+    } else {
+        ma_device_config deviceConfig = ma_device_config_init(ma_device_type_playback);
+        deviceConfig.playback.format   = ma_format_f32;
+        deviceConfig.playback.channels = MA_OUTPUT_CHANNELS;
+        deviceConfig.periods           = 3;
+        deviceConfig.periodSizeInMilliseconds = 10;
+        deviceConfig.dataCallback = ma_engine_data_callback_internal;
+        deviceConfig.pUserData    = &ma->engine;
+        ma_result deviceResult = ma_device_init(NULL, &deviceConfig, &ma->device);
+        if (deviceResult != MA_SUCCESS) {
+            logError("Audio: Failed to initialize playback device (error %d)\n", deviceResult);
+            return;
+        }
+        config.pDevice = &ma->device;
+    }
+
     ma_result result = ma_engine_init(&config, &ma->engine);
     if (result != MA_SUCCESS) {
         logError("Audio: Failed to initialize miniaudio engine (error %d)\n", result);
-        ma_device_uninit(&ma->device);
+        if (!ma->noDevice)
+            ma_device_uninit(&ma->device);
         return;
     }
 
@@ -157,7 +172,7 @@ static void maInit(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem)
         ma->listenerGains[i] = 1.0f;
     }
 
-    logInfo("Audio: miniaudio engine initialized\n");
+    logInfo("Audio: miniaudio engine initialized%s\n", ma->noDevice ? " (null device)" : "");
 }
 
 static void maDestroy(AudioSystem* audio) {
@@ -196,9 +211,59 @@ static void maDestroy(AudioSystem* audio) {
     }
     arrfree(ma->base.audioGroups);
 
-    ma_device_uninit(&ma->device);
+    if (!ma->noDevice)
+        ma_device_uninit(&ma->device);
     ma_engine_uninit(&ma->engine);
+    free(ma->noDevicePcmBuffer);
     free(ma);
+}
+
+static bool maEnsureNoDevicePcmBuffer(MaAudioSystem* ma, ma_uint64 frames) {
+    if (frames <= ma->noDevicePcmBufferFrames) return true;
+    if ((ma_uint64) frames > (ma_uint64) (MA_SIZE_MAX / (MA_OUTPUT_CHANNELS * sizeof(float)))) {
+        logWarn("Audio: null-device pump request too large (%llu frames)\n", (unsigned long long) frames);
+        return false;
+    }
+    ma->noDevicePcmBuffer = (float*) safeRealloc(
+        ma->noDevicePcmBuffer, (size_t) frames * MA_OUTPUT_CHANNELS * sizeof(float));
+    ma->noDevicePcmBufferFrames = frames;
+    return true;
+}
+
+// Pull exactly the frames that elapsed simulation time represents. With no
+// realtime device there is no other reader, so this synchronous read is what
+// advances decoder cursors, fades, and scheduled-start times. The fractional
+// accumulator keeps long-run sample counts exact for frame times that do not
+// land on a whole PCM-frame boundary.
+static void maPumpNoDevice(MaAudioSystem* ma, float deltaTime) {
+    if (!ma->noDevice || !isfinite(deltaTime) || deltaTime <= 0.0f) return;
+
+    double exactFrames = ma->noDeviceFractionalFrames +
+        (double) deltaTime * (double) MA_NULL_DEVICE_SAMPLE_RATE;
+    if (exactFrames >= (double) MA_UINT64_MAX) {
+        logWarn("Audio: null-device pump overflow; dropping fractional time\n");
+        ma->noDeviceFractionalFrames = 0.0;
+        return;
+    }
+
+    ma_uint64 framesToPump = (ma_uint64) exactFrames;
+    ma->noDeviceFractionalFrames = exactFrames - (double) framesToPump;
+    if (framesToPump == 0) return;
+    if (!maEnsureNoDevicePcmBuffer(ma, framesToPump)) {
+        ma->noDeviceFractionalFrames += (double) framesToPump;
+        return;
+    }
+
+    ma_uint64 framesRead = 0;
+    ma_result result = ma_engine_read_pcm_frames(
+        &ma->engine, ma->noDevicePcmBuffer, framesToPump, &framesRead);
+    if (result != MA_SUCCESS) {
+        logWarn("Audio: null-device pump failed (error %d)\n", result);
+    }
+    ma->noDevicePumpedFrames += framesRead;
+    if (framesRead < framesToPump) {
+        ma->noDeviceFractionalFrames += (double) (framesToPump - framesRead);
+    }
 }
 
 static void maUpdate(AudioSystem* audio, float deltaTime) {
@@ -243,6 +308,8 @@ static void maUpdate(AudioSystem* audio, float deltaTime) {
         ma_sound_start(&inst->maSound);
         inst->pendingStart = false;
     }
+
+    maPumpNoDevice(ma, deltaTime);
 }
 
 // Validate the parts of voice creation that are source/data dependent without
@@ -340,8 +407,13 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
     ma_result result;
 
     if (isStream) {
-        // Stream audio: load from file path stored in stream entry
-        result = ma_sound_init_from_file(&ma->engine, streamPath, BS_SOUND_FLAG_STREAM, &ma->listenerGroups[0], nullptr, &slot->maSound);
+        // Stream audio: load from file path stored in stream entry. Streaming
+        // pages are refilled by resource-manager job threads, so hermetic
+        // noDevice mode deliberately pays the upfront whole-file load cost
+        // instead; all later decode work then stays on the synchronous pump.
+        ma_sound_flags soundFlags = BS_SOUND_FLAG_STREAM;
+        if (ma->noDevice) soundFlags &= ~(MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_ASYNC);
+        result = ma_sound_init_from_file(&ma->engine, streamPath, soundFlags, &ma->listenerGroups[0], nullptr, &slot->maSound);
         if (result != MA_SUCCESS) {
             logWarn("Audio: Failed to load stream file '%s' (error %d)\n", streamPath, result);
             return -1;
@@ -386,7 +458,9 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
                 return -1;
             }
 
-            result = ma_sound_init_from_file(&ma->engine, path, BS_SOUND_FLAG_ASYNC, &ma->listenerGroups[0], nullptr, &slot->maSound);
+            ma_sound_flags soundFlags = BS_SOUND_FLAG_ASYNC;
+            if (ma->noDevice) soundFlags &= ~(MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_ASYNC);
+            result = ma_sound_init_from_file(&ma->engine, path, soundFlags, &ma->listenerGroups[0], nullptr, &slot->maSound);
             if (result != MA_SUCCESS) {
                 logWarn("Audio: Failed to load file for '%s' at '%s' (error %d)\n", sound->name, path, result);
                 free(path);
@@ -608,12 +682,16 @@ static void maResumeAll(AudioSystem* audio) {
 
 static void maSuspend(AudioSystem* audio) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
-    ma_device_stop(ma_engine_get_device(&ma->engine));
+    if (ma->noDevice) return;
+    ma_device* device = ma_engine_get_device(&ma->engine);
+    if (device != nullptr) ma_device_stop(device);
 }
 
 static void maResume(AudioSystem* audio) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
-    ma_device_start(ma_engine_get_device(&ma->engine));
+    if (ma->noDevice) return;
+    ma_device* device = ma_engine_get_device(&ma->engine);
+    if (device != nullptr) ma_device_start(device);
 }
 
 static void maSetSoundGain(AudioSystem* audio, int32_t soundOrInstance, float gain, uint32_t timeMs) {
@@ -1155,9 +1233,10 @@ static AudioSystemVtable maAudioSystemVtable;
 
 // ===[ Lifecycle ]===
 
-MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
+static MaAudioSystem* MaAudioSystem_createWithMode(DataWin* dataWin, bool noDevice) {
     MaAudioSystem* ma = (MaAudioSystem *)safeCalloc(1, sizeof(MaAudioSystem));
     ma->base.dw = dataWin;
+    ma->noDevice = noDevice;
     maAudioSystemVtable.init = maInit;
     maAudioSystemVtable.destroy = maDestroy;
     maAudioSystemVtable.update = maUpdate;
@@ -1196,4 +1275,12 @@ MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     maAudioSystemVtable.playSoundWithInstanceId = maPlaySoundWithInstanceId;
     ma->base.vtable = &maAudioSystemVtable;
     return ma;
+}
+
+MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
+    return MaAudioSystem_createWithMode(dataWin, false);
+}
+
+MaAudioSystem* MaAudioSystem_createNoDevice(DataWin* dataWin) {
+    return MaAudioSystem_createWithMode(dataWin, true);
 }

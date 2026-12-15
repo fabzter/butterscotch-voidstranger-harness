@@ -104,6 +104,8 @@ static void printUsage(const char *argv0) {
 #endif
 #ifndef USE_GLFW2
       "    --headless                             - Launch without a window\n"
+      "    --headless-audio-null                  - Launch headless with "
+      "deterministic null-device audio\n"
 #endif
       "    --print-rooms                          - Print all rooms in the "
       "game and exit\n"
@@ -245,6 +247,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"screenshot-surfaces-at-frame", required_argument, nullptr, 'V'},
 #endif
       {"headless", no_argument, nullptr, 'h'},
+      {"headless-audio-null", no_argument, nullptr, 1040},
       {"print-rooms", no_argument, nullptr, 'r'},
       {"print-objects", no_argument, nullptr, 'b'},
       {"print-shaders", no_argument, nullptr, 998},
@@ -425,6 +428,10 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
 #endif
     case 'h':
       args->headless = true;
+      break;
+    case 1040:
+      args->headless = true;
+      args->headlessAudioNull = true;
       break;
     case 'r':
       args->printRooms = true;
