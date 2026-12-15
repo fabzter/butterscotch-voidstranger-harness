@@ -4637,11 +4637,7 @@ void Runner_step(Runner* runner) {
     Runner_sweepDeadStructs(runner);
 
     // Measure fps builtin
-    if (nowNanos() - runner->fpsWindowStartNanos >= (uint64_t)1000000000) {
-        runner->fps = (double)(runner->frameCount - runner->fpsWindowStartFrame);
-        runner->fpsWindowStartFrame = runner->frameCount;
-        runner->fpsWindowStartNanos = nowNanos();
-    }
+    Runner_updateFpsWindow(runner, nowNanos());
 
     runner->frameCount++;
 }

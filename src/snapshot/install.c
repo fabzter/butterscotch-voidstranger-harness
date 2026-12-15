@@ -1,6 +1,7 @@
 #include "snapshot/install.h"
 
 #include "data_win.h"
+#include "gettime.h"
 #include "ini.h"
 #include "instance.h"
 #include "runner.h"
@@ -2483,6 +2484,17 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
       return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
     }
   }
+
+  // fps and fpsReal are serialized display measurements, but their sampling
+  // windows are host-clock state.  Rewinding across a one-second rollover can
+  // otherwise leave the start frame ahead of the restored frameCount and make
+  // the first post-restore fps calculation negative.
+  {
+    uint64_t commitNowNanos = nowNanos();
+    runner->fpsWindowStartFrame = runner->frameCount;
+    runner->fpsWindowStartNanos = commitNowNanos;
+    runner->fpsRealFrameStartNanos = commitNowNanos;
+  }
   PreparedSemanticSnapshot_free(prepared);
   return install_result(INSTALL_RESULT_OK, "");
 }
@@ -2494,4 +2506,7 @@ void SemanticInstall_rebaseVirtualTimeRelease(Runner *runner,
     return;
   runner->virtualTimeReleaseRealtimeNanos = realtimeAnchorNanos;
   runner->virtualTimeReleaseMonotonicNanos = monotonicAnchorNanos;
+  runner->fpsWindowStartFrame = runner->frameCount;
+  runner->fpsWindowStartNanos = monotonicAnchorNanos;
+  runner->fpsRealFrameStartNanos = monotonicAnchorNanos;
 }

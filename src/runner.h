@@ -964,6 +964,17 @@ struct Runner {
 const char* Runner_getEventName(int32_t eventType, int32_t eventSubtype);
 void Runner_reset(Runner* runner);
 Runner* Runner_create(DataWin* dataWin, VMContext* vm, Renderer* renderer, FileSystem* fileSystem, AudioSystem* audioSystem, uint32_t randomSeed);
+// Advances the capped fps measurement window when one second of monotonic
+// host time has elapsed.  The window anchors are deliberately host state,
+// so semantic install rebases them rather than serializing them.
+static inline void Runner_updateFpsWindow(Runner* runner, uint64_t now) {
+    if (now - runner->fpsWindowStartNanos >= (uint64_t)1000000000) {
+        runner->fps = (double)(runner->frameCount - runner->fpsWindowStartFrame);
+        runner->fpsWindowStartFrame = runner->frameCount;
+        runner->fpsWindowStartNanos = now;
+    }
+}
+
 void Runner_setGameArgs(Runner* runner, char** argv, int32_t argc);
 const char* Runner_getProgramDirectory(Runner* runner);
 void Runner_setPaused(Runner* runner, bool paused);

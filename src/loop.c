@@ -382,14 +382,68 @@ static void writeFramebufferAsPng(GLuint fbo, int width, int height, const char*
     logInfo("%s: %s (%dx%d)\n", logPrefix, filename, width, height);
 }
 
-static void captureScreenshot(GLuint fbo, const char* filenamePattern, int frameNumber, int width, int height, bool flipY) {
+// Scan a printf-style filename pattern for supported integer conversions.
+// Returns -1 for malformed/unsafe conversions and otherwise the number of
+// %d/%i conversions. Width forms such as %03d remain supported; '*' and
+// length modifiers are rejected because their argument arity/types do not
+// match the generation/frame pair supplied here.
+static int32_t saveStateScanIntConversions(const char* pattern) {
+    if (pattern == nullptr) return -1;
+    int32_t conversions = 0;
+    for (const char* cursor = pattern; *cursor != '\0'; cursor++) {
+        if (*cursor != '%') continue;
+        cursor++;
+        if (*cursor == '\0') return -1;
+        if (*cursor == '%') continue;
+        while (*cursor == '-' || *cursor == '+' || *cursor == '0' ||
+               *cursor == ' ' || *cursor == '#') {
+            cursor++;
+        }
+        if (*cursor == '*') return -1;
+        while (*cursor >= '0' && *cursor <= '9')
+            cursor++;
+        if (*cursor == '.') {
+            cursor++;
+            if (*cursor == '*') return -1;
+            while (*cursor >= '0' && *cursor <= '9')
+                cursor++;
+        }
+        if (*cursor == 'h' || *cursor == 'l' || *cursor == 'j' ||
+            *cursor == 'z' || *cursor == 't' || *cursor == 'L') {
+            return -1;
+        }
+        if (*cursor != 'd' && *cursor != 'i') return -1;
+        conversions++;
+    }
+    return conversions;
+}
+
+static void captureScreenshot(GLuint fbo, const char* filenamePattern, int generation, int frameNumber, int width, int height, bool flipY) {
     if (filenamePattern == nullptr) {
         logWarn("Screenshot capture requested without a filename pattern\n");
         return;
     }
 
+    int32_t conversions = saveStateScanIntConversions(filenamePattern);
+    if (conversions < 0 || conversions > 2) {
+        logWarn("Screenshot filename pattern '%s' has unsupported conversions\n", filenamePattern);
+        return;
+    }
+
     char filename[512];
-    snprintf(filename, sizeof(filename), filenamePattern, frameNumber);
+    int written;
+    if (conversions == 2) {
+        written = snprintf(filename, sizeof(filename), filenamePattern, generation, frameNumber);
+    } else if (conversions == 1) {
+        written = snprintf(filename, sizeof(filename), filenamePattern, frameNumber);
+    } else {
+        written = snprintf(filename, sizeof(filename), filenamePattern);
+    }
+    if (written < 0 || (size_t)written >= sizeof(filename)) {
+        logWarn("Screenshot filename pattern '%s' expanded beyond %zu bytes\n",
+            filenamePattern, sizeof(filename));
+        return;
+    }
     writeFramebufferAsPng(fbo, width, height, filename, "Screenshot saved", true, flipY);
 }
 
@@ -1033,20 +1087,10 @@ static char* saveStateJsonStringFieldCopy(JsonValue* root, const char* key) {
     return safeStrdup(JsonReader_getString(value));
 }
 
-// Count integer (%d/%i) conversions in a printf-style file pattern, ignoring %% escapes.
+// Count integer (%d/%i) conversions in a validated printf-style file pattern.
 static int32_t saveStateCountIntConversions(const char* pattern) {
-    int32_t conversions = 0;
-    if (pattern == nullptr) return 0;
-    for (const char* cursor = pattern; *cursor != '\0'; cursor++) {
-        if (*cursor == '%') {
-            if (cursor[1] == '%') {
-                cursor++;
-            } else if (cursor[1] == 'd' || cursor[1] == 'i') {
-                conversions++;
-            }
-        }
-    }
-    return conversions;
+    int32_t conversions = saveStateScanIntConversions(pattern);
+    return conversions < 0 ? 0 : conversions;
 }
 
 // Generation-aware dump-json artifact emission. A file pattern with two
@@ -3868,7 +3912,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             bool shouldScreenshot = hmget(args.screenshotFrames, runner->frameCount);
 
             if (shouldScreenshot || RunnerKeyboard_checkPressed(runner->keyboard, VK_F5)) {
-                captureScreenshot(0, args.screenshotPattern, runner->frameCount, fbWidth, fbHeight, true);
+                captureScreenshot(0, args.screenshotPattern, saveStateGeneration, runner->frameCount, fbWidth, fbHeight, true);
                 glBindFramebuffer(GL_FRAMEBUFFER, *hostFramebuffer);
             }
 

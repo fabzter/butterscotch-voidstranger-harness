@@ -44,6 +44,50 @@ static bool validGenerationFramePattern(const char *pattern) {
   return conversions == 2;
 }
 
+static int scanScreenshotIntConversions(const char *pattern) {
+  if (pattern == nullptr)
+    return -1;
+  int conversions = 0;
+  for (const char *cursor = pattern; *cursor != '\0'; cursor++) {
+    if (*cursor != '%')
+      continue;
+    cursor++;
+    if (*cursor == '\0')
+      return -1;
+    if (*cursor == '%')
+      continue;
+    while (*cursor == '-' || *cursor == '+' || *cursor == '0' || *cursor == ' ' ||
+           *cursor == '#') {
+      cursor++;
+    }
+    if (*cursor == '*')
+      return -1;
+    while (*cursor >= '0' && *cursor <= '9')
+      cursor++;
+    if (*cursor == '.') {
+      cursor++;
+      if (*cursor == '*')
+        return -1;
+      while (*cursor >= '0' && *cursor <= '9')
+        cursor++;
+    }
+    if (*cursor == 'h' || *cursor == 'l' || *cursor == 'j' || *cursor == 'z' ||
+        *cursor == 't' || *cursor == 'L')
+      return -1;
+    if (*cursor != 'd' && *cursor != 'i')
+      return -1;
+    conversions++;
+  }
+  return conversions;
+}
+
+static bool validScreenshotPattern(const char *pattern) {
+  if (pattern == nullptr || pattern[0] == '\0')
+    return false;
+  int conversions = scanScreenshotIntConversions(pattern);
+  return conversions >= 0 && conversions <= 2;
+}
+
 static void printUsage(const char *argv0) {
   logInfo(
       "Usage: %s <path to data.win or game.unx>\n"
@@ -1289,6 +1333,12 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
     exit(1);
   }
 #ifdef ENABLE_SCREENSHOTS
+  if (args->screenshotPattern != nullptr &&
+      !validScreenshotPattern(args->screenshotPattern)) {
+    logError("--screenshot must contain zero, one, or two supported %%d/%%i "
+             "conversions; two conversions mean generation,frame\n");
+    exit(1);
+  }
   if (hmlen(args->screenshotFrames) > 0 && args->screenshotPattern == nullptr) {
     logError("--screenshot-at-frame requires --screenshot to be set\n");
     exit(1);

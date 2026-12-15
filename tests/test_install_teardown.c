@@ -5,6 +5,7 @@
 #include "snapshot/teardown.h"
 
 #include "data_win.h"
+#include "gettime.h"
 #include "gml_array.h"
 #include "gml_method.h"
 #include "ini.h"
@@ -1626,12 +1627,37 @@ static bool semantic_lifecycle_once(InstallFixture *f,
   // Ordered handshake: prepare every fallible object/cache first, tear down
   // the previous live semantic world second, then commit must be a pure
   // ownership transfer with zero allocation attempts.
+  // Simulate the dirty continuation's measurement window: its start frame is
+  // ahead of the restored boundary and its clock is already past rollover.
+  // Commit must rebase the window to the restored frame instead of letting the
+  // next fps calculation subtract a future start frame.
+  f->runner.fpsWindowStartFrame = f->runner.frameCount + 900;
+  f->runner.fpsWindowStartNanos = 1;
+  f->runner.fpsRealFrameStartNanos = 1;
   Runner_teardownSemanticWorld(&f->runner, nullptr);
   spike_counted_phase_reset();
+  uint64_t commitClockStart = nowNanos();
   InstallResult result =
       Runner_commitSemanticInstall(&f->runner, prepared, &plan);
+  uint64_t commitClockEnd = nowNanos();
   CHECK(result.code == INSTALL_RESULT_OK, "commit failed (%d): %s", result.code,
         result.message);
+  CHECK(f->runner.fpsWindowStartFrame == f->runner.frameCount,
+        "fps window start frame %lld != restored frame %lld",
+        (long long)f->runner.fpsWindowStartFrame,
+        (long long)f->runner.frameCount);
+  CHECK(f->runner.fpsWindowStartNanos >= commitClockStart &&
+            f->runner.fpsWindowStartNanos <= commitClockEnd,
+        "fps window start clock %llu outside commit interval [%llu, %llu]",
+        (unsigned long long)f->runner.fpsWindowStartNanos,
+        (unsigned long long)commitClockStart,
+        (unsigned long long)commitClockEnd);
+  CHECK(f->runner.fpsRealFrameStartNanos >= commitClockStart &&
+            f->runner.fpsRealFrameStartNanos <= commitClockEnd,
+        "fps_real frame start clock %llu outside commit interval [%llu, %llu]",
+        (unsigned long long)f->runner.fpsRealFrameStartNanos,
+        (unsigned long long)commitClockStart,
+        (unsigned long long)commitClockEnd);
   CHECK(spike_counted_phase_allocation_calls() == 0,
         "commit allocation calls %llu != 0",
         (unsigned long long)spike_counted_phase_allocation_calls());
@@ -1717,6 +1743,36 @@ int main(void) {
              (long long)fixture.runner.frameCount);
   CHECK_MAIN(fixture.runner.pendingRoom == -1, "installed pendingRoom %d != -1",
              fixture.runner.pendingRoom);
+
+  // The controller passes handback anchors after commit in both in-process
+  // and cold-start flows. Those anchors, not the capture-time clocks, own the
+  // first post-restore fps measurement windows.
+  SemanticInstall_rebaseVirtualTimeRelease(&fixture.runner, 123456789, 987654321);
+  CHECK_MAIN(fixture.runner.virtualTimeReleaseRealtimeNanos == 123456789,
+             "release realtime anchor %llu != 123456789",
+             (unsigned long long)fixture.runner.virtualTimeReleaseRealtimeNanos);
+  CHECK_MAIN(fixture.runner.virtualTimeReleaseMonotonicNanos == 987654321,
+             "release monotonic anchor %llu != 987654321",
+             (unsigned long long)fixture.runner.virtualTimeReleaseMonotonicNanos);
+  CHECK_MAIN(fixture.runner.fpsWindowStartFrame == fixture.runner.frameCount,
+             "release fps window start frame %lld != restored frame %lld",
+             (long long)fixture.runner.fpsWindowStartFrame,
+             (long long)fixture.runner.frameCount);
+  CHECK_MAIN(fixture.runner.fpsWindowStartNanos == 987654321,
+             "release fps window clock %llu != 987654321",
+             (unsigned long long)fixture.runner.fpsWindowStartNanos);
+  CHECK_MAIN(fixture.runner.fpsRealFrameStartNanos == 987654321,
+             "release fps_real frame clock %llu != 987654321",
+             (unsigned long long)fixture.runner.fpsRealFrameStartNanos);
+
+  Runner_updateFpsWindow(&fixture.runner, 987654321 + 1000000000);
+  CHECK_MAIN(isfinite(fixture.runner.fps),
+             "post-restore rollover fps %f is not finite", fixture.runner.fps);
+  CHECK_MAIN(fixture.runner.fps >= 0.0,
+             "post-restore rollover fps %f is negative", fixture.runner.fps);
+  CHECK_MAIN(fixture.runner.fps == 0.0,
+             "post-restore rollover fps %f != zero-frame rebase window",
+             fixture.runner.fps);
 
   SemanticTeardownResult teardown = {0};
   Runner_teardownSemanticWorld(&fixture.runner, &teardown);
