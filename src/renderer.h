@@ -353,8 +353,11 @@ static inline void Renderer_beginShaderTraceFrame(Renderer* renderer) {
 }
 
 static inline void Renderer_gpuSetShaderTraced(Renderer* renderer, int32_t shaderIndex) {
-    Renderer_noteShaderActivity(renderer, shaderIndex);
     renderer->vtable->gpuSetShader(renderer, shaderIndex);
+    // Record only the resulting backend state. Unsupported backends may ignore
+    // the request entirely, and a backend that rewrites the bind is the authority
+    // on which shader, if any, is actually active.
+    Renderer_noteShaderActivity(renderer, renderer->currentShader);
 }
 
 static inline void Renderer_gpuResetShaderTraced(Renderer* renderer) {
