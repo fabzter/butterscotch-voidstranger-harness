@@ -288,6 +288,10 @@ static bool prepareSourceScene(AudioRestoreFixture *fixture, bool enginePaused,
   audio->vtable->setSoundGain(audio, voiceA, 0.25f, 2000);
   audio->vtable->update(audio, 1.0f / 60.0f);
   audio->vtable->setSoundPitch(audio, voiceB, 0.75f);
+  // A GML-paused voice still owns its exact linear-fade tuple. Pausing must
+  // not canonicalize that state away: semantic restore is voice-exact, not
+  // merely audible-state-exact.
+  audio->vtable->setSoundGain(audio, voiceB, 0.30f, 1000);
   audio->vtable->pauseSound(audio, voiceB);
   audio->vtable->setSoundGain(audio, voiceC, 0.40f, 0);
   audio->vtable->setListenerPosition(audio, 1.0f, 2.0f, 3.0f);

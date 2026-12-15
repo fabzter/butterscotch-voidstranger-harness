@@ -17,6 +17,10 @@ static bool audi_capabilities_complete(const AudioSystem *audio) {
   return audio != NULL && audio->vtable != NULL &&
          audio->vtable->suspend != NULL && audio->vtable->resume != NULL &&
          audio->vtable->stopAll != NULL &&
+         audio->vtable->stopSound != NULL &&
+         audio->vtable->getTrackPositions != NULL &&
+         audio->vtable->groupLoad != NULL &&
+         audio->vtable->groupIsLoaded != NULL &&
          audio->vtable->playSoundWithInstanceId != NULL &&
          audio->vtable->setTrackPosition != NULL &&
          audio->vtable->setSoundPitch != NULL &&
@@ -192,12 +196,10 @@ bool capture_audio(Runner *runner, void *context, uint8_t **outBytes,
     voice->looping = position->looping ? 1u : 0u;
     voice->gain = position->gain;
     voice->pitch = position->pitch;
-    if (voice->playing) {
-      voice->fadeStartGain = position->fadeStartGain;
-      voice->fadeTargetGain = position->fadeTargetGain;
-      voice->fadeTimeRemainingSeconds = position->fadeTimeRemainingSeconds;
-      voice->fadeTotalTimeSeconds = position->fadeTotalTimeSeconds;
-    }
+    voice->fadeStartGain = position->fadeStartGain;
+    voice->fadeTargetGain = position->fadeTargetGain;
+    voice->fadeTimeRemainingSeconds = position->fadeTimeRemainingSeconds;
+    voice->fadeTotalTimeSeconds = position->fadeTotalTimeSeconds;
     const char *why = NULL;
     if (!audi_validate_donor_voice(donor, voice, &why)) {
       audi_free(audi);
@@ -298,6 +300,11 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
   // before replacing its semantic population; voices absent from AUDI must not
   // survive a restore.
   audio->vtable->suspend(audio);
+  AudioTrackPosition physical[VSSNAP_AUDI_MAX_VOICES];
+  int32_t physicalCount = audio->vtable->getTrackPositions(
+      audio, physical, VSSNAP_AUDI_MAX_VOICES);
+  for (int32_t i = 0; i < physicalCount && i < (int32_t)VSSNAP_AUDI_MAX_VOICES; i++)
+    audio->vtable->stopSound(audio, physical[i].instanceId);
   audio->vtable->stopAll(audio);
 
   for (uint32_t group = 1; group < audi->groupCount && group < 64; group++) {

@@ -1108,7 +1108,8 @@ static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
 static bool maGroupIsLoaded(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED int32_t groupIndex) {
     if (groupIndex == 0) return true;
     MaAudioSystem* ma = (MaAudioSystem*)audio;
-    return groupIndex < (int32_t)arrlen(ma->audioGroupLoadAttempted) && ma->audioGroupLoadAttempted[groupIndex];
+    return groupIndex >= 0 && groupIndex < (int32_t)arrlen(ma->audioGroupLoadAttempted) &&
+        ma->audioGroupLoadAttempted[groupIndex];
 }
 
 static void maStopGroup(AudioSystem* audio, int32_t groupIndex) {
