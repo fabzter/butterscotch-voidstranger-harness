@@ -441,6 +441,59 @@ static void set_json_error(char* buffer, size_t capacity, const char* format, ..
     buffer[capacity - 1] = '\0';
 }
 
+static void write_audi(JsonOut* json, const VssnapAudi* audi) {
+    bool first = true;
+    jo_char(json, '{');
+    JFIELD_U32(json, &first, "voice_count", audi->voiceCount);
+    JFIELD_U32(json, &first, "group_count", audi->groupCount);
+    JFIELD_U64(json, &first, "loaded_audio_group_mask", audi->loadedAudioGroupMask);
+    JFIELD_I32(json, &first, "next_instance_counter", audi->nextInstanceCounter);
+    JFIELD_I32(json, &first, "last_music_instance", audi->lastMusicInstance);
+    JFIELD_F32(json, &first, "listener_x", audi->listenerX);
+    JFIELD_F32(json, &first, "listener_y", audi->listenerY);
+    JFIELD_F32(json, &first, "listener_z", audi->listenerZ);
+    jo_key(json, &first, "listener_gains");
+    write_f32_array(json, audi->listenerGains, VSSNAP_AUDI_LISTENER_COUNT);
+    JFIELD_F32(json, &first, "requested_master_gain", audi->requestedMasterGain);
+    jo_key(json, &first, "voices");
+    jo_char(json, '[');
+    for (uint32_t i = 0; i < audi->voiceCount; i++) {
+        if (i != 0) jo_char(json, ',');
+        const VssnapAudiVoice* voice = &audi->voices[i];
+        bool voiceFirst = true;
+        jo_char(json, '{');
+        JFIELD_I32(json, &voiceFirst, "instance_id", voice->instanceId);
+        JFIELD_I32(json, &voiceFirst, "sound_index", voice->soundIndex);
+        JFIELD_F32(json, &voiceFirst, "position_seconds", voice->positionSeconds);
+        JFIELD_BOOL(json, &voiceFirst, "playing", voice->playing);
+        JFIELD_BOOL(json, &voiceFirst, "looping", voice->looping);
+        JFIELD_F32(json, &voiceFirst, "gain", voice->gain);
+        JFIELD_F32(json, &voiceFirst, "pitch", voice->pitch);
+        JFIELD_F32(json, &voiceFirst, "fade_start_gain", voice->fadeStartGain);
+        JFIELD_F32(json, &voiceFirst, "fade_target_gain", voice->fadeTargetGain);
+        JFIELD_F32(json, &voiceFirst, "fade_time_remaining_seconds", voice->fadeTimeRemainingSeconds);
+        JFIELD_F32(json, &voiceFirst, "fade_total_time_seconds", voice->fadeTotalTimeSeconds);
+        jo_char(json, '}');
+    }
+    jo_char(json, ']');
+    jo_key(json, &first, "group_gains");
+    jo_char(json, '[');
+    for (uint32_t i = 0; i < audi->groupCount; i++) {
+        if (i != 0) jo_char(json, ',');
+        const VssnapAudiGroupGain* gain = &audi->groupGains[i];
+        bool gainFirst = true;
+        jo_char(json, '{');
+        JFIELD_F32(json, &gainFirst, "current", gain->current);
+        JFIELD_F32(json, &gainFirst, "start", gain->start);
+        JFIELD_F32(json, &gainFirst, "target", gain->target);
+        JFIELD_F32(json, &gainFirst, "time_remaining", gain->timeRemaining);
+        JFIELD_F32(json, &gainFirst, "total_time", gain->totalTime);
+        jo_char(json, '}');
+    }
+    jo_char(json, ']');
+    jo_char(json, '}');
+}
+
 static bool write_decoded_chunk(JsonOut* json, const char fourcc[4], const uint8_t* bytes, size_t len,
                                 char* decodeError, size_t decodeErrorSize) {
     decodeError[0] = '\0';
@@ -547,6 +600,18 @@ static bool write_decoded_chunk(JsonOut* json, const char fourcc[4], const uint8
         vssnap_surf_free(surf);
         return true;
     }
+    if (memcmp(fourcc, "AUDI", 4) == 0) {
+        VssnapAudi* audi = NULL;
+        const char* reason = NULL;
+        if (!vssnap_audi_decode_wire_ex(bytes, len, &audi, &reason)) {
+            set_json_error(decodeError, decodeErrorSize, "AUDI wire decode failed%s%s",
+                           reason != NULL ? ": " : "", reason != NULL ? reason : "");
+            return false;
+        }
+        write_audi(json, audi);
+        vssnap_audi_free(audi);
+        return true;
+    }
     if (memcmp(fourcc, "RNDR", 4) == 0) {
         VssnapRndr* rndr = NULL;
         const char* reason = NULL;
@@ -609,6 +674,7 @@ static bool probe_decoded_chunk(const char fourcc[4], const uint8_t* bytes, size
     VSSNAP_JSON_PROBE_ALLOC("ROOM", VssnapRoom, vssnap_room_decode_wire, vssnap_room_free)
     VSSNAP_JSON_PROBE_ALLOC("VSPC", VssnapVspc, vssnap_vspc_decode_wire, vssnap_vspc_free)
     VSSNAP_JSON_PROBE_ALLOC("SURF", VssnapSurf, vssnap_surf_decode_wire, vssnap_surf_free)
+    VSSNAP_JSON_PROBE_ALLOC("AUDI", VssnapAudi, vssnap_audi_decode_wire, vssnap_audi_free)
     VSSNAP_JSON_PROBE_ALLOC("RNDR", VssnapRndr, vssnap_rndr_decode_wire, vssnap_rndr_free)
     VSSNAP_JSON_PROBE_ALLOC("DIGS", VssnapDigs, vssnap_digs_decode_wire, vssnap_digs_free)
 
