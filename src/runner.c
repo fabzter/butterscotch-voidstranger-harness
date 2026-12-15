@@ -2433,7 +2433,9 @@ void Runner_setPaused(Runner* runner, bool paused) {
     runner->paused = paused;
 
     if (runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr) {
-        if (paused) {
+        if (runner->audioSystem->vtable->setEnginePaused != nullptr) {
+            runner->audioSystem->vtable->setEnginePaused(runner->audioSystem, paused);
+        } else if (paused) {
             runner->audioSystem->vtable->pauseAll(runner->audioSystem);
         } else {
             runner->audioSystem->vtable->resumeAll(runner->audioSystem);

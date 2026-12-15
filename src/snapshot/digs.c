@@ -182,6 +182,17 @@ static bool digs_hash_renderer(const VssnapRndr *rndr, uint8_t out[32]) {
   return ok;
 }
 
+static bool digs_hash_audio(const VssnapAudi *audi, uint8_t out[32]) {
+  if (audi == NULL)
+    return false;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  bool ok = vssnap_audi_encode_wire(audi, &writer) &&
+            digs_finish_hash("VSSNAP1-DIGS-AUDIO-v1", &writer, out);
+  vssnap_wire_writer_free(&writer);
+  return ok;
+}
+
 static bool digs_compute_channel(const VssnapDigsSource *source,
                                  VssnapDigsChannel channel, uint8_t out[32]) {
   switch (channel) {
@@ -243,10 +254,10 @@ static bool digs_compute_channel(const VssnapDigsSource *source,
     return digs_hash_vspc(source->vspc, out);
   case VSSNAP_DIGS_CHANNEL_SURFACE_FUTURE:
     return digs_hash_surface(source->surf, out);
+  case VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE:
+    return digs_hash_audio(source->audi, out);
   case VSSNAP_DIGS_CHANNEL_RENDERER_FUTURE:
     return digs_hash_renderer(source->rndr, out);
-  case VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE:
-    return false;
   }
   return false;
 }
@@ -292,6 +303,15 @@ bool vssnap_digs_compute(const VssnapDigsSource *source, VssnapDigs *outDigs) {
     }
     outDigs->presentMask |= UINT32_C(1) << VSSNAP_DIGS_CHANNEL_RENDERER_FUTURE;
   }
+  if ((source->semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE) != 0) {
+    if (source->audi == NULL ||
+        !digs_compute_channel(source, VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE,
+                              outDigs->digests[VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE])) {
+      return false;
+    }
+    outDigs->presentMask |= UINT32_C(1) << VSSNAP_DIGS_CHANNEL_AUDIO_FUTURE;
+  }
+
   return true;
 }
 

@@ -99,6 +99,7 @@ void SemanticSnapshot_free(SemanticSnapshot *snapshot) {
   free(snapshot->vspcBytes);
   free(snapshot->digsBytes);
   free(snapshot->surfBytes);
+  free(snapshot->audiBytes);
   free(snapshot->rndrBytes);
   vssnap_grph_free(snapshot->grph);
   vssnap_inst_free(snapshot->inst);
@@ -110,6 +111,7 @@ void SemanticSnapshot_free(SemanticSnapshot *snapshot) {
   vssnap_vspc_free(snapshot->vspc);
   vssnap_digs_free(snapshot->digs);
   vssnap_surf_free(snapshot->surf);
+  vssnap_audi_free(snapshot->audi);
   vssnap_rndr_free(snapshot->rndr);
   free(snapshot);
 }
@@ -154,6 +156,15 @@ static bool decode_semantic_payloads(SemanticSnapshot *snapshot,
       return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
                            "SURF payload failed strict wire decode: %s",
                            surfReason != nullptr ? surfReason : "unknown");
+    }
+  }
+  if (snapshot->audiBytes != nullptr || snapshot->audiLen != 0) {
+    const char *audiReason = nullptr;
+    if (!vssnap_audi_decode_wire_ex(snapshot->audiBytes, snapshot->audiLen,
+                                    &snapshot->audi, &audiReason)) {
+      return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                           "AUDI payload failed strict wire decode: %s",
+                           audiReason != nullptr ? audiReason : "unknown");
     }
   }
   if (snapshot->rndrBytes != nullptr || snapshot->rndrLen != 0) {
@@ -526,6 +537,10 @@ static bool validate_canonical_reencode(const SemanticSnapshot *snapshot,
     SEMANTIC_REENCODE("SURF", snapshot->surfBytes, snapshot->surfLen,
                       snapshot->surf, vssnap_surf_encode_wire);
   }
+  if (snapshot->audi != nullptr) {
+    SEMANTIC_REENCODE("AUDI", snapshot->audiBytes, snapshot->audiLen,
+                      snapshot->audi, vssnap_audi_encode_wire);
+  }
   if (snapshot->rndr != nullptr) {
     SEMANTIC_REENCODE("RNDR", snapshot->rndrBytes, snapshot->rndrLen,
                       snapshot->rndr, vssnap_rndr_encode_wire);
@@ -603,6 +618,25 @@ static bool validate_semantic_snapshot(const SemanticSnapshot *snapshot,
                          "RNDR byte/object coherence violation: canonical "
                          "bytes and decoded object must both be present");
   }
+  const bool audiBit = (snapshot->meta.semanticFeatureFlags &
+                        VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE) != 0;
+  const bool hasAudi = snapshot->audiBytes != nullptr ||
+                       snapshot->audiLen != 0 || snapshot->audi != nullptr;
+  if (audiBit != hasAudi) {
+    return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "semanticFeatureFlags bit3/AUDI coherence violation in "
+                         "the optional SURF/RNDR/AUDI media table: bit %s but "
+                         "AUDI is %s, so the snapshot is neither a legacy "
+                         "SURF/RNDR-only layout nor a bit3-authorized AUDI layout",
+                         audiBit ? "set" : "clear",
+                         hasAudi ? "present" : "absent");
+  }
+  if (hasAudi && (snapshot->audiBytes == nullptr || snapshot->audiLen == 0 ||
+                  snapshot->audi == nullptr)) {
+    return semantic_fail(error, CAPTURE_INSTANCES_ERROR_WIRE,
+                         "AUDI byte/object coherence violation: canonical "
+                         "bytes and decoded object must both be present");
+  }
   if (!validate_shape("INST", vssnap_inst_validate_wire_shape(snapshot->inst),
                       error) ||
       !validate_shape("DSCR", vssnap_dscr_validate_wire_shape(snapshot->dscr),
@@ -622,6 +656,10 @@ static bool validate_semantic_snapshot(const SemanticSnapshot *snapshot,
     return false;
   if (snapshot->surf != nullptr &&
       !validate_shape("SURF", vssnap_surf_validate_wire_shape(snapshot->surf),
+                      error))
+    return false;
+  if (snapshot->audi != nullptr &&
+      !validate_shape("AUDI", vssnap_audi_validate_wire_shape(snapshot->audi),
                       error))
     return false;
   if (snapshot->rndr != nullptr &&
@@ -740,10 +778,15 @@ SemanticSnapshot *Runner_captureSemantic(Runner *runner,
                   renderCallbackPresent ? "non-null" : "null");
     return nullptr;
   }
-  if (request->audioCallback != nullptr) {
-    semantic_fail(
-        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
-        "Phase 2 semantic capture does not support audio backend callbacks");
+  const bool audioFeatureBit =
+      (request->semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE) != 0;
+  const bool audioCallbackPresent = request->audioCallback != nullptr;
+  if (audioFeatureBit != audioCallbackPresent) {
+    semantic_fail(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+                  "audio feature-bit coherence violation: "
+                  "semanticFeatureFlags bit3 is %s but audioCallback is %s",
+                  audioFeatureBit ? "set" : "clear",
+                  audioCallbackPresent ? "non-null" : "null");
     return nullptr;
   }
   if (!runner->dataWin->hasSha256) {
@@ -895,6 +938,34 @@ SemanticSnapshot *Runner_captureSemantic(Runner *runner,
       snapshot->rndrLen = rndrLen;
     }
   }
+  if (ok && audioFeatureBit) {
+    memset(&inner, 0, sizeof(inner));
+    uint8_t *audiBytes = nullptr;
+    size_t audiLen = 0;
+    bool callbackOk = request->audioCallback(
+        runner, request->audioCallbackContext, &audiBytes, &audiLen, &inner);
+    if (!callbackOk) {
+      CaptureInstancesErrorCode code =
+          inner.code != CAPTURE_INSTANCES_ERROR_NONE
+              ? inner.code
+              : CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE;
+      if (inner.message[0] != '\0') {
+        semantic_fail(error, code, "AUDI capture failed: %s", inner.message);
+      } else {
+        semantic_fail(error, code,
+                      "AUDI audio callback failed without a named diagnostic");
+      }
+      ok = false;
+    } else if (audiBytes == nullptr || audiLen == 0) {
+      free(audiBytes);
+      semantic_fail(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                    "AUDI audio callback returned success without emitted bytes");
+      ok = false;
+    } else {
+      snapshot->audiBytes = audiBytes;
+      snapshot->audiLen = audiLen;
+    }
+  }
   if (ok && !GraphEncoder_buildGRPH(encoder, &snapshot->grphBytes,
                                     &snapshot->grphLen)) {
     semantic_fail(error, CAPTURE_INSTANCES_ERROR_GRAPH, "GRPH build failed: %s",
@@ -959,6 +1030,9 @@ bool vssnap_write_semantic(const char *path, const SemanticSnapshot *snapshot) {
       (snapshot->surf == nullptr ||
        write_one_chunk(writer, "SURF", snapshot->surfBytes,
                        snapshot->surfLen)) &&
+      (snapshot->audi == nullptr ||
+       write_one_chunk(writer, "AUDI", snapshot->audiBytes,
+                       snapshot->audiLen)) &&
       (snapshot->rndr == nullptr ||
        write_one_chunk(writer, "RNDR", snapshot->rndrBytes,
                        snapshot->rndrLen)) &&
@@ -1022,6 +1096,8 @@ SemanticSnapshot *vssnap_read_semantic(const char *path, const DataWin *donor) {
   const bool hasSurfChunk = vssnap_reader_chunk_info(reader, "SURF", &surfInfo);
   VssnapChunkInfo rndrInfo;
   const bool hasRndrChunk = vssnap_reader_chunk_info(reader, "RNDR", &rndrInfo);
+  VssnapChunkInfo audiInfo;
+  const bool hasAudiChunk = vssnap_reader_chunk_info(reader, "AUDI", &audiInfo);
   const uint64_t featureFlags =
       vssnap_reader_meta(reader)->semanticFeatureFlags;
   const bool surfBit =
@@ -1030,6 +1106,8 @@ SemanticSnapshot *vssnap_read_semantic(const char *path, const DataWin *donor) {
       (featureFlags & VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS) != 0;
   const bool rndrBit =
       (featureFlags & VSSNAP_SEMANTIC_FEATURE_RENDER_STATE) != 0;
+  const bool audiBit =
+      (featureFlags & VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE) != 0;
   /* Era truth table, coherence order fixed so diagnostics are stable:
    * 1. the pixel bit is meaningless without the surface bit, 2/3. each era
    * bit must match its chunk presence exactly, 4. the total chunk count is
@@ -1060,14 +1138,25 @@ SemanticSnapshot *vssnap_read_semantic(const char *path, const DataWin *donor) {
     vssnap_reader_close(reader);
     return nullptr;
   }
+  if (audiBit != hasAudiChunk) {
+    semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
+                  "semanticFeatureFlags bit3/AUDI coherence violation in the "
+                  "optional SURF/RNDR/AUDI media table: bit %s but AUDI chunk "
+                  "is %s, so the artifact is neither a legacy SURF/RNDR-only "
+                  "layout nor a bit3-authorized AUDI layout",
+                  audiBit ? "set" : "clear",
+                  hasAudiChunk ? "present" : "absent");
+    vssnap_reader_close(reader);
+    return nullptr;
+  }
   {
     const uint32_t expectedCount =
-        10u + (surfBit ? 1u : 0u) + (rndrBit ? 1u : 0u);
+        10u + (surfBit ? 1u : 0u) + (rndrBit ? 1u : 0u) +
+        (audiBit ? 1u : 0u);
     if (chunkCount != expectedCount) {
       semantic_fail(nullptr, CAPTURE_INSTANCES_ERROR_WIRE,
-                    "semantic VSSNAP chunk count %u is neither 10 nor "
-                    "10+SURF nor 10+RNDR nor 10+SURF+RNDR as the "
-                    "semanticFeatureFlags bits require (expected %u)",
+                    "semantic VSSNAP chunk count %u disagrees with the "
+                    "semanticFeatureFlags SURF/RNDR/AUDI bits (expected %u)",
                     chunkCount, expectedCount);
       vssnap_reader_close(reader);
       return nullptr;
@@ -1107,7 +1196,9 @@ SemanticSnapshot *vssnap_read_semantic(const char *path, const DataWin *donor) {
       (!hasSurfChunk ||
        fetch_chunk(reader, "SURF", &snapshot->surfBytes, &snapshot->surfLen)) &&
       (!hasRndrChunk ||
-       fetch_chunk(reader, "RNDR", &snapshot->rndrBytes, &snapshot->rndrLen));
+       fetch_chunk(reader, "RNDR", &snapshot->rndrBytes, &snapshot->rndrLen)) &&
+      (!hasAudiChunk ||
+       fetch_chunk(reader, "AUDI", &snapshot->audiBytes, &snapshot->audiLen));
   vssnap_reader_close(reader);
   if (!ok) {
     if (g_captureSemanticError[0] == '\0') {

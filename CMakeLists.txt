@@ -477,6 +477,7 @@ add_library(butterscotch_snapshot_core STATIC
     src/snapshot/capture_vspc.c
     src/snapshot/capture_surfaces.c
     src/snapshot/capture_surfaces_meta.c
+  src/snapshot/capture_audio.c
     src/snapshot/capture_semantic.c
     src/snapshot/install.c
     src/snapshot/teardown.c
@@ -1213,6 +1214,29 @@ if(PLATFORM STREQUAL "cli")
                 SKIP_REGULAR_EXPRESSION "^SKIP:")
         endif()
     endif()
+
+    add_executable(test_audio_restore
+        tests/test_audio_restore.c
+        src/snapshot/capture_audio.c
+        src/audio/miniaudio/ma_audio_system.c
+        src/log.c
+        src/stb_ds.c
+    )
+    target_include_directories(test_audio_restore PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/audio/miniaudio
+        ${CMAKE_SOURCE_DIR}/vendor/miniaudio
+        ${CMAKE_SOURCE_DIR}/vendor/stb/ds
+        ${CMAKE_SOURCE_DIR}/vendor/stb/vorbis
+    )
+    if(TARGET butterscotch_asan_opts)
+        target_link_libraries(test_audio_restore PRIVATE butterscotch_asan_opts)
+    endif()
+    target_link_libraries(test_audio_restore PRIVATE butterscotch_vssnap)
+    if(NOT MSVC)
+        target_link_libraries(test_audio_restore PRIVATE m pthread ${CMAKE_DL_LIBS})
+    endif()
+    add_test(NAME audio_restore COMMAND test_audio_restore)
 
     # P1b Phase 2 Task 4 loop-reconciliation blackbox harness. Forks the real
     # engine binary from this same build against the donor game and drives the

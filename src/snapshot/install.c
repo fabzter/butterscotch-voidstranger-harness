@@ -2076,11 +2076,6 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
         "snapshot donor hash does not match the loaded data.win");
   }
-  if (plan != nullptr && plan->realizeAudio != nullptr) {
-    return install_error(
-        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
-        "audio install callbacks are not representable in this phase");
-  }
   if (snapshot->surf != nullptr &&
       (plan == nullptr || plan->installSurfaces == nullptr)) {
     return install_error(
@@ -2094,6 +2089,13 @@ static bool install_prepare_validate_inputs(Runner *runner,
         error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
         "snapshot contains RNDR render state but install plan lacks "
         "installRenderState callback");
+  }
+  if (snapshot->audi != nullptr &&
+      (plan == nullptr || plan->realizeAudio == nullptr)) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+        "snapshot contains AUDI audio state but install plan lacks "
+        "realizeAudio callback");
   }
   return true;
 }
@@ -2434,6 +2436,14 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
         "snapshot contains RNDR render state but install plan lacks "
         "installRenderState callback");
   }
+  if (prepared->snapshot != nullptr && prepared->snapshot->audi != nullptr &&
+      (plan == nullptr || plan->realizeAudio == nullptr)) {
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "snapshot contains AUDI audio state but install plan lacks "
+        "realizeAudio callback");
+  }
 
   if (install_test_fault_active("post-teardown")) {
     // The commit-stage stub: this fires after the ordered teardown destroyed
@@ -2480,6 +2490,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     memset(&error, 0, sizeof(error));
     if (!plan->installRenderState(runner, snapshot,
                                   plan->installRenderStateContext, &error)) {
+      PreparedSemanticSnapshot_free(prepared);
+      return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
+    }
+  }
+  if (plan != nullptr && plan->realizeAudio != nullptr) {
+    CaptureInstancesError error;
+    memset(&error, 0, sizeof(error));
+    if (!plan->realizeAudio(runner, snapshot, plan->realizeAudioContext,
+                            &error)) {
       PreparedSemanticSnapshot_free(prepared);
       return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
     }

@@ -1292,7 +1292,19 @@ static bool maGetGroupGainState(AudioSystem* audio, int32_t groupIndex, AudioGro
     return true;
 }
 static bool maSetGroupGainState(AudioSystem* audio, int32_t groupIndex, const AudioGroupGain* gain) {
-    if (gain == nullptr || groupIndex < 0 || groupIndex >= (int32_t)audio->groupGainCount) return false;
+    if (gain == nullptr || groupIndex < 0) return false;
+    if (audio->groupGains == nullptr) {
+        uint32_t count = audio->dw != nullptr ? audio->dw->agrp.count : 0;
+        if (count == 0) count = 1;
+        audio->groupGains = (AudioGroupGain*)safeCalloc(count, sizeof(AudioGroupGain));
+        audio->groupGainCount = count;
+        for (uint32_t i = 0; i < count; i++) {
+            audio->groupGains[i].current = 1.0f;
+            audio->groupGains[i].start = 1.0f;
+            audio->groupGains[i].target = 1.0f;
+        }
+    }
+    if (groupIndex >= (int32_t)audio->groupGainCount) return false;
     audio->groupGains[groupIndex] = *gain;
     return true;
 }

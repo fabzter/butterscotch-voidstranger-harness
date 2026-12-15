@@ -75,6 +75,8 @@ typedef struct {
   size_t digsLen;
   uint8_t *surfBytes;
   size_t surfLen;
+  uint8_t *audiBytes;
+  size_t audiLen;
 
   VssnapGrph *grph;
   VssnapInst *inst;
@@ -86,6 +88,7 @@ typedef struct {
   VssnapVspc *vspc;
   VssnapDigs *digs;
   VssnapSurf *surf;
+  VssnapAudi *audi;
   uint8_t *rndrBytes;
   size_t rndrLen;
   VssnapRndr *rndr;
