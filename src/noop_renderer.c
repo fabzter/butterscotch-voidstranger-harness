@@ -543,6 +543,9 @@ static void noopSurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t wid
 static void noopSurfaceFree(Renderer *renderer, int32_t surfaceID) {
     NoopRenderer *noop = (NoopRenderer *)renderer;
     if (surfaceID < 0 || (uint32_t)surfaceID >= noop->surfaceCount) return;
+    // Freeing the application_surface is a no-op from GML, matching both GL
+    // backends; the runner manages its lifecycle via application_surface_enable.
+    if (surfaceID == renderer->runner->applicationSurfaceId) return;
     noop->surfaceExistsFlag[surfaceID] = false;
     noop->surfaceWidths[surfaceID] = 0;
     noop->surfaceHeights[surfaceID] = 0;
