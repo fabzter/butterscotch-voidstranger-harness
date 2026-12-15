@@ -479,7 +479,6 @@ static void controller_stop(ControllerState *state) {
 
 /* ====[ engine child driver ]==== */
 
-
 // Scans a run log for a needle; used to pin that hermetic save-area reads
 // never hid donor-faithful data during the lane (the positive-list splice is
 // load-bearing, not decorative).
@@ -813,16 +812,16 @@ static bool test_cross_branch_rewind(void) {
         "scenario A slotC artifact failed container validation: %s",
         vssnap_last_diagnostic());
   const VssnapMeta *meta = vssnap_reader_meta(reader);
-  CHECK((meta->semanticFeatureFlags &
-         (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
-          VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
-          VSSNAP_SEMANTIC_FEATURE_RENDER_STATE)) ==
-            (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
-             VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
-             VSSNAP_SEMANTIC_FEATURE_RENDER_STATE),
-        "scenario A slotC artifact semantic feature flags 0x%llx lack "
-        "SURF-pixels plus RNDR",
-        (unsigned long long)meta->semanticFeatureFlags);
+  CHECK(
+      (meta->semanticFeatureFlags & (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+                                     VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
+                                     VSSNAP_SEMANTIC_FEATURE_RENDER_STATE)) ==
+          (VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA |
+           VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS |
+           VSSNAP_SEMANTIC_FEATURE_RENDER_STATE),
+      "scenario A slotC artifact semantic feature flags 0x%llx lack "
+      "SURF-pixels plus RNDR",
+      (unsigned long long)meta->semanticFeatureFlags);
   CHECK(vssnap_reader_chunk_count(reader) == 12,
         "scenario A slotC artifact chunk count %u != 12 (SURF+RNDR capture "
         "lane regression)",
@@ -850,6 +849,15 @@ static bool test_cross_branch_rewind(void) {
  * the next frame survives neutralization.
  */
 static bool test_held_input_neutralization(void) {
+#ifndef LOOP_RECON_INPUT_PUMP_SDL2
+  // This scenario injects physical keys through the real SDL2 event pump via
+  // --test-post-handback-input-key, which cli/args.c rejects at startup on
+  // every other backend. Skip honestly instead of failing structurally.
+  fprintf(stderr,
+          "skip - held_input_neutralization requires the desktop SDL2 input "
+          "pump (this build: no LOOP_RECON_INPUT_PUMP_SDL2)\n");
+  return true;
+#endif
   char rootTemplate[] = "/tmp/loop-recon-b-XXXXXX";
   char *root = mkdtemp(rootTemplate);
   CHECK(root != nullptr, "scenario B mkdtemp failed");

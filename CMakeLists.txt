@@ -1196,6 +1196,15 @@ if(PLATFORM STREQUAL "cli")
         LOOP_RECON_TIMELOG="${LOOP_RECON_TIMELOG}"
         LOOP_RECON_OUT_DIR="${CMAKE_BINARY_DIR}/loop-recon-e2e"
     )
+    # Scenario B drives physical keys through the desktop SDL2 event pump
+    # (--test-post-handback-input-key, see cli/args.c validation). Other
+    # backends reject the flag at startup, so mark the capability explicitly
+    # and let the test skip that scenario instead of failing structurally.
+    if(BACKEND STREQUAL "sdl2")
+        target_compile_definitions(test_loop_reconciliation PRIVATE
+            LOOP_RECON_INPUT_PUMP_SDL2=1
+        )
+    endif()
     target_link_libraries(test_loop_reconciliation PRIVATE
         butterscotch_vssnap
     )
