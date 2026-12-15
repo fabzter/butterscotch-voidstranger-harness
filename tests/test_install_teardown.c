@@ -273,8 +273,8 @@ static bool fixture_init(InstallFixture *f) {
   runner->oldApplicationHeight = 480;
   runner->guiWidth = 640;
   runner->guiHeight = 480;
-  runner->fps = 60.0;
-  runner->fpsReal = 60.0;
+  runner->fps = 87.25;
+  runner->fpsReal = 1439.5;
   runner->deltaTime = 16666.0;
   runner->gameSpeedOverride = 1.0;
   runner->currentVertexFormatId = 1;
@@ -1642,6 +1642,9 @@ static bool semantic_lifecycle_once(InstallFixture *f,
   uint64_t commitClockEnd = nowNanos();
   CHECK(result.code == INSTALL_RESULT_OK, "commit failed (%d): %s", result.code,
         result.message);
+  CHECK(f->runner.fps == 87.25, "installed fps %.17g != 87.25", f->runner.fps);
+  CHECK(f->runner.fpsReal == 1439.5, "installed fpsReal %.17g != 1439.5",
+        f->runner.fpsReal);
   CHECK(f->runner.fpsWindowStartFrame == f->runner.frameCount,
         "fps window start frame %lld != restored frame %lld",
         (long long)f->runner.fpsWindowStartFrame,
