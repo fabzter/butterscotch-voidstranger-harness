@@ -3220,6 +3220,7 @@ Renderer* GsRenderer_create(GSGLOBAL* gsGlobal, int64_t eeAtlasCacheMiB) {
     gs->gsGlobal = gsGlobal;
     gs->scaleX = 2.0f;
     gs->scaleY = 2.0f;
+    gs->base.currentShader = -1;
     gs->currentSurface = -1; // main framebuffer
     return (Renderer*) gs;
 }

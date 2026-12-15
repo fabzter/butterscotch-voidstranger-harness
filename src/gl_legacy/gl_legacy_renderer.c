@@ -2636,6 +2636,7 @@ Renderer* GLLegacyRenderer_create(void) {
     base->drawHalign = 0;
     base->drawValign = 0;
     base->circlePrecision = 24;
+    base->currentShader = -1;
     gl->colorWriteR = true;
     gl->colorWriteG = true;
     gl->colorWriteB = true;
