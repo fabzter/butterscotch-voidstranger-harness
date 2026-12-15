@@ -109,7 +109,6 @@ static void noopEnsureSurfaceCapacity(NoopRenderer *noop, uint32_t needed) {
         noop->surfacePixelLengths[i] = 0;
     }
     noop->surfaceCapacity = newCap;
-    if (needed > noop->surfaceCount) noop->surfaceCount = needed;
 }
 
 // ===[ Vtable stubs ]===
@@ -345,6 +344,7 @@ static int32_t noopCreateSurface(Renderer *renderer, int32_t width, int32_t heig
     NoopRenderer *noop = (NoopRenderer *)renderer;
     uint32_t id = noop->surfaceCount;
     noopEnsureSurfaceCapacity(noop, id + 1);
+    noop->surfaceCount = id + 1; // creation always advances the high-water mark
     noop->surfaceWidths[id] = width;
     noop->surfaceHeights[id] = height;
     noop->surfaceExistsFlag[id] = true;
