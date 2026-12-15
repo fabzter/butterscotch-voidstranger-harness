@@ -9,34 +9,7 @@
 #include "data_win.h"
 #include "instance.h"
 
-// GameMaker Blend Modes
-#define bm_complex -1
-
-#define bm_normal 0
-#define bm_add 1
-#define bm_max 2
-#define bm_subtract 3
-#define bm_min 4
-#define bm_reverse_subtract 5
-
-// GameMaker blend-equation constants intentionally alias the simple blend-mode values.
-#define bm_eq_add bm_add
-#define bm_eq_max bm_max
-#define bm_eq_subtract bm_subtract
-#define bm_eq_min bm_min
-#define bm_eq_reverse_subtract bm_reverse_subtract
-
-#define bm_zero 1
-#define bm_one 2
-#define bm_src_color 3
-#define bm_inv_src_color 4
-#define bm_src_alpha 5
-#define bm_inv_src_alpha 6
-#define bm_dest_alpha 7
-#define bm_inv_dest_alpha 8
-#define bm_dest_color 9
-#define bm_inv_dest_color 10
-#define bm_src_alpha_sat 11
+#include "render_constants.h"
 
 #define	MATRIX_VIEW 					0
 #define	MATRIX_PROJECTION 				1

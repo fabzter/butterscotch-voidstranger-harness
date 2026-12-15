@@ -516,8 +516,10 @@ typedef struct {
  * column-major 4x4 float blocks in VIEW, PROJECTION, WORLD, WORLD_VIEW,
  * WORLD_VIEW_PROJECTION order. currentShader admits exactly -1 in this
  * phase: shader restoration is out of scope, so any other value is wire
- * corruption. Booleans are exactly 0/1; every float must be finite. Enum
- * ranges are deliberately not validated at the wire layer.
+ * corruption. Booleans are exactly 0/1; every float must be finite.
+ * Enum-valued fields fail closed outside their canonical GML contract ranges:
+ * drawHalign/drawValign 0..2, blendMode -1..5, blend factors 1..11, and
+ * blendEquation 1..5.
  */
 #define VSSNAP_RNDR_WIRE_VERSION 1u
 #define VSSNAP_RNDR_WIRE_SIZE 408u

@@ -2178,6 +2178,75 @@ static bool test_rndr_codec_roundtrip_and_malformed(void) {
         "non-bool depthTestEnable RNDR rejection mismatch");
   free(mutation);
 
+  typedef struct {
+    const char *name;
+    size_t offset;
+    int32_t validLow;
+    int32_t validHigh;
+    int32_t invalidLow;
+    int32_t invalidHigh;
+  } RndrEnumBoundaryCase;
+
+  static const RndrEnumBoundaryCase enumCases[] = {
+      {"drawHalign", 12, 0, 2, -1, 3},
+      {"drawValign", 16, 0, 2, -1, 3},
+      {"blendMode", 359, -1, 5, -2, 6},
+      {"blendSFactor", 363, 1, 11, 0, 12},
+      {"blendDFactor", 367, 1, 11, 0, 12},
+      {"blendSFactorAlpha", 371, 1, 11, 0, 12},
+      {"blendDFactorAlpha", 375, 1, 11, 0, 12},
+      {"blendEquation", 379, 1, 5, 0, 6},
+      {"texFilter", 348, 0, 1, -1, 2},
+  };
+
+  for (size_t caseIndex = 0;
+       caseIndex < sizeof(enumCases) / sizeof(enumCases[0]); ++caseIndex) {
+    const RndrEnumBoundaryCase *boundaryCase = &enumCases[caseIndex];
+    const int32_t validValues[2] = {boundaryCase->validLow,
+                                    boundaryCase->validHigh};
+    const int32_t invalidValues[2] = {boundaryCase->invalidLow,
+                                      boundaryCase->invalidHigh};
+
+    for (size_t valueIndex = 0; valueIndex < 2; ++valueIndex) {
+      const int32_t validValue = validValues[valueIndex];
+      uint8_t *boundary = copy_test_bytes(canonical, canonicalLen);
+      write_u32le_at(boundary, boundaryCase->offset, (uint32_t)validValue);
+
+      VssnapRndr *boundaryDecoded = nullptr;
+      const char *boundaryReason = nullptr;
+      CHECK(vssnap_rndr_decode_wire_ex(boundary, canonicalLen,
+                                       &boundaryDecoded, &boundaryReason),
+            "RNDR enum boundary %s=%d decode failed: %s", boundaryCase->name,
+            (int)validValue,
+            boundaryReason != nullptr ? boundaryReason : "(null)");
+      CHECK(boundaryDecoded != nullptr,
+            "RNDR enum boundary %s=%d returned null object",
+            boundaryCase->name, (int)validValue);
+
+      VssnapWireWriter boundaryReencoded;
+      vssnap_wire_writer_init(&boundaryReencoded);
+      CHECK(vssnap_rndr_encode_wire(boundaryDecoded, &boundaryReencoded),
+            "RNDR enum boundary %s=%d re-encode failed", boundaryCase->name,
+            (int)validValue);
+      write_u32le_at(boundary, boundaryCase->offset, (uint32_t)validValue);
+      CHECK(writer_bytes_equal("RNDR", &boundaryReencoded, boundary,
+                               canonicalLen),
+            "RNDR enum boundary %s=%d re-encode byte mismatch",
+            boundaryCase->name, (int)validValue);
+      vssnap_rndr_free(boundaryDecoded);
+      free(boundary);
+
+      mutation = copy_test_bytes(canonical, canonicalLen);
+      write_u32le_at(mutation, boundaryCase->offset,
+                     (uint32_t)invalidValues[valueIndex]);
+      CHECK(expect_rndr_decode_reject(mutation, canonicalLen,
+                                      boundaryCase->name),
+            "RNDR enum out-of-range %s=%d rejection mismatch",
+            boundaryCase->name, (int)invalidValues[valueIndex]);
+      free(mutation);
+    }
+  }
+
   free(canonical);
   return true;
 }

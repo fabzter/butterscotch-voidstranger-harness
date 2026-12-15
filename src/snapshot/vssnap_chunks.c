@@ -1,3 +1,4 @@
+#include "render_constants.h"
 #include "snapshot/vssnap_wire.h"
 
 #include <math.h>
@@ -52,6 +53,10 @@ static bool chunk_valid_utf8(const uint8_t *bytes, size_t len) {
 }
 
 static bool chunk_bool(uint8_t value) { return value <= 1; }
+
+static bool chunk_range_i32(int32_t value, int32_t min, int32_t max) {
+  return value >= min && value <= max;
+}
 
 static bool chunk_finite_f64(double value) { return isfinite(value) != 0; }
 
@@ -2840,6 +2845,22 @@ const char *vssnap_rndr_validate_wire_shape(const VssnapRndr *rndr) {
     return "RNDR depthWriteEnable bool payload invalid";
   if (!chunk_bool(rndr->depthCullEnable))
     return "RNDR depthCullEnable bool payload invalid";
+  if (!chunk_range_i32(rndr->drawHalign, fa_left, fa_right))
+    return "RNDR drawHalign enum payload invalid";
+  if (!chunk_range_i32(rndr->drawValign, fa_top, fa_bottom))
+    return "RNDR drawValign enum payload invalid";
+  if (!chunk_range_i32(rndr->blendMode, bm_complex, bm_reverse_subtract))
+    return "RNDR blendMode enum payload invalid";
+  if (!chunk_range_i32(rndr->blendSFactor, bm_zero, bm_src_alpha_sat))
+    return "RNDR blendSFactor enum payload invalid";
+  if (!chunk_range_i32(rndr->blendDFactor, bm_zero, bm_src_alpha_sat))
+    return "RNDR blendDFactor enum payload invalid";
+  if (!chunk_range_i32(rndr->blendSFactorAlpha, bm_zero, bm_src_alpha_sat))
+    return "RNDR blendSFactorAlpha enum payload invalid";
+  if (!chunk_range_i32(rndr->blendDFactorAlpha, bm_zero, bm_src_alpha_sat))
+    return "RNDR blendDFactorAlpha enum payload invalid";
+  if (!chunk_range_i32(rndr->blendEquation, bm_eq_add, bm_eq_reverse_subtract))
+    return "RNDR blendEquation enum payload invalid";
   if (!isfinite((double)rndr->drawAlpha))
     return "RNDR drawAlpha is not finite";
   if (!isfinite((double)rndr->drawDepth))
