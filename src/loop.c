@@ -1168,7 +1168,7 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         return false;
     }
     if ((snapshot->digs->presentMask & VSSNAP_DIGS_CHANNEL_PHASE1_MASK) != VSSNAP_DIGS_CHANNEL_PHASE1_MASK) {
-        logError("Post-frame DIGS capture at frame %d has mask 0x%x instead of the required 13-channel mask 0x1fff\n",
+        logError("Post-frame DIGS capture at frame %d is missing required phase-1 DIGS channels in mask 0x%x\n",
             runner->frameCount, snapshot->digs->presentMask);
         SemanticSnapshot_free(snapshot);
         return false;
@@ -1190,8 +1190,8 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         if ((snapshot->digs->presentMask & (UINT32_C(1) << channel)) != 0) lastChannel = channel;
     }
     fprintf(digsFile, "{\n  \"schema\": \"vssnap-digs-sidecar-v1\",\n  \"artifact\": \"digs\",\n");
-    fprintf(digsFile, "  \"generation\": %d,\n  \"frame\": %d,\n  \"present_mask\": \"0x%08x\",\n  \"digests\": {\n",
-        (int) generation, runner->frameCount, snapshot->digs->presentMask);
+    fprintf(digsFile, "  \"generation\": %d,\n  \"frame\": %d,\n  \"semantic_feature_flags\": %llu,\n  \"present_mask\": \"0x%08x\",\n  \"digests\": {\n",
+        (int) generation, runner->frameCount, (unsigned long long) snapshot->meta.semanticFeatureFlags, snapshot->digs->presentMask);
     for (int channel = 0; channel < (int) VSSNAP_DIGS_CHANNEL_COUNT; channel++) {
         if ((snapshot->digs->presentMask & (UINT32_C(1) << channel)) == 0) continue;
         fprintf(digsFile, "    \"%s\": \"", vssnap_digs_channel_name((uint32_t) channel));
