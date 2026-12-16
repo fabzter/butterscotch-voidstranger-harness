@@ -35,6 +35,19 @@ static void InputFrame_destroy(InputFrame* frame) {
     frame->gamepadMetadata = nullptr;
 }
 
+// Ownership-fused destroy for recordedFrames-ownership sites. The accounting
+// decrement is inseparable from the destroy execution: both live behind one
+// call, so a statement-deletion mutation at an ownership site cannot keep the
+// decrement while skipping the destroy - deleting this call removes both and
+// the outstanding count necessarily stays positive. Domain discipline: ONLY
+// recordedFrames ownership destruction uses this wrapper; playback arrays and
+// segment-parse temporaries are different ownership domains and are not
+// counted.
+static void InputRecording_destroyOwnedFrame(InputRecording* recording, InputFrame* frame) {
+    InputFrame_destroy(frame);
+    recording->leakCheckOutstandingFrames -= 1;
+}
+
 static InputFrame InputFrame_capture(const Runner* runner, bool filterDebugKeys, bool filterSaveStateKeys, const InputFrame* previousFrame, bool recordingStart) {
     InputFrame frame = {0};
     if (runner == nullptr) return frame;
@@ -936,8 +949,7 @@ void InputRecording_free(InputRecording* recording) {
 
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
-            InputFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            InputRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
     }
@@ -1122,6 +1134,13 @@ static void TimeFrame_destroy(TimeFrame* frame) {
     frame->audioTrackPositions = nullptr;
     arrfree(frame->randomizeSeeds);
     frame->randomizeSeeds = nullptr;
+}
+
+// Ownership-fused destroy for the time channel; same coupling contract as
+// InputRecording_destroyOwnedFrame.
+static void TimeRecording_destroyOwnedFrame(TimeRecording* recording, TimeFrame* frame) {
+    TimeFrame_destroy(frame);
+    recording->leakCheckOutstandingFrames -= 1;
 }
 
 static TimeFrame TimeFrame_copy(const TimeFrame* source) {
@@ -1711,8 +1730,7 @@ void TimeRecording_free(TimeRecording* recording) {
 
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
-            TimeFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            TimeRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
     }
@@ -2419,8 +2437,7 @@ bool InputRecording_beginNewSegment(InputRecording* recording, int32_t boundaryF
         // outstanding count positive. arrfree only releases the outer backing
         // store; it is the per-frame destroys that release the heap arrays.
         repeat(frameCount, i) {
-            InputFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            InputRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
@@ -2456,8 +2473,7 @@ bool TimeRecording_beginNewSegment(TimeRecording* recording, int32_t boundaryFra
         // Destructor-coupled accounting, same contract as the input channel:
         // the decrement is fused with each per-frame destroy execution.
         repeat(frameCount, i) {
-            TimeFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            TimeRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
@@ -2517,8 +2533,7 @@ bool InputRecording_reanchorAtCheckpoint(InputRecording* recording, const char* 
         // per-frame destroy execution, so skipping the destroys leaks the
         // count positive regardless of what happens to the outer array.
         repeat(arrlen(recording->recordedFrames), i) {
-            InputFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            InputRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
@@ -2602,8 +2617,7 @@ bool TimeRecording_reanchorAtCheckpoint(TimeRecording* recording, const char* ch
     if (recording->recordedFrames != nullptr) {
         // Destructor-coupled accounting, same contract as the input channel.
         repeat(arrlen(recording->recordedFrames), i) {
-            TimeFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            TimeRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
@@ -2710,8 +2724,7 @@ bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* 
     InputRecording_clearSegmentAnchor(recording);
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
-            InputFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            InputRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
     }
@@ -2818,8 +2831,7 @@ bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* ch
     recording->hasPlaybackInitFrame = false;
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
-            TimeFrame_destroy(&recording->recordedFrames[i]);
-            recording->leakCheckOutstandingFrames -= 1;
+            TimeRecording_destroyOwnedFrame(recording, &recording->recordedFrames[i]);
         }
         arrfree(recording->recordedFrames);
     }
