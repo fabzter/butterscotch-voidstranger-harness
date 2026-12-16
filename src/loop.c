@@ -4372,7 +4372,8 @@ int loop(CommandLineArgs args, const char *argv0) {
                         runner->frameCount);
                 } else if (autosaveRetryPending && autosaveRetrySteppedMicros >= 5000000LL) {
                     automaticAutosavePending = true;
-                    autosaveRetryPending = false;
+                    // The fired retry remains pending while its op is in flight:
+                    // the outcome decides whether to clear, re-arm, or abandon it.
                     autosaveRetrySteppedMicros = 0;
                     logInfo("SaveState: automatic autosave retry attempt %d of 3 fired after 5 seconds of stepped play at frame %d\n",
                         autosaveRetryAttempt, runner->frameCount);
