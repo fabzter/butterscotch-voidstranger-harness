@@ -1285,6 +1285,15 @@ if(PLATFORM STREQUAL "cli")
             LOOP_RECON_INPUT_PUMP_SDL2=1
         )
     endif()
+    # Scenario D requires the real miniaudio backend because it launches with
+    # --headless-audio-null. Non-miniaudio builds still compile and run the
+    # harness, but the scenario reports an explicit capability skip instead of
+    # failing after loop.c falls back to the incapable noop backend.
+    if(AUDIO_BACKEND STREQUAL "miniaudio")
+        target_compile_definitions(test_loop_reconciliation PRIVATE
+            LOOP_RECON_AUDIO_NULL_MINIAUDIO=1
+        )
+    endif()
     target_link_libraries(test_loop_reconciliation PRIVATE
         butterscotch_vssnap
     )

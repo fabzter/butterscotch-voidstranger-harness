@@ -1254,6 +1254,11 @@ static bool test_held_input_neutralization(void) {
  * because NoopAudioSystem is incapable by design.
  */
 static bool test_audio_null_device_wiring(void) {
+#ifndef LOOP_RECON_AUDIO_NULL_MINIAUDIO
+  fprintf(stderr, "skip - scenario D requires a miniaudio build "
+                  "(AUDIO_BACKEND=miniaudio)\n");
+  return true;
+#else
   char rootTemplate[] = "/tmp/loop-recon-d-XXXXXX";
   char *root = mkdtemp(rootTemplate);
   CHECK(root != nullptr, "scenario D mkdtemp failed");
@@ -1381,6 +1386,7 @@ static bool test_audio_null_device_wiring(void) {
         (unsigned long long)meta->captureFrame);
   vssnap_reader_close(reader);
   return true;
+#endif
 }
 
 #else
