@@ -939,6 +939,7 @@ void InputRecording_free(InputRecording* recording) {
             InputFrame_destroy(&recording->recordedFrames[i]);
         }
 
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
     }
 
@@ -1036,6 +1037,7 @@ void InputRecording_captureFrame(InputRecording* recording, Runner* runner) {
     bool recordingStart = recordedCount == 0 && !recording->hasSegmentAnchorFrame;
     InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordingStart);
     arrput(recording->recordedFrames, inputFrame);
+    recording->leakCheckOutstandingFrames += 1;
 }
 
 void InputRecording_processFrame(InputRecording* recording, Runner* runner, int frameNumber) {
@@ -1712,6 +1714,7 @@ void TimeRecording_free(TimeRecording* recording) {
         repeat(arrlen(recording->recordedFrames), i) {
             TimeFrame_destroy(&recording->recordedFrames[i]);
         }
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
     }
 
@@ -1907,6 +1910,7 @@ void TimeRecording_captureFrame(TimeRecording* recording, Runner* runner) {
     if (!recording->isRecording) return;
     TimeFrame timeFrame = TimeFrame_capture(runner);
     arrput(recording->recordedFrames, timeFrame);
+    recording->leakCheckOutstandingFrames += 1;
     recording->frameEntropyPendingFinalize = true;
 }
 
@@ -2144,7 +2148,8 @@ static bool collectContiguousSegmentKeys(JsonValue* framesRoot, int32_t checkpoi
 // frame may inherit metadata from the previous segment. Disconnect/reconnect
 // edges inside the segment still obey the exact rising-edge/no-redefinition
 // timeline contract.
-static bool validateInputSegmentGamepadTimeline(const InputFrame* frames, int32_t frameCount, const char* path) {
+static bool validateInputSegmentGamepadTimeline(const InputFrame* frames, int32_t frameCount,
+    int32_t startFrame, const char* path) {
     repeat(MAX_GAMEPADS, slotIndex) {
         bool wasConnected = false;
         bool hasIdentity = false;
@@ -2169,9 +2174,16 @@ static bool validateInputSegmentGamepadTimeline(const InputFrame* frames, int32_
             }
 
             if (frameIndex == 0) {
-                // Either inherited identity or a rising edge exactly at the
-                // cut. Both are representable in the immutable byte stream;
-                // the stitcher re-establishes cross-segment context.
+                // A nonzero-start segment may inherit identity from its
+                // predecessor across the cut. The boot segment (startFrame 0)
+                // has no predecessor: a connected first frame there is a true
+                // rising edge and must carry connection metadata exactly like
+                // the monolithic timeline rule requires.
+                if (startFrame == 0 && metadata == nullptr) {
+                    logError("Missing boot connection metadata for gamepad slot %d in segment frame 0 in input recording file '%s'\n",
+                        (int) slotIndex, path);
+                    return false;
+                }
                 hasIdentity = true;
             } else {
                 if (!wasConnected && metadata == nullptr) {
@@ -2260,7 +2272,7 @@ static bool parseInputRecordingSegmentV2(const char* path, int32_t checkpointFra
             if (frame.hasMouse) out->hasMouse = true;
             if (frame.hasGamepads) out->hasGamepads = true;
         }
-        if (!validateInputSegmentGamepadTimeline(out->frames, out->frameCount, path)) goto done;
+        if (!validateInputSegmentGamepadTimeline(out->frames, out->frameCount, out->startFrame, path)) goto done;
     }
     ok = true;
 
@@ -2402,6 +2414,7 @@ bool InputRecording_beginNewSegment(InputRecording* recording, int32_t boundaryF
 
     if (recording->recordedFrames != nullptr) {
         repeat(frameCount, i) InputFrame_destroy(&recording->recordedFrames[i]);
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
     }
@@ -2434,6 +2447,7 @@ bool TimeRecording_beginNewSegment(TimeRecording* recording, int32_t boundaryFra
 
     if (recording->recordedFrames != nullptr) {
         repeat(frameCount, i) TimeFrame_destroy(&recording->recordedFrames[i]);
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
     }
@@ -2489,6 +2503,7 @@ bool InputRecording_reanchorAtCheckpoint(InputRecording* recording, const char* 
     InputRecording_clearSegmentAnchor(recording);
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) InputFrame_destroy(&recording->recordedFrames[i]);
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
     }
@@ -2570,6 +2585,7 @@ bool TimeRecording_reanchorAtCheckpoint(TimeRecording* recording, const char* ch
     recording->hasPlaybackInitFrame = false;
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) TimeFrame_destroy(&recording->recordedFrames[i]);
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
         recording->recordedFrames = nullptr;
     }
@@ -2677,6 +2693,7 @@ bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* 
         repeat(arrlen(recording->recordedFrames), i) {
             InputFrame_destroy(&recording->recordedFrames[i]);
         }
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
     }
     if (recording->playbackFrames != nullptr) {
@@ -2687,6 +2704,7 @@ bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* 
     }
 
     recording->recordedFrames = recordedCopy;
+    recording->leakCheckOutstandingFrames += (int64_t) arrlen(recordedCopy);
     recording->recordingSegmentStartFrame = 0;
     recording->isRecording = true;
     recording->recordFilePath = recordFilePath;
@@ -2783,6 +2801,7 @@ bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* ch
         repeat(arrlen(recording->recordedFrames), i) {
             TimeFrame_destroy(&recording->recordedFrames[i]);
         }
+        recording->leakCheckOutstandingFrames -= (int64_t) arrlen(recording->recordedFrames);
         arrfree(recording->recordedFrames);
     }
     if (recording->playbackFrames != nullptr) {
@@ -2793,6 +2812,7 @@ bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* ch
     }
 
     recording->recordedFrames = recordedCopy;
+    recording->leakCheckOutstandingFrames += (int64_t) arrlen(recordedCopy);
     recording->recordingSegmentStartFrame = 0;
     recording->recordedInitFrame = recordedInitCopy;
     recording->hasRecordedInitFrame = true;

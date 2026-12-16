@@ -91,6 +91,13 @@ typedef struct InputRecording {
     // continuity provenance only, never a replayable prefix frame.
     InputFrame segmentAnchorFrame;
     bool hasSegmentAnchorFrame;
+    int64_t leakCheckOutstandingFrames;
+    // Leak-check instrumentation: count of live frame instances owned by the
+    // recordedFrames array - incremented at capture arrput, decremented by
+    // the per-frame deep-free loops. In a correct implementation this exactly
+    // tracks arrlen(recordedFrames) at all times; a cut that drops the array
+    // without deep-freeing leaves it elevated, exposing the leak in the
+    // memory-evidence boundary lines.
 
     // Playback: same structure, loaded from JSON
     InputFrame* playbackFrames;
@@ -211,6 +218,7 @@ typedef struct TimeRecording {
     // continuation uses it when the pinned O(N) playback array is absent.
     TimeFrame segmentAnchorFrame;
     bool hasSegmentAnchorFrame;
+    int64_t leakCheckOutstandingFrames;
     bool frameEntropyPendingFinalize;
     TimeFrame* playbackFrames; // calloc'd dense array
     int32_t playbackFrameCount;

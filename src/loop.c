@@ -725,17 +725,23 @@ static bool saveStateCutRecordingsAtAcceptedBoundary(const CommandLineArgs* args
     const char* operationName, int32_t boundaryFrame) {
     int32_t inputBefore = (int32_t) arrlen(globalInputRecording->recordedFrames);
     int32_t timeBefore = (int32_t) arrlen(globalTimeRecording->recordedFrames);
+    int64_t inputOwnedBefore = globalInputRecording->leakCheckOutstandingFrames;
+    int64_t timeOwnedBefore = globalTimeRecording->leakCheckOutstandingFrames;
     size_t rssBefore = args->testSaveStateMemoryLog ? get_used_memory() : 0;
     bool inputOk = InputRecording_beginNewSegment(globalInputRecording, boundaryFrame);
     bool timeOk = TimeRecording_beginNewSegment(globalTimeRecording, boundaryFrame);
     int32_t inputAfter = (int32_t) arrlen(globalInputRecording->recordedFrames);
     int32_t timeAfter = (int32_t) arrlen(globalTimeRecording->recordedFrames);
+    int64_t inputOwnedAfter = globalInputRecording->leakCheckOutstandingFrames;
+    int64_t timeOwnedAfter = globalTimeRecording->leakCheckOutstandingFrames;
     size_t rssAfter = args->testSaveStateMemoryLog ? get_used_memory() : 0;
     if (args->testSaveStateMemoryLog) {
-        logInfo("SaveState: memory-evidence boundary %d %s input frames %d->%d time frames %d->%d rss bytes %zu->%zu\n",
+        logInfo("SaveState: memory-evidence boundary %d %s input frames %d->%d time frames %d->%d input owned %lld->%lld time owned %lld->%lld rss bytes %zu->%zu\n",
             (int) boundaryFrame, operationName,
             (int) inputBefore, (int) inputAfter,
             (int) timeBefore, (int) timeAfter,
+            (long long) inputOwnedBefore, (long long) inputOwnedAfter,
+            (long long) timeOwnedBefore, (long long) timeOwnedAfter,
             rssBefore, rssAfter);
     }
     if (!inputOk || !timeOk) {
@@ -1705,14 +1711,6 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
                 // memory-bounding cut happened.
                 logError("SaveState: continuing after accepted %s with an uncut recording segment\n", operationName);
             }
-            if (isLoad &&
-                !saveStatePersistCurrentEmptySegment(operationName, recordingFrameCount)) {
-                // Restore commit and re-anchor already succeeded. The durable
-                // checkpoint is correct; this warning owns the mutable live/
-                // workspace invariant separately instead of rolling back a
-                // successful restore over a workspace-write problem.
-                logError("SaveState: continuing after accepted load with stale mutable live recording artifacts\n");
-            }
         } else if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
             logWarn("SaveState: timed out waiting for v2 %s controller response; resuming unchanged\n", operationName);
             saveStateRemoveControlFile(controlDir, "request.json");
@@ -1998,6 +1996,18 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         // live control, never during playback, never on paused idle spins.
         semanticArmInputNeutralization(snapshot->inpt);
 
+        // The re-anchor emptied the live recording arrays and re-based the
+        // segment start at the restored checkpoint frame. Persist that empty
+        // current segment immediately so the mutable live/ workspace is
+        // truthful from the moment the restore commits - not only after the
+        // next accepted control op rewrites it. A write failure here cannot
+        // un-commit the restore; the workspace invariant is owned separately
+        // from checkpoint durability, so failure is loud but not fatal.
+        if (globalInputRecording != nullptr && globalInputRecording->isRecording &&
+                globalTimeRecording != nullptr && globalTimeRecording->isRecording &&
+                !saveStatePersistCurrentEmptySegment("load", runner->frameCount)) {
+            logError("SaveState: continuing after committed load with stale mutable live recording artifacts\n");
+        }
         saveStateWriteV2ControlFile(controlDir, "restore_committed.ok", requestId, "load", nullptr, nullptr);
         // The controller publishes the position update and answers response.ok;
         // a terminal error here cannot un-install the world, so the engine
@@ -3480,6 +3490,14 @@ int loop(CommandLineArgs args, const char *argv0) {
                 logError("Semantic cold start time recording seed re-anchor failed\n");
                 SemanticSnapshot_free(coldSnapshot);
                 exit(1);
+            }
+            // Same workspace invariant as the warm-load path: the re-anchored
+            // recorders own an empty current segment starting at the restored
+            // frame, and the mutable live/ files must say so immediately -
+            // the seed bytes copied pre-launch are checkpoint lineage, not
+            // current continuation, and must not masquerade as it.
+            if (!saveStatePersistCurrentEmptySegment("cold start", runner->frameCount)) {
+                logError("Semantic cold start continuing with stale mutable live recording artifacts\n");
             }
             if (oracleContinuation && coldSnapshot->audi != nullptr) {
                 semanticRebuildVirtualAudioFromAudi(runner, coldSnapshot->audi);
