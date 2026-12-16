@@ -427,7 +427,16 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
         bool inAudo = !isRegular || isEmbedded || isCompressed;
 
         if (inAudo) {
-            // Embedded audio: decode from AUDO chunk memory
+            // Embedded audio: decode from AUDO chunk memory. Sparse group holes
+            // are intentional (index-addressed idempotent loading), so the
+            // group table slot itself must be validated before touching audo:
+            // playing a sound whose group was never loaded is a named-warning
+            // refusal, never a NULL dereference.
+            if (sound->audioGroup < 0 || sound->audioGroup >= (int32_t) arrlen(ma->base.audioGroups) ||
+                ma->base.audioGroups[sound->audioGroup] == nullptr) {
+                logWarn("Audio: Cannot play sound '%s': audio group %d is not loaded\n", sound->name, sound->audioGroup);
+                return -1;
+            }
             if (0 > sound->audioFile || (uint32_t) sound->audioFile >= ma->base.audioGroups[sound->audioGroup]->audo.count) {
                 logWarn("Audio: Invalid audio file index %d for sound '%s'\n", sound->audioFile, sound->name);
                 return -1;
@@ -493,6 +502,11 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
     slot->fadeTotalTime = 0.0f;
     slot->startGain = volume;
     slot->priority = priority;
+    // Slot reuse must never inherit a prior voice's latched GML pause: a
+    // paused-then-stopped voice leaves gmlPaused set in its inactive slot, and
+    // reusing that slot for a new or restored playing voice would corrupt it
+    // into a paused voice on the next capture.
+    slot->gmlPaused = false;
 
     // Track unique IDs for disambiguation
     ma->nextInstanceCounter++;
@@ -528,6 +542,8 @@ static int32_t maPlayEncoded(AudioSystem* audio, const uint8_t* data, size_t byt
     slot->currentGain = slot->targetGain = slot->startGain = 1;
     slot->fadeTimeRemaining = slot->fadeTotalTime = 0;
     slot->priority = 0;
+    // See maPlaySound: reused slots must not inherit a latched GML pause.
+    slot->gmlPaused = false;
     ma_sound_set_spatialization_enabled(&slot->maSound, MA_FALSE);
     ma_sound_set_looping(&slot->maSound, loop);
     if (ma_sound_start(&slot->maSound) != MA_SUCCESS) {
@@ -1112,6 +1128,25 @@ static bool maGroupIsLoaded(MAYBE_UNUSED AudioSystem* audio, MAYBE_UNUSED int32_
         ma->audioGroupLoadAttempted[groupIndex];
 }
 
+// Restore-validation predicate, deliberately stricter than groupIsLoaded. The
+// public predicate keeps GameMaker-visible attempted-semantics: it reports
+// true once a load was attempted, even when the file was missing (which
+// materializes an empty shell object) or the parse failed outright (which
+// leaves a NULL slot). Semantic restore must never treat either degenerate
+// outcome as a usable group: usable means the table slot holds a real parsed
+// DataWin. (An empty-but-parseable group file is indistinguishable from a
+// missing-file shell at this layer; restore prevalidation therefore ALSO
+// checks that required audio entries exist in the staged parse.)
+static bool maGroupIsUsable(AudioSystem* audio, int32_t groupIndex) {
+    if (groupIndex < 0) return false;
+    MaAudioSystem* ma = (MaAudioSystem*)audio;
+    if (groupIndex >= (int32_t)arrlen(ma->base.audioGroups)) return false;
+    if (groupIndex == 0) return ma->base.audioGroups[0] != nullptr;
+    if (groupIndex >= (int32_t)arrlen(ma->audioGroupLoadAttempted) ||
+        !ma->audioGroupLoadAttempted[groupIndex]) return false;
+    return ma->base.audioGroups[groupIndex] != nullptr;
+}
+
 static void maStopGroup(AudioSystem* audio, int32_t groupIndex) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
     DataWin* dw = audio->dw;
@@ -1307,6 +1342,17 @@ static bool maSetGroupGainState(AudioSystem* audio, int32_t groupIndex, const Au
     }
     if (groupIndex >= (int32_t)audio->groupGainCount) return false;
     audio->groupGains[groupIndex] = *gain;
+    // Mirror maSetGroupGain: writing a group gain tuple physically reapplies
+    // to every active voice in the group. Restore-time realization computes
+    // voice volumes while the target still carries pre-restore group gains,
+    // so skipping this reapplication would leave static voices wrong
+    // indefinitely (per-frame fading only re-applies while a fade runs).
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    repeat(MAX_SOUND_INSTANCES, i) {
+        SoundInstance* inst = &ma->instances[i];
+        if (inst->active && AudioSystem_soundGroup(audio, inst->soundIndex) == groupIndex)
+            ma_sound_set_volume(&inst->maSound, inst->currentGain * AudioSystem_soundGroupGain(audio, inst->soundIndex));
+    }
     return true;
 }
 static uint64_t maGetLoadedAudioGroupMask(AudioSystem* audio) {
@@ -1368,6 +1414,7 @@ static MaAudioSystem* MaAudioSystem_createWithMode(DataWin* dataWin, bool noDevi
     maAudioSystemVtable.setGroupGain = maSetGroupGain;
     maAudioSystemVtable.groupLoad = maGroupLoad;
     maAudioSystemVtable.groupIsLoaded = maGroupIsLoaded;
+    maAudioSystemVtable.groupIsUsable = maGroupIsUsable;
     maAudioSystemVtable.stopGroup = maStopGroup;
     maAudioSystemVtable.createStream = maCreateStream;
     maAudioSystemVtable.destroyStream = maDestroyStream;

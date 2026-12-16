@@ -122,6 +122,12 @@ typedef struct {
     void (*setGroupGain)(AudioSystem* audio, int32_t groupIndex, float gain, uint32_t timeMs);
     void (*groupLoad)(AudioSystem* audio, int32_t groupIndex);
     bool (*groupIsLoaded)(AudioSystem* audio, int32_t groupIndex);
+    // Exact-state restore predicate: true only when the group table slot holds
+    // a real parsed group object. Distinct from groupIsLoaded, which keeps
+    // GameMaker-visible attempted-semantics (a missing file or parse failure
+    // still counts as "loaded" there); semantic restore prevalidation must
+    // never treat those degenerate outcomes as usable.
+    bool (*groupIsUsable)(AudioSystem* audio, int32_t groupIndex);
     void (*stopGroup)(AudioSystem* audio, int32_t groupIndex);
     int32_t (*createStream)(AudioSystem* audio, const char* filename);
     bool (*destroyStream)(AudioSystem* audio, int32_t streamIndex);

@@ -21,6 +21,7 @@ static bool audi_capabilities_complete(const AudioSystem *audio) {
          audio->vtable->getTrackPositions != NULL &&
          audio->vtable->groupLoad != NULL &&
          audio->vtable->groupIsLoaded != NULL &&
+         audio->vtable->groupIsUsable != NULL &&
          audio->vtable->playSoundWithInstanceId != NULL &&
          audio->vtable->setTrackPosition != NULL &&
          audio->vtable->setSoundPitch != NULL &&
@@ -36,6 +37,7 @@ static bool audi_capabilities_complete(const AudioSystem *audio) {
          audio->vtable->setGroupGainState != NULL &&
          audio->vtable->getLoadedAudioGroupMask != NULL &&
          audio->vtable->getVoiceGmlPaused != NULL &&
+         audio->vtable->setEnginePaused != NULL &&
          audio->vtable->setVoiceFadeState != NULL;
 }
 
