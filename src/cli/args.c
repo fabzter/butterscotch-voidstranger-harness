@@ -319,6 +319,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"test-enable-autosave-trigger", no_argument, nullptr, 1037},
       {"semantic-cold-start-ready-file", required_argument, nullptr, 1038},
       {"bundle-include-file", required_argument, nullptr, 1039},
+      {"test-save-state-memory-log", no_argument, nullptr, 1041},
 #if ENABLE_P1B_SPIKES
       {"spike-graph-dump", required_argument, nullptr, 1022},
       {"spike-graph-dump-frame", required_argument, nullptr, 1023},
@@ -820,6 +821,9 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       break;
     case 1031:
       args->restoreSemanticSnapshotPath = optarg;
+      break;
+    case 1041:
+      args->testSaveStateMemoryLog = true;
       break;
     case 1032: {
       char *endPtr;
@@ -1327,6 +1331,13 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       args->saveStateDir == nullptr) {
     logError(
         "--test-fail-save-state-flush-operation requires --save-state-dir\n");
+    exit(1);
+  }
+
+  if (args->testSaveStateMemoryLog &&
+      (args->saveStateDir == nullptr || args->saveStateProtocolVersion != 2)) {
+    logError("--test-save-state-memory-log requires --save-state-dir and "
+             "--save-state-protocol v2\n");
     exit(1);
   }
 

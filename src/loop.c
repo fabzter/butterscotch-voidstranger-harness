@@ -700,6 +700,52 @@ static bool saveStateFlushRecordings(void) {
     return true;
 }
 
+static bool saveStateValidateRecordingSegmentInvariant(int32_t boundaryFrame) {
+    if (globalInputRecording == nullptr || globalTimeRecording == nullptr) return false;
+    int32_t inputLength = (int32_t) arrlen(globalInputRecording->recordedFrames);
+    int32_t timeLength = (int32_t) arrlen(globalTimeRecording->recordedFrames);
+    int64_t inputEnd = (int64_t) globalInputRecording->recordingSegmentStartFrame + inputLength;
+    int64_t timeEnd = (int64_t) globalTimeRecording->recordingSegmentStartFrame + timeLength;
+    if (inputEnd != (int64_t) boundaryFrame || timeEnd != (int64_t) boundaryFrame) {
+        logError("SaveState: recording segment invariant failed at boundary %d "
+            "(input [%d,%d), time [%d,%d)); refusing request publication\n",
+            (int) boundaryFrame,
+            (int) globalInputRecording->recordingSegmentStartFrame, (int) inputEnd,
+            (int) globalTimeRecording->recordingSegmentStartFrame, (int) timeEnd);
+        return false;
+    }
+    return true;
+}
+
+// The controller has durably accepted the flushed segment when response.ok
+// arrives. Only then may the mutable recorder drop it: rejection/timeout keeps
+// the same growing segment so a later accepted boundary still forms one
+// contiguous immutable chain.
+static bool saveStateCutRecordingsAtAcceptedBoundary(const CommandLineArgs* args,
+    const char* operationName, int32_t boundaryFrame) {
+    int32_t inputBefore = (int32_t) arrlen(globalInputRecording->recordedFrames);
+    int32_t timeBefore = (int32_t) arrlen(globalTimeRecording->recordedFrames);
+    size_t rssBefore = args->testSaveStateMemoryLog ? get_used_memory() : 0;
+    bool inputOk = InputRecording_beginNewSegment(globalInputRecording, boundaryFrame);
+    bool timeOk = TimeRecording_beginNewSegment(globalTimeRecording, boundaryFrame);
+    int32_t inputAfter = (int32_t) arrlen(globalInputRecording->recordedFrames);
+    int32_t timeAfter = (int32_t) arrlen(globalTimeRecording->recordedFrames);
+    size_t rssAfter = args->testSaveStateMemoryLog ? get_used_memory() : 0;
+    if (args->testSaveStateMemoryLog) {
+        logInfo("SaveState: memory-evidence boundary %d %s input frames %d->%d time frames %d->%d rss bytes %zu->%zu\n",
+            (int) boundaryFrame, operationName,
+            (int) inputBefore, (int) inputAfter,
+            (int) timeBefore, (int) timeAfter,
+            rssBefore, rssAfter);
+    }
+    if (!inputOk || !timeOk) {
+        logError("SaveState: accepted %s boundary %d could not cut both recording segments\n",
+            operationName, (int) boundaryFrame);
+        return false;
+    }
+    return true;
+}
+
 static void saveStateRemoveControlFile(const char* controlDir, const char* leaf) {
     char* path = saveStateJoinPath(controlDir, leaf);
     remove(path);
@@ -1049,8 +1095,11 @@ static bool saveStateWriteRequestV2(const CommandLineArgs* args, const char* ope
             fputs(",\"selected_slot\":", file);
             saveStateWriteJsonString(file, slotId);
         }
-        fprintf(file, ",\"frame_count\":%d,\"runner_frame\":%d,\"virtual_time_base_ms\":%.17g,\"input_log\":",
+        fprintf(file, ",\"frame_count\":%d,\"runner_frame\":%d,\"virtual_time_base_ms\":%.17g,",
             (int) frameCount, (int) runner->frameCount, virtualTimeBaseMs);
+        fprintf(file, "\"input_segment_start_frame\":%d,\"time_segment_start_frame\":%d,\"input_log\":",
+            globalInputRecording != nullptr ? (int) globalInputRecording->recordingSegmentStartFrame : 0,
+            globalTimeRecording != nullptr ? (int) globalTimeRecording->recordingSegmentStartFrame : 0);
         saveStateWriteJsonString(file, args->recordInputsPath != nullptr ? args->recordInputsPath : "");
         fputs(",\"time_log\":", file);
         saveStateWriteJsonString(file, args->timeLogPath != nullptr ? args->timeLogPath : "");
@@ -1540,6 +1589,11 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     uint64_t waitStart = nowNanos();
     bool injectedFlushFailure = args->testFailSaveStateFlushOperation != nullptr &&
         strcmp(args->testFailSaveStateFlushOperation, operationName) == 0;
+    if (!isSelect && !saveStateValidateRecordingSegmentInvariant(recordingFrameCount)) {
+        logError("SaveState: v2 %s operation aborted before request publication by recording segment invariant failure\n",
+            operationName);
+        return SAVE_STATE_V2_NOT_STARTED;
+    }
     if (!isSelect && (injectedFlushFailure || !saveStateFlushRecordings())) {
         if (injectedFlushFailure) {
             logError("SaveState: v2 %s operation aborted before request publication by injected recording-flush fault\n",
@@ -1616,6 +1670,14 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
 
         if (result == SAVE_STATE_RESPONSE_OK) {
             outcome = SAVE_STATE_V2_ACCEPTED;
+            if (isCaptureOp && !saveStateCutRecordingsAtAcceptedBoundary(args, operationName, recordingFrameCount)) {
+                // The invariant was validated before publication, so failure
+                // here denotes an engine ownership bug rather than controller
+                // behavior. The checkpoint is already durable; keep the
+                // continuation truthful but loud instead of pretending the
+                // memory-bounding cut happened.
+                logError("SaveState: continuing after accepted %s with an uncut recording segment\n", operationName);
+            }
         } else if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
             logWarn("SaveState: timed out waiting for v2 %s controller response; resuming unchanged\n", operationName);
             saveStateRemoveControlFile(controlDir, "request.json");
@@ -1811,11 +1873,12 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // once per prepare -> commit window.
     AudioInstallStaging_clear(&audioInstallStaging);
     if (installResult.code == INSTALL_RESULT_OK) {
-        // Recorder reload reconciliation (R7): the live recordings are
-        // replaced by the checkpoint's exact 0..N-1 prefix (plus the init
-        // TimeFrame) and resume in live-record mode BEFORE the commit is
-        // acknowledged. The reload validates the checkpoint artifacts against
-        // the restored frame count before mutating anything, so a failure
+        // Segmented recorder reconciliation: the live recordings retain no
+        // O(N) prefix at all. The checkpoint artifact proves lineage up to
+        // terminal frame N-1, only that terminal frame is retained as the
+        // continuation anchor, and live recording resumes at frame N BEFORE
+        // the commit is acknowledged. Re-anchor validation happens before
+        // mutating anything, so a failure
         // here means the commit cannot produce truthful lineage: like every
         // other post-teardown failure the live continuation is already gone,
         // so this shares the D8 shape - suppressed shutdown writes, failure
@@ -1837,17 +1900,17 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             reloadFailureDetail = "restore_plan.json carries no time_log_path for an actively recording engine";
         }
         if (!reloadFailed && inputRecordingPath != nullptr && globalInputRecording != nullptr && globalInputRecording->isRecording) {
-            if (!InputRecording_reloadFromCheckpoint(globalInputRecording, inputRecordingPath,
+            if (!InputRecording_reanchorAtCheckpoint(globalInputRecording, inputRecordingPath,
                     globalInputRecording->recordFilePath, runner->frameCount, oracleContinuation)) {
                 reloadFailed = true;
-                reloadFailureDetail = "input recording checkpoint reload failed";
+                reloadFailureDetail = "input recording checkpoint re-anchor failed";
             }
         }
         if (!reloadFailed && timeLogPath != nullptr && globalTimeRecording != nullptr && globalTimeRecording->isRecording) {
-            if (!TimeRecording_reloadFromCheckpoint(globalTimeRecording, timeLogPath,
+            if (!TimeRecording_reanchorAtCheckpoint(globalTimeRecording, timeLogPath,
                     globalTimeRecording->recordFilePath, runner->frameCount, oracleContinuation)) {
                 reloadFailed = true;
-                reloadFailureDetail = "time recording checkpoint reload failed";
+                reloadFailureDetail = "time recording checkpoint re-anchor failed";
             }
         }
         if (reloadFailed) {
@@ -1881,16 +1944,16 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         // index frame -1.
         if (oracleContinuation && snapshot->audi != nullptr) {
             semanticRebuildVirtualAudioFromAudi(runner, snapshot->audi);
-        } else if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording != nullptr &&
-                globalTimeRecording->playbackFrames != nullptr &&
-                globalTimeRecording->playbackFrameCount >= runner->frameCount) {
-            const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
-            arrfree(runner->virtualAudioPositions);
-            runner->virtualAudioPositions = nullptr;
-            repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
-                arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+        } else if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording != nullptr) {
+            const TimeFrame* terminalTimeFrame = TimeRecording_terminalContinuationFrame(globalTimeRecording);
+            if (terminalTimeFrame != nullptr) {
+                arrfree(runner->virtualAudioPositions);
+                runner->virtualAudioPositions = nullptr;
+                repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
+                    arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+                }
+                runner->virtualAudioPositionsActive = true;
             }
-            runner->virtualAudioPositionsActive = true;
         }
 
         // Held-input neutralization (R5): capture the snapshot-held input set
@@ -3369,31 +3432,32 @@ int loop(CommandLineArgs args, const char *argv0) {
                 SemanticSnapshot_free(coldSnapshot);
                 exit(1);
             }
-            if (!InputRecording_reloadFromCheckpoint(globalInputRecording,
+            if (!InputRecording_reanchorAtCheckpoint(globalInputRecording,
                     args.semanticSeedInputRecordingPath, globalInputRecording->recordFilePath,
                     runner->frameCount, oracleContinuation)) {
-                logError("Semantic cold start input recording seed reload failed\n");
+                logError("Semantic cold start input recording seed re-anchor failed\n");
                 SemanticSnapshot_free(coldSnapshot);
                 exit(1);
             }
-            if (!TimeRecording_reloadFromCheckpoint(globalTimeRecording,
+            if (!TimeRecording_reanchorAtCheckpoint(globalTimeRecording,
                     args.semanticSeedTimeLogPath, globalTimeRecording->recordFilePath,
                     runner->frameCount, oracleContinuation)) {
-                logError("Semantic cold start time recording seed reload failed\n");
+                logError("Semantic cold start time recording seed re-anchor failed\n");
                 SemanticSnapshot_free(coldSnapshot);
                 exit(1);
             }
             if (oracleContinuation && coldSnapshot->audi != nullptr) {
                 semanticRebuildVirtualAudioFromAudi(runner, coldSnapshot->audi);
-            } else if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording->playbackFrames != nullptr &&
-                globalTimeRecording->playbackFrameCount >= runner->frameCount) {
-                const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
-                arrfree(runner->virtualAudioPositions);
-                runner->virtualAudioPositions = nullptr;
-                repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
-                    arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+            } else if (oracleContinuation && runner->frameCount > 0) {
+                const TimeFrame* terminalTimeFrame = TimeRecording_terminalContinuationFrame(globalTimeRecording);
+                if (terminalTimeFrame != nullptr) {
+                    arrfree(runner->virtualAudioPositions);
+                    runner->virtualAudioPositions = nullptr;
+                    repeat(arrlen(terminalTimeFrame->audioTrackPositions), positionIndex) {
+                        arrput(runner->virtualAudioPositions, terminalTimeFrame->audioTrackPositions[positionIndex]);
+                    }
+                    runner->virtualAudioPositionsActive = true;
                 }
-                runner->virtualAudioPositionsActive = true;
             }
             runner->timeEventRecordingEnabled = globalTimeRecording->isRecording;
             Runner_clearObservedRandomizeSeeds(runner);
