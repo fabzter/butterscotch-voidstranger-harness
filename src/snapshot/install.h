@@ -71,14 +71,19 @@ void PreparedSemanticSnapshot_free(struct PreparedSemanticSnapshot *prepared);
  * Runner_rebaseVirtualTimeRelease this intentionally accepts a still frame-
  * locked runner: the restore controller chooses both anchors at the handback
  * boundary, while the frame lock itself remains owned by the release path. */
-void SemanticInstall_rebaseVirtualTimeRelease(
-    struct Runner *runner, uint64_t realtimeAnchorNanos,
-    uint64_t monotonicAnchorNanos);
+void SemanticInstall_rebaseVirtualTimeRelease(struct Runner *runner,
+                                              uint64_t realtimeAnchorNanos,
+                                              uint64_t monotonicAnchorNanos);
 
 /* Test-only fault injection selector for the handshake stage matrix. The
- * stage string is one of "preflight", "staging", "post-teardown", or
- * "surface-alloc" (the decode stage is injected at the vssnap_read_semantic
- * call site); nullptr clears. Production runs never call this. */
+ * stage string is one of "preflight", "staging", "post-teardown",
+ * "surface-alloc", or "audio-realize" (the decode stage is injected at the
+ * vssnap_read_semantic call site); nullptr clears. Production runs never call
+ * this. */
 void SemanticInstall_setTestFaultStage(const char *stage);
+
+/* Read-only query for test-only backend adapter injection points. Returns
+ * false in production because the selector is never set there. */
+bool SemanticInstall_testFaultActive(const char *stage);
 
 #endif /* BUTTERSCOTCH_SNAPSHOT_INSTALL_H */

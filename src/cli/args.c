@@ -56,8 +56,8 @@ static int scanScreenshotIntConversions(const char *pattern) {
       return -1;
     if (*cursor == '%')
       continue;
-    while (*cursor == '-' || *cursor == '+' || *cursor == '0' || *cursor == ' ' ||
-           *cursor == '#') {
+    while (*cursor == '-' || *cursor == '+' || *cursor == '0' ||
+           *cursor == ' ' || *cursor == '#') {
       cursor++;
     }
     if (*cursor == '*')
@@ -797,12 +797,13 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       if (strcmp(optarg, "decode") != 0 && strcmp(optarg, "preflight") != 0 &&
           strcmp(optarg, "staging") != 0 &&
           strcmp(optarg, "post-teardown") != 0 &&
-          strcmp(optarg, "surface-alloc") != 0) {
+          strcmp(optarg, "surface-alloc") != 0 &&
+          strcmp(optarg, "audio-realize") != 0) {
         logError(
             "Invalid --test-fail-semantic-install-stage value '%s' "
-            "(expected decode|preflight|staging|post-teardown|surface-alloc)\n",
+            "(expected decode|preflight|staging|post-teardown|surface-alloc|"
+            "audio-realize)\n",
             optarg);
-        exit(1);
       }
       args->testFailSemanticInstallStage = optarg;
       break;

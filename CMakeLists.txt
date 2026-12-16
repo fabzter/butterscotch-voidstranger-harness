@@ -480,6 +480,7 @@ add_library(butterscotch_snapshot_core STATIC
   src/snapshot/capture_audio.c
     src/snapshot/capture_semantic.c
     src/snapshot/install.c
+    src/snapshot/install_fault.c
     src/snapshot/teardown.c
     src/snapshot/failure_report.c
 )
@@ -1218,6 +1219,7 @@ if(PLATFORM STREQUAL "cli")
     add_executable(test_audio_restore
         tests/test_audio_restore.c
         src/snapshot/capture_audio.c
+        src/snapshot/install_fault.c
         src/audio/miniaudio/ma_audio_system.c
         src/log.c
         src/stb_ds.c
@@ -1689,6 +1691,7 @@ if(PLATFORM STREQUAL "cli")
         src/snapshot/capture_surfaces_meta.c
         src/snapshot/capture_semantic.c
         src/snapshot/install.c
+        src/snapshot/install_fault.c
         src/snapshot/teardown.c
         src/gml_array.c
         src/gml_method.c

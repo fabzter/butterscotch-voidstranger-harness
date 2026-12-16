@@ -732,10 +732,9 @@ static bool install_resolve_tile(DataWin *donor, const VssnapRoomRebind *rebind,
   return true;
 }
 
-static bool install_validate_tilemap_rebind(DataWin *donor,
-                                            const VssnapRoomTilemapData *tilemap,
-                                            bool dynamicLayer,
-                                            CaptureInstancesError *error) {
+static bool install_validate_tilemap_rebind(
+    DataWin *donor, const VssnapRoomTilemapData *tilemap, bool dynamicLayer,
+    CaptureInstancesError *error) {
   const VssnapRoomRebind *rebind = &tilemap->rebind;
   if (!rebind->present) {
     return install_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
@@ -884,8 +883,9 @@ static bool install_materialize_element(PreparedSemanticSnapshot *prepared,
       }
       // Correctly implemented copy-on-write means a borrowed parsed tile can no
       // longer diverge from donor memory at runtime. If such divergence is
-      // serialized anyway, the wire bytes are the semantic state and must not be
-      // silently discarded: install them as the owned persisted-parsed shape.
+      // serialized anyway, the wire bytes are the semantic state and must not
+      // be silently discarded: install them as the owned persisted-parsed
+      // shape.
       out->tileElement = (RoomTile *)calloc(1, sizeof(*out->tileElement));
       if (out->tileElement == nullptr)
         return install_error(error, CAPTURE_INSTANCES_ERROR_OUT_OF_MEMORY,
@@ -1996,7 +1996,8 @@ static bool install_validate_render_state(const SemanticSnapshot *snapshot,
         "is %s",
         featureBit ? "set" : "clear", hasRndr ? "present" : "absent");
   }
-  if (!hasRndr) return true;
+  if (!hasRndr)
+    return true;
   if (snapshot->rndrBytes == nullptr || snapshot->rndrLen == 0 ||
       snapshot->rndr == nullptr) {
     return install_error(
@@ -2108,27 +2109,10 @@ static bool install_prepare_validate_inputs(Runner *runner,
   return true;
 }
 
-/* Test-only fault injection for the restore-handshake stage matrix. The
- * stage string is process-global because the CLI parse layer and the control
- * boundary live in different translation units; production runs never set it.
- * "preflight" and "staging" fail the prepare pipeline at their stage
- * boundaries; "post-teardown" fails commit at entry, immediately after the
- * ordered teardown has already destroyed the live semantic world;
- * "surface-alloc" fails after the ownership transfer immediately before the
- * surface backend allocation hook. */
-static char installTestFaultStage[32] = "";
-
-void SemanticInstall_setTestFaultStage(const char *stage) {
-  if (stage == nullptr) {
-    installTestFaultStage[0] = '\0';
-    return;
-  }
-  snprintf(installTestFaultStage, sizeof(installTestFaultStage), "%s", stage);
-}
-
+/* The selector storage and public API live in install_fault.c so backend
+ * adapters can query it without linking the whole object-graph installer. */
 static bool install_test_fault_active(const char *stage) {
-  return installTestFaultStage[0] != '\0' &&
-         strcmp(installTestFaultStage, stage) == 0;
+  return SemanticInstall_testFaultActive(stage);
 }
 
 PreparedSemanticSnapshot *

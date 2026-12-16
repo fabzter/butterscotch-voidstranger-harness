@@ -2,6 +2,7 @@
 
 #include "runner.h"
 #include "snapshot/capture_common.h"
+#include "snapshot/install.h"
 #include "stb_ds.h"
 
 #include <math.h>
@@ -16,8 +17,7 @@ static bool audi_error(CaptureInstancesError *error,
 static bool audi_capabilities_complete(const AudioSystem *audio) {
   return audio != NULL && audio->vtable != NULL &&
          audio->vtable->suspend != NULL && audio->vtable->resume != NULL &&
-         audio->vtable->stopAll != NULL &&
-         audio->vtable->stopSound != NULL &&
+         audio->vtable->stopAll != NULL && audio->vtable->stopSound != NULL &&
          audio->vtable->getTrackPositions != NULL &&
          audio->vtable->groupLoad != NULL &&
          audio->vtable->groupIsLoaded != NULL &&
@@ -63,7 +63,6 @@ void AudioInstallStaging_clear(AudioInstallStaging *staging) {
   }
   staging->stagedMask = 0;
 }
-
 
 static void audi_free(VssnapAudi *audi) {
   if (audi == NULL)
@@ -309,9 +308,9 @@ bool prepare_audio_install(Runner *runner, const SemanticSnapshot *snapshot,
   // references, group decodability, and per-voice audio entry coverage.
   const char *validation = vssnap_audi_validate_wire_shape(audi);
   if (validation != NULL)
-    return capture_common_error(
-        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-        "AUDI prevalidation failed: %s", validation);
+    return capture_common_error(error,
+                                CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                                "AUDI prevalidation failed: %s", validation);
   AudioSystem *audio = runner->audioSystem;
   if (!audi_capabilities_complete(audio))
     return audi_error(
@@ -396,9 +395,8 @@ bool prepare_audio_install(Runner *runner, const SemanticSnapshot *snapshot,
     bool isEmbedded = (sound->flags & AUDIO_ENTRY_FLAG_IS_EMBEDDED) != 0;
     bool isCompressed = (sound->flags & AUDIO_ENTRY_FLAG_IS_COMPRESSED) != 0;
     bool inAudo = !isRegular || isEmbedded || isCompressed;
-    if (inAudo &&
-        (sound->audioFile < 0 ||
-         (uint32_t)sound->audioFile >= groupObject->audo.count))
+    if (inAudo && (sound->audioFile < 0 ||
+                   (uint32_t)sound->audioFile >= groupObject->audo.count))
       return capture_common_error(
           error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
           "AUDI voice instance %d requires audio entry %d missing from "
@@ -433,8 +431,8 @@ bool quiesce_audio(Runner *runner, const SemanticSnapshot *snapshot,
   // honest about the continuation it replaces.
   audio->vtable->suspend(audio);
   AudioTrackPosition physical[VSSNAP_AUDI_MAX_VOICES];
-  int32_t physicalCount = audio->vtable->getTrackPositions(
-      audio, physical, VSSNAP_AUDI_MAX_VOICES);
+  int32_t physicalCount =
+      audio->vtable->getTrackPositions(audio, physical, VSSNAP_AUDI_MAX_VOICES);
   for (int32_t i = 0; i < physicalCount && i < (int32_t)VSSNAP_AUDI_MAX_VOICES;
        i++)
     audio->vtable->stopSound(audio, physical[i].instanceId);
@@ -485,9 +483,10 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
   // that skipped the quiesce hook still cannot leak voices absent from AUDI.
   audio->vtable->suspend(audio);
   AudioTrackPosition physical[VSSNAP_AUDI_MAX_VOICES];
-  int32_t physicalCount = audio->vtable->getTrackPositions(
-      audio, physical, VSSNAP_AUDI_MAX_VOICES);
-  for (int32_t i = 0; i < physicalCount && i < (int32_t)VSSNAP_AUDI_MAX_VOICES; i++)
+  int32_t physicalCount =
+      audio->vtable->getTrackPositions(audio, physical, VSSNAP_AUDI_MAX_VOICES);
+  for (int32_t i = 0; i < physicalCount && i < (int32_t)VSSNAP_AUDI_MAX_VOICES;
+       i++)
     audio->vtable->stopSound(audio, physical[i].instanceId);
   audio->vtable->stopAll(audio);
 
@@ -502,10 +501,9 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
       continue;
     if (audio->vtable->groupIsUsable(audio, (int32_t)group))
       continue;
-    DataWin *stagedObject =
-        staging != NULL && group < VSSNAP_AUDI_MAX_GROUPS
-            ? staging->groups[group]
-            : NULL;
+    DataWin *stagedObject = staging != NULL && group < VSSNAP_AUDI_MAX_GROUPS
+                                ? staging->groups[group]
+                                : NULL;
     if (stagedObject == NULL) {
       audio->vtable->resume(audio);
       return capture_common_error(
@@ -536,7 +534,8 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
     const VssnapAudiVoice *voice = &audi->voices[i];
     int32_t instanceId = audio->vtable->playSoundWithInstanceId(
         audio, voice->soundIndex, 0, voice->looping != 0, voice->instanceId);
-    if (instanceId != voice->instanceId) {
+    if (instanceId != voice->instanceId ||
+        SemanticInstall_testFaultActive("audio-realize")) {
       audio->vtable->resume(audio);
       return audi_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
                         "AUDI explicit-id voice realization failed");
