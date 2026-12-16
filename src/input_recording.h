@@ -252,7 +252,16 @@ AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording
 bool TimeRecording_writeFrame(FILE* file, const Runner* runner);
 bool TimeRecording_readFrame(FILE* file, Runner* runner);
 
-// ===[ Checkpoint recording reload (R7) ]===
+// ===[ Checkpoint recording reload (R7) — LEGACY, test-only ]===
+//
+// These monolithic-prefix reload APIs are the pre-segmentation (R7) restore
+// contract. Production semantic restores no longer use them: the live path
+// re-anchors via InputRecording_reanchorAtCheckpoint /
+// TimeRecording_reanchorAtCheckpoint (see "Segment-boundary ownership
+// operations" above), which installs only the terminal checkpoint frame as
+// the segment anchor and resumes recording at the restored frame count.
+// These R7 APIs are retained because the recording unit suites exercise their
+// dense-prefix semantics directly; they have no production caller.
 //
 // A semantic restore rewinds the simulation to a checkpoint captured at frame
 // N. The live recording objects can hold arbitrarily long foreign branch
