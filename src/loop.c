@@ -743,6 +743,33 @@ static bool saveStateCutRecordingsAtAcceptedBoundary(const CommandLineArgs* args
             operationName, (int) boundaryFrame);
         return false;
     }
+    // The controller has already hardened the copied segment. Truncate the
+    // mutable workspace to the now-empty current segment so live/ never
+    // masquerades as either an immutable checkpoint artifact or an abandoned
+    // pre-restore branch tail.
+    if (!InputRecording_save(globalInputRecording) || !TimeRecording_save(globalTimeRecording)) {
+        logError("SaveState: accepted %s boundary %d cut memory but failed to persist the empty current segment\n",
+            operationName, (int) boundaryFrame);
+        return false;
+    }
+    return true;
+}
+
+static bool saveStatePersistCurrentEmptySegment(const char* operationName, int32_t boundaryFrame) {
+    if (globalInputRecording == nullptr || globalTimeRecording == nullptr ||
+        (int32_t) arrlen(globalInputRecording->recordedFrames) != 0 ||
+        (int32_t) arrlen(globalTimeRecording->recordedFrames) != 0 ||
+        globalInputRecording->recordingSegmentStartFrame != boundaryFrame ||
+        globalTimeRecording->recordingSegmentStartFrame != boundaryFrame) {
+        logError("SaveState: accepted %s boundary %d does not have an empty current recording segment\n",
+            operationName, (int) boundaryFrame);
+        return false;
+    }
+    if (!InputRecording_save(globalInputRecording) || !TimeRecording_save(globalTimeRecording)) {
+        logError("SaveState: accepted %s boundary %d failed to persist the empty current recording segment\n",
+            operationName, (int) boundaryFrame);
+        return false;
+    }
     return true;
 }
 
@@ -1677,6 +1704,14 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
                 // continuation truthful but loud instead of pretending the
                 // memory-bounding cut happened.
                 logError("SaveState: continuing after accepted %s with an uncut recording segment\n", operationName);
+            }
+            if (isLoad &&
+                !saveStatePersistCurrentEmptySegment(operationName, recordingFrameCount)) {
+                // Restore commit and re-anchor already succeeded. The durable
+                // checkpoint is correct; this warning owns the mutable live/
+                // workspace invariant separately instead of rolling back a
+                // successful restore over a workspace-write problem.
+                logError("SaveState: continuing after accepted load with stale mutable live recording artifacts\n");
             }
         } else if (result == SAVE_STATE_RESPONSE_TIMEOUT) {
             logWarn("SaveState: timed out waiting for v2 %s controller response; resuming unchanged\n", operationName);
