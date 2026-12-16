@@ -558,52 +558,232 @@ static int spawn_engine(EngineArgs *args, const char *runLogPath,
 
 /* ====[ recording analysis helpers ]==== */
 
-/* Byte-prefix proof: the reloaded live recording must carry the checkpoint's
- * frames verbatim. Both files are written by the same engine JsonWriter in
- * dense frame order, so the checkpoint file's byte content (minus the final
- * closing braces/newline) is an exact prefix of the live file's frame stream
- * when the lineage is truthful. Returns false on any divergence. */
-static bool frames_byte_prefix_match(const char *checkpointPath,
-                                     const char *livePath,
-                                     int32_t checkpointFrameCount) {
-  size_t checkpointLen = 0;
-  size_t liveLen = 0;
-  char *checkpoint = read_entire_file(checkpointPath, &checkpointLen);
-  char *live = read_entire_file(livePath, &liveLen);
-  if (checkpoint == nullptr || live == nullptr) {
-    free(checkpoint);
-    free(live);
+/* Segmented lineage proof helpers. The recorder no longer carries a full
+ * 0..N-1 prefix after a restore: each accepted capture owns exactly one
+ * immutable absolute-key segment, and the live file owns only the uncut tail.
+ * These helpers scan the writer-produced JSON containers byte-wise, verify
+ * that a chain of slot-specific segments covers 0..expected-1 exactly once,
+ * and reconstruct the canonical dense-v2 monolith by concatenating the exact
+ * frame-object byte slices. Strictly parsing that reconstruction with the
+ * production player is the non-vacuous proof that no frames were lost,
+ * duplicated, reordered, or spliced across the rewind lineage. */
+
+typedef struct {
+  int32_t frame;
+  char *objectBytes;
+  size_t objectLen;
+} RecordingFrameSlice;
+
+typedef struct {
+  char *prefixBytes;
+  size_t prefixLen;
+  RecordingFrameSlice slices[4096];
+  int32_t sliceCount;
+} RecordingSegmentSlices;
+
+static void recording_segment_slices_free(RecordingSegmentSlices *slices) {
+  if (slices == nullptr)
+    return;
+  free(slices->prefixBytes);
+  slices->prefixBytes = nullptr;
+  for (int32_t i = 0; i < slices->sliceCount; i++) {
+    free(slices->slices[i].objectBytes);
+    slices->slices[i].objectBytes = nullptr;
+  }
+  slices->sliceCount = 0;
+}
+
+/* Extract the byte span through the opening brace of "frames" as the
+ * canonical prefix (this carries version plus, for time logs, boot/init
+ * provenance) and each frame object as an exact byte slice. The scanner is
+ * generic JSON object matching rather than a line-format assumption, but it
+ * deliberately preserves the exact object bytes instead of reserializing. */
+static bool recording_segment_extract_slices(const char *path,
+                                             RecordingSegmentSlices *out) {
+  memset(out, 0, sizeof(*out));
+  size_t len = 0;
+  char *contents = (char *)read_entire_file(path, &len);
+  if (contents == nullptr)
+    return false;
+  char *framesKey = strstr(contents, "\"frames\":{");
+  if (framesKey == nullptr) {
+    free(contents);
     return false;
   }
-  // Locate the closing of the frames object in the checkpoint. The frames
-  // object ends at the last '}' before the document's own closing brace:
-  // layout is {"version":N,"frames":{ ... }} optionally followed by nothing.
-  // Walk back over trailing whitespace and the two closing braces.
-  if (checkpointLen < 8 || liveLen < 8 || liveLen < checkpointLen) {
-    free(checkpoint);
-    free(live);
+  size_t openOffset = (size_t)(framesKey - contents) + strlen("\"frames\":");
+  if (openOffset >= len || contents[openOffset] != '{') {
+    free(contents);
     return false;
   }
-  size_t end = checkpointLen;
-  while (end > 0 && (checkpoint[end - 1] == '\n' ||
-                     checkpoint[end - 1] == '\r' || checkpoint[end - 1] == ' '))
-    end--;
-  // Strip the document-close '}' and frames-object-close '}'.
-  if (end < 2 || checkpoint[end - 1] != '}' || checkpoint[end - 2] != '}') {
-    free(checkpoint);
-    free(live);
+  out->prefixLen = openOffset + 1;
+  out->prefixBytes = (char *)malloc(out->prefixLen + 1);
+  if (out->prefixBytes == nullptr) {
+    free(contents);
     return false;
   }
-  size_t prefixLen = end - 2;
-  // The live document carries the same bytes for the shared prefix except
-  // that after frame N-1's object the live file continues with ','.
-  bool match = liveLen > prefixLen &&
-               memcmp(checkpoint, live, prefixLen) == 0 &&
-               live[prefixLen] == ',';
-  free(checkpoint);
-  free(live);
-  (void)checkpointFrameCount;
-  return match;
+  memcpy(out->prefixBytes, contents, out->prefixLen);
+  out->prefixBytes[out->prefixLen] = '\0';
+
+  size_t pos = out->prefixLen;
+  while (pos < len) {
+    while (pos < len && (contents[pos] == ' ' || contents[pos] == '\n' ||
+                         contents[pos] == '\r' || contents[pos] == '\t'))
+      pos++;
+    if (pos < len && contents[pos] == '}')
+      break;
+    if (pos >= len || contents[pos] != '"')
+      goto fail;
+    pos++;
+    size_t keyStart = pos;
+    while (pos < len && contents[pos] >= '0' && contents[pos] <= '9')
+      pos++;
+    if (pos == keyStart || pos >= len || contents[pos] != '"')
+      goto fail;
+    char keyText[32];
+    size_t keyLen = pos - keyStart;
+    if (keyLen == 0 || keyLen >= sizeof(keyText))
+      goto fail;
+    memcpy(keyText, contents + keyStart, keyLen);
+    keyText[keyLen] = '\0';
+    pos++;
+    while (pos < len && (contents[pos] == ' ' || contents[pos] == '\n' ||
+                         contents[pos] == '\r' || contents[pos] == '\t'))
+      pos++;
+    if (pos >= len || contents[pos] != ':')
+      goto fail;
+    pos++;
+    while (pos < len && (contents[pos] == ' ' || contents[pos] == '\n' ||
+                         contents[pos] == '\r' || contents[pos] == '\t'))
+      pos++;
+    if (pos >= len || contents[pos] != '{' || out->sliceCount >= 4096)
+      goto fail;
+
+    size_t objectStart = pos;
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    while (pos < len) {
+      char c = contents[pos++];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        inString = true;
+      } else if (c == '{') {
+        depth++;
+      } else if (c == '}') {
+        depth--;
+        if (depth == 0)
+          break;
+      }
+    }
+    if (depth != 0)
+      goto fail;
+    size_t objectLen = pos - objectStart;
+    long frame = strtol(keyText, nullptr, 10);
+    out->slices[out->sliceCount].frame = (int32_t)frame;
+    out->slices[out->sliceCount].objectBytes = (char *)malloc(objectLen + 1);
+    if (out->slices[out->sliceCount].objectBytes == nullptr)
+      goto fail;
+    memcpy(out->slices[out->sliceCount].objectBytes, contents + objectStart,
+           objectLen);
+    out->slices[out->sliceCount].objectBytes[objectLen] = '\0';
+    out->slices[out->sliceCount].objectLen = objectLen;
+    out->sliceCount++;
+
+    while (pos < len && (contents[pos] == ' ' || contents[pos] == '\n' ||
+                         contents[pos] == '\r' || contents[pos] == '\t'))
+      pos++;
+    if (pos < len && contents[pos] == ',') {
+      pos++;
+      continue;
+    }
+    if (pos < len && contents[pos] == '}')
+      break;
+    goto fail;
+  }
+  free(contents);
+  return true;
+
+fail:
+  free(contents);
+  recording_segment_slices_free(out);
+  return false;
+}
+
+/* Validate a chain of absolute-key segments and write the canonical dense-v2
+ * monolith they uniquely determine. Contiguity starts at key zero, so a
+ * foreign-branch tail, overlap, gap, duplicate, or missing live tail all fail
+ * before any byte is emitted. */
+static bool write_stitched_recording(const char *outputPath,
+                                     const char *const *segmentPaths,
+                                     int32_t segmentCount,
+                                     int32_t expectedFrameCount) {
+  if (segmentCount <= 0 || segmentCount > 8)
+    return false;
+  RecordingSegmentSlices segments[8];
+  memset(segments, 0, sizeof(segments));
+  bool ok = false;
+  int32_t nextFrame = 0;
+  for (int32_t segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++) {
+    if (!recording_segment_extract_slices(segmentPaths[segmentIndex],
+                                          &segments[segmentIndex]))
+      goto done;
+    if (segmentIndex > 0 &&
+        (segments[segmentIndex].prefixLen != segments[0].prefixLen ||
+         memcmp(segments[segmentIndex].prefixBytes, segments[0].prefixBytes,
+                segments[0].prefixLen) != 0))
+      goto done;
+    for (int32_t sliceIndex = 0; sliceIndex < segments[segmentIndex].sliceCount;
+         sliceIndex++) {
+      if (segments[segmentIndex].slices[sliceIndex].frame != nextFrame)
+        goto done;
+      nextFrame++;
+    }
+  }
+  if (nextFrame != expectedFrameCount)
+    goto done;
+
+  FILE *out = fopen(outputPath, "wb");
+  if (out == nullptr)
+    goto done;
+  if (fwrite(segments[0].prefixBytes, 1, segments[0].prefixLen, out) !=
+      segments[0].prefixLen) {
+    fclose(out);
+    goto done;
+  }
+  bool firstFrame = true;
+  for (int32_t segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++) {
+    for (int32_t sliceIndex = 0; sliceIndex < segments[segmentIndex].sliceCount;
+         sliceIndex++) {
+      RecordingFrameSlice *slice = &segments[segmentIndex].slices[sliceIndex];
+      if (!firstFrame)
+        fputc(',', out);
+      firstFrame = false;
+      fprintf(out, "\"%d\":", (int)slice->frame);
+      if (fwrite(slice->objectBytes, 1, slice->objectLen, out) !=
+          slice->objectLen) {
+        fclose(out);
+        goto done;
+      }
+    }
+  }
+  fputs("}}\n", out);
+  if (fclose(out) != 0)
+    goto done;
+  ok = true;
+
+done:
+  for (int32_t segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++)
+    recording_segment_slices_free(&segments[segmentIndex]);
+  return ok;
 }
 
 /* Structural per-frame edge lookup: does the recorded frame carry keyCode in
@@ -648,8 +828,10 @@ static int32_t recording_frame_count(const char *path) {
  *  - exactly one request per op reaches the controller (consumed[] rewind
  *    immunity: inputFrameCount crosses 50/100/110 a second time post-rewind
  *    without re-firing)
- *  - the final live recordings' 0..99 frames are byte-equal to the slotA
- *    checkpoint (recorder reload prefix, no splice of the rewound replay)
+ *  - slotB/slotA/slotC plus the live tail form one exact contiguous
+ *    absolute-key recording chain (no foreign-branch splice, loss, overlap,
+ *    or duplication), and their exact frame bytes reconstruct a strict
+ *    dense-v2 monolith
  *  - post-restore request frame_count == runner_frame continuity
  *    (inputFrameCount == runner->frameCount reconciliation)
  *  - capture-restore-capture round trip: the slotC artifact captured after
@@ -773,33 +955,74 @@ static bool test_cross_branch_rewind(void) {
   }
   CHECK(foundC, "scenario A slotC capture request missing from controller log");
 
-  // Recorder reload lineage: the final live artifacts must carry the slotA
-  // checkpoint's exact 0..99 prefix byte-for-byte. A splice would carry the
-  // rewound-replay frames instead (neutral input replacing the checkpoint's
-  // key events), and any reload failure would have exited the child.
+  // Segmented recorder lineage: accepted captures own immutable absolute-key
+  // segments and the live path owns only the uncut tail. slotB is 0..49,
+  // slotA is 50..99, slotC is 100..119, and the live tail is 120..124. Their
+  // exact frame-object bytes must stitch into one strict contiguous dense-v2
+  // monolith; a rewind splice, overlap, gap, duplicate, missing tail, or a
+  // re-anchor at the wrong frame breaks that chain.
+  char firstSegmentInput[4096];
   char checkpointInput[4096];
+  char continuationInput[4096];
+  char firstSegmentTime[4096];
   char checkpointTime[4096];
+  char continuationTime[4096];
+  char stitchedInput[4096];
+  char stitchedTime[4096];
+  snprintf(firstSegmentInput, sizeof(firstSegmentInput),
+           "%s/slots/slotB/input_recording.json", saveStateDir);
   snprintf(checkpointInput, sizeof(checkpointInput),
            "%s/slots/slotA/input_recording.json", saveStateDir);
+  snprintf(continuationInput, sizeof(continuationInput),
+           "%s/slots/slotC/input_recording.json", saveStateDir);
+  snprintf(firstSegmentTime, sizeof(firstSegmentTime),
+           "%s/slots/slotB/time_log.json", saveStateDir);
   snprintf(checkpointTime, sizeof(checkpointTime),
            "%s/slots/slotA/time_log.json", saveStateDir);
+  snprintf(continuationTime, sizeof(continuationTime),
+           "%s/slots/slotC/time_log.json", saveStateDir);
+  snprintf(stitchedInput, sizeof(stitchedInput), "%s/stitched-input.json",
+           root);
+  snprintf(stitchedTime, sizeof(stitchedTime), "%s/stitched-time.json", root);
+  const char *inputSegments[] = {firstSegmentInput, checkpointInput,
+                                 continuationInput, liveInput};
+  const char *timeSegments[] = {firstSegmentTime, checkpointTime,
+                                continuationTime, liveTime};
+  CHECK(file_exists(firstSegmentInput),
+        "scenario A slotB checkpoint input segment missing");
   CHECK(file_exists(checkpointInput),
-        "scenario A slotA checkpoint input artifact missing");
+        "scenario A slotA checkpoint input segment missing");
+  CHECK(file_exists(continuationInput),
+        "scenario A slotC checkpoint input segment missing");
+  CHECK(file_exists(firstSegmentTime),
+        "scenario A slotB checkpoint time segment missing");
   CHECK(file_exists(checkpointTime),
-        "scenario A slotA checkpoint time artifact missing");
-  CHECK(frames_byte_prefix_match(checkpointInput, liveInput, 100),
-        "scenario A final input recording diverges from the slotA checkpoint "
-        "0..99 prefix (splice or no reload)");
-  CHECK(frames_byte_prefix_match(checkpointTime, liveTime, 100),
-        "scenario A final time log diverges from the slotA checkpoint 0..99 "
-        "prefix (splice or no reload)");
+        "scenario A slotA checkpoint time segment missing");
+  CHECK(file_exists(continuationTime),
+        "scenario A slotC checkpoint time segment missing");
+  CHECK(write_stitched_recording(stitchedInput, inputSegments, 4, 125),
+        "scenario A input segments do not form the exact contiguous 0..124 "
+        "lineage (splice, loss, overlap, duplicate, or wrong re-anchor)");
+  CHECK(write_stitched_recording(stitchedTime, timeSegments, 4, 125),
+        "scenario A time segments do not form the exact contiguous 0..124 "
+        "lineage (splice, loss, overlap, duplicate, or wrong re-anchor)");
 
-  // The continuation continued past the checkpoint prefix.
-  int32_t finalCount = recording_frame_count(liveInput);
-  CHECK(
-      finalCount >= 120,
-      "scenario A final input recording holds %d frames, expected at least 120",
-      (int)finalCount);
+  // Strict production parses are the non-vacuous oracle for the stitched
+  // reconstructions: canonical dense keys, internal frame ordering, input edge
+  // shape, and time init/random-seed continuity are all validated there.
+  int32_t finalCount = recording_frame_count(stitchedInput);
+  CHECK(finalCount == 125,
+        "scenario A stitched input recording strict count %d != 125",
+        (int)finalCount);
+  TimeRecording *stitchedTimeRecording =
+      TimeRecording_tryCreatePlayer(stitchedTime, nullptr);
+  CHECK(stitchedTimeRecording != nullptr,
+        "scenario A stitched time recording failed strict parse");
+  int32_t finalTimeCount = stitchedTimeRecording->playbackFrameCount;
+  TimeRecording_free(stitchedTimeRecording);
+  CHECK(finalTimeCount == 125,
+        "scenario A stitched time recording strict count %d != 125",
+        (int)finalTimeCount);
 
   // Capture-restore-capture round trip: slotC's artifact is a valid
   // 12-chunk semantic container whose SURF and RNDR chunks are present and
@@ -943,14 +1166,24 @@ static bool test_held_input_neutralization(void) {
         "scenario B load slotA fired %d times",
         controller_count_op(&controller, "load", "slotA"));
 
+  char checkpointInput[4096];
+  char stitchedInput[4096];
+  snprintf(checkpointInput, sizeof(checkpointInput),
+           "%s/slots/slotA/input_recording.json", saveStateDir);
+  snprintf(stitchedInput, sizeof(stitchedInput), "%s/stitched-input.json",
+           root);
+  const char *inputSegments[] = {checkpointInput, liveInput};
+  CHECK(write_stitched_recording(stitchedInput, inputSegments, 2, 125),
+        "scenario B checkpoint plus live input segments do not form the exact "
+        "contiguous 0..124 lineage");
   InputRecording *recording =
-      InputRecording_tryCreatePlayer(liveInput, nullptr);
+      InputRecording_tryCreatePlayer(stitchedInput, nullptr);
   CHECK(recording != nullptr,
-        "scenario B final input recording failed strict parse");
+        "scenario B stitched input recording failed strict parse");
   int32_t count = recording->playbackFrameCount;
   CHECK(
-      count >= 110,
-      "scenario B final input recording holds %d frames, expected at least 110",
+      count == 125,
+      "scenario B stitched input recording holds %d frames, expected 125",
       (int)count);
 
   // Frame 100 is the first stepped frame of the restored continuation:
