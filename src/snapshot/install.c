@@ -2097,6 +2097,14 @@ static bool install_prepare_validate_inputs(Runner *runner,
         "snapshot contains AUDI audio state but install plan lacks "
         "realizeAudio callback");
   }
+  if (snapshot->audi != nullptr &&
+      (plan == nullptr || plan->prepareAudio == nullptr ||
+       plan->quiesceAudio == nullptr)) {
+    return install_error(
+        error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+        "snapshot contains AUDI audio state but install plan lacks "
+        "prepareAudio/quiesceAudio callbacks");
+  }
   return true;
 }
 
@@ -2218,6 +2226,19 @@ Runner_prepareSemanticInstall(Runner *runner, const SemanticSnapshot *snapshot,
     return nullptr;
   }
   install_materialize_time(prepared, snapshot->time);
+
+  // Decode-before-commit media validation: the layer-3 audio hook proves
+  // required audiogroups decode and stages them for atomic install, so a
+  // known-missing audio dependency fails here, before any teardown or memory
+  // commit. Media hooks are unconditional-if-present and no-op for artifacts
+  // without the chunk.
+  if (plan != nullptr && plan->prepareAudio != nullptr) {
+    if (!plan->prepareAudio(runner, snapshot, plan->prepareAudioContext,
+                            error)) {
+      PreparedSemanticSnapshot_free(prepared);
+      return nullptr;
+    }
+  }
   return prepared;
 }
 
@@ -2444,6 +2465,15 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
         "snapshot contains AUDI audio state but install plan lacks "
         "realizeAudio callback");
   }
+  if (prepared->snapshot != nullptr && prepared->snapshot->audi != nullptr &&
+      (plan == nullptr || plan->prepareAudio == nullptr ||
+       plan->quiesceAudio == nullptr)) {
+    PreparedSemanticSnapshot_free(prepared);
+    return install_result(
+        INSTALL_RESULT_BACKEND_FAILURE,
+        "snapshot contains AUDI audio state but install plan lacks "
+        "prepareAudio/quiesceAudio callbacks");
+  }
 
   if (install_test_fault_active("post-teardown")) {
     // The commit-stage stub: this fires after the ordered teardown destroyed
@@ -2453,6 +2483,22 @@ InstallResult Runner_commitSemanticInstall(Runner *runner,
     return install_result(
         INSTALL_RESULT_BACKEND_FAILURE,
         "injected semantic install fault at stage post-teardown");
+  }
+
+  // Spec step 1: physical audio quiescence lands BEFORE the memory commit.
+  // The layer-3 hook suspends the backend and stops every physical voice so
+  // no stale voice can advance across the ownership transfer; the backend
+  // stays suspended until realizeAudio resumes it after realization. Failure
+  // here is still pre-commit, so the transfer below never runs with a live
+  // stale audio population behind it.
+  if (plan != nullptr && plan->quiesceAudio != nullptr) {
+    CaptureInstancesError error;
+    memset(&error, 0, sizeof(error));
+    if (!plan->quiesceAudio(runner, prepared->snapshot,
+                            plan->quiesceAudioContext, &error)) {
+      PreparedSemanticSnapshot_free(prepared);
+      return install_result(INSTALL_RESULT_BACKEND_FAILURE, error.message);
+    }
   }
 
   // The ordered handshake is prepare -> teardown -> commit. By the time this

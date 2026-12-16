@@ -13,7 +13,14 @@ struct PreparedSemanticSnapshot;
 /* Backend media realization hooks are injected by the layer-3 adapters. They
  * are deliberately part of the install plan so layer 2 remains backend-neutral.
  * Commit invokes installSurfaces first and installRenderState only after it
- * succeeds; audio realization remains a later-phase hook. */
+ * succeeds. The audio hooks split across the commit boundary per spec step 1:
+ * prepareAudio runs inside prepare (decode-before-commit group validation and
+ * staging), quiesceAudio runs inside commit BEFORE the memory transfer
+ * (suspend/stop of every physical voice), and realizeAudio runs after the
+ * transfer (explicit-id recreation and exact-state reconciliation). All three
+ * are required together whenever the snapshot carries an AUDI chunk; like the
+ * surface/render hooks they are unconditional-if-present and no-op for legacy
+ * artifacts without the chunk. */
 typedef bool (*InstallSemanticCallback)(struct Runner *runner,
                                         const SemanticSnapshot *snapshot,
                                         void *context,
@@ -24,6 +31,10 @@ typedef struct {
   void *installSurfacesContext;
   InstallSemanticCallback installRenderState;
   void *installRenderStateContext;
+  InstallSemanticCallback prepareAudio;
+  void *prepareAudioContext;
+  InstallSemanticCallback quiesceAudio;
+  void *quiesceAudioContext;
   InstallSemanticCallback realizeAudio;
   void *realizeAudioContext;
 } InstallPlan;

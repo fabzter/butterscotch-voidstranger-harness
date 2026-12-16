@@ -164,6 +164,20 @@ typedef struct {
     bool (*getVoiceGmlPaused)(AudioSystem* audio, int32_t instanceId, bool* outPaused);
     void (*setEnginePaused)(AudioSystem* audio, bool paused);
     bool (*setVoiceFadeState)(AudioSystem* audio, int32_t instanceId, const AudioTrackPosition* position);
+    // Parse one audio group file exactly as groupLoad would, WITHOUT installing
+    // it into the sparse group table and without marking the group attempted.
+    // Returns NULL when the AGPR entry is missing or the file is missing,
+    // unresolvable, or unparseable (the backend logs the precise reason).
+    // Semantic restore prevalidation uses this to prove required groups decode
+    // before memory commit without mutating the live continuation. The caller
+    // owns the returned object.
+    DataWin* (*parseGroupDetached)(AudioSystem* audio, int32_t groupIndex);
+    // Install one pre-parsed group object at its exact sparse index, freeing any
+    // prior object. Ownership of group transfers to the backend and the group is
+    // marked load-attempted. Semantic restore uses this to atomically install
+    // prevalidated groups during realization. groupIndex 0 is the donor itself
+    // and is never installable.
+    void (*installPreparedGroup)(AudioSystem* audio, int32_t groupIndex, DataWin* group);
 } AudioSystemVtable;
 
 // ===[ AudioSystem Base Struct ]===

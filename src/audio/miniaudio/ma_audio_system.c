@@ -1147,6 +1147,77 @@ static bool maGroupIsUsable(AudioSystem* audio, int32_t groupIndex) {
     return ma->base.audioGroups[groupIndex] != nullptr;
 }
 
+// Decode-before-commit group parse. This intentionally mirrors maGroupLoad's
+// path resolution and parser options exactly (keep both in sync), but returns
+// the parsed object to the caller instead of installing it: semantic restore
+// prevalidation must prove required groups decode before memory commit without
+// mutating the live continuation. Every failure (missing AGPR entry, missing
+// file, refused path resolution, parse failure) returns NULL with the precise
+// backend log warning; unlike maGroupLoad no empty shell is ever manufactured
+// here because prevalidation needs the truth, not the GML-visible fallback.
+static DataWin* maParseGroupDetached(AudioSystem* audio, int32_t groupIndex) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (groupIndex <= 0) return nullptr;
+    if (audio->dw == nullptr || audio->dw->agrp.count <= (uint32_t) groupIndex ||
+        audio->dw->agrp.audioGroups == nullptr) {
+        logWarn("Audio: Wanted to parse Audio Group %d for restore, but Audio Group %d does not exist in the AGPR!\n", groupIndex, groupIndex);
+        return nullptr;
+    }
+    AudioGroup* audioGroupEntry = &audio->dw->agrp.audioGroups[groupIndex];
+    char* buf;
+    if (audioGroupEntry->path == nullptr) {
+        int sz = snprintf(nullptr, 0, "audiogroup%d.dat", groupIndex);
+        buf = (char *)safeMalloc(sz + 1);
+        snprintf(buf, sz + 1, "audiogroup%d.dat", groupIndex);
+    } else {
+        size_t length = strlen(audioGroupEntry->path);
+        buf = (char *)safeMalloc(length + 1);
+        memcpy(buf, audioGroupEntry->path, length);
+        buf[length] = '\0';
+    }
+    FileSystem* fileSystem = ma->fileSystem;
+    if (!fileSystem->vtable->fileExists(fileSystem, buf)) {
+        logWarn("Audio: Wanted to parse Audio Group %d for restore, but Audio Group %d does not exist in the file system!\n", groupIndex, groupIndex);
+        free(buf);
+        return nullptr;
+    }
+    DataWinParserOptions options = {0};
+    options.parseAudo = true;
+    options.lazyLoadAudio = audio->dw->lazyLoadAudio;
+    if (audio->dw->mappedFile) options.loadType = DATAWINLOADTYPE_MAP_FILE;
+    char* resolvedGroupPath = fileSystem->vtable->resolvePath(fileSystem, buf);
+    free(buf);
+    if (resolvedGroupPath == nullptr) {
+        logWarn("Audio: path resolution refused audio group file for restore of group %d\n", groupIndex);
+        return nullptr;
+    }
+    // resolvedGroupPath ownership transfers into the parser.
+    return DataWin_parse(resolvedGroupPath, options);
+}
+
+// Atomic prevalidated-group install. The sparse arrays grow index-addressed
+// exactly like maGroupLoad so group indices never shift; any prior object
+// (a missing-file shell or a superseded parse) is freed before the transfer.
+// Index 0 is the donor data.win itself and is never installable.
+static void maInstallPreparedGroup(AudioSystem* audio, int32_t groupIndex, DataWin* group) {
+    MaAudioSystem* ma = (MaAudioSystem*) audio;
+    if (groupIndex <= 0 || group == nullptr) return;
+    if ((int32_t)arrlen(ma->audioGroupLoadAttempted) <= groupIndex) {
+        ptrdiff_t oldLen = arrlen(ma->audioGroupLoadAttempted);
+        arrsetlen(ma->audioGroupLoadAttempted, groupIndex + 1);
+        for (ptrdiff_t i = oldLen; i < arrlen(ma->audioGroupLoadAttempted); i++) ma->audioGroupLoadAttempted[i] = false;
+    }
+    if ((int32_t)arrlen(ma->base.audioGroups) <= groupIndex) {
+        ptrdiff_t oldLen = arrlen(ma->base.audioGroups);
+        arrsetlen(ma->base.audioGroups, groupIndex + 1);
+        for (ptrdiff_t i = oldLen; i < arrlen(ma->base.audioGroups); i++) ma->base.audioGroups[i] = nullptr;
+    }
+    if (ma->base.audioGroups[groupIndex] != nullptr && ma->base.audioGroups[groupIndex] != group)
+        DataWin_free(ma->base.audioGroups[groupIndex]);
+    ma->base.audioGroups[groupIndex] = group;
+    ma->audioGroupLoadAttempted[groupIndex] = true;
+}
+
 static void maStopGroup(AudioSystem* audio, int32_t groupIndex) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
     DataWin* dw = audio->dw;
@@ -1415,6 +1486,8 @@ static MaAudioSystem* MaAudioSystem_createWithMode(DataWin* dataWin, bool noDevi
     maAudioSystemVtable.groupLoad = maGroupLoad;
     maAudioSystemVtable.groupIsLoaded = maGroupIsLoaded;
     maAudioSystemVtable.groupIsUsable = maGroupIsUsable;
+    maAudioSystemVtable.parseGroupDetached = maParseGroupDetached;
+    maAudioSystemVtable.installPreparedGroup = maInstallPreparedGroup;
     maAudioSystemVtable.stopGroup = maStopGroup;
     maAudioSystemVtable.createStream = maCreateStream;
     maAudioSystemVtable.destroyStream = maDestroyStream;

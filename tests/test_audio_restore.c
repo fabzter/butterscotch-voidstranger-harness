@@ -373,12 +373,27 @@ static bool testAudioRoundTrip(bool enginePaused) {
   // rather than layering restored voices over it.
   int32_t stale = target.audio->vtable->playSound(target.audio, 0, 0, true);
   CHECK(stale >= 0, "target stale voice failed to start");
+  // runner->paused is the INST-restored semantic state; realize_audio itself
+  // must propagate it into backend enginePaused (no manual backend pre-seed).
   target.runner.paused = enginePaused;
-  if (enginePaused) target.audio->vtable->setEnginePaused(target.audio, true);
 
+  // The composed install protocol: prevalidation stages group parses before
+  // the commit boundary, quiescence stops the stale physical population, and
+  // realization consumes the staging atomically.
+  AudioInstallStaging staging;
+  AudioInstallStaging_init(&staging);
   memset(&error, 0, sizeof(error));
-  ok = realize_audio(&target.runner, &snapshot, nullptr, &error);
+  ok = prepare_audio_install(&target.runner, &snapshot, &staging, &error);
+  CHECK(ok, "AUDI prepare failed: %s", error.message);
+  memset(&error, 0, sizeof(error));
+  ok = quiesce_audio(&target.runner, &snapshot, &staging, &error);
+  CHECK(ok, "AUDI quiesce failed: %s", error.message);
+  memset(&error, 0, sizeof(error));
+  ok = realize_audio(&target.runner, &snapshot, &staging, &error);
   CHECK(ok, "AUDI realize failed: %s", error.message);
+  CHECK(staging.groups[2] == nullptr && (staging.stagedMask & 4u) == 0,
+        "realize did not consume the staged group-2 parse");
+  AudioInstallStaging_clear(&staging);
   CHECK(target.audio->vtable->groupIsLoaded(target.audio, 2),
         "cold restore did not preload sparse audio group 2");
   CHECK(arrlen(target.audio->audioGroups) == 3,

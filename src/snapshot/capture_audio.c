@@ -38,8 +38,32 @@ static bool audi_capabilities_complete(const AudioSystem *audio) {
          audio->vtable->getLoadedAudioGroupMask != NULL &&
          audio->vtable->getVoiceGmlPaused != NULL &&
          audio->vtable->setEnginePaused != NULL &&
-         audio->vtable->setVoiceFadeState != NULL;
+         audio->vtable->setVoiceFadeState != NULL &&
+         audio->vtable->parseGroupDetached != NULL &&
+         audio->vtable->installPreparedGroup != NULL;
 }
+bool capture_audio_backend_capable(const AudioSystem *audio) {
+  return audi_capabilities_complete(audio);
+}
+
+void AudioInstallStaging_init(AudioInstallStaging *staging) {
+  if (staging == NULL)
+    return;
+  memset(staging, 0, sizeof(*staging));
+}
+
+void AudioInstallStaging_clear(AudioInstallStaging *staging) {
+  if (staging == NULL)
+    return;
+  for (uint32_t i = 0; i < VSSNAP_AUDI_MAX_GROUPS; i++) {
+    if (staging->groups[i] != NULL) {
+      DataWin_free(staging->groups[i]);
+      staging->groups[i] = NULL;
+    }
+  }
+  staging->stagedMask = 0;
+}
+
 
 static void audi_free(VssnapAudi *audi) {
   if (audi == NULL)
@@ -263,16 +287,160 @@ bool capture_audio(Runner *runner, void *context, uint8_t **outBytes,
   return capture_common_finish_writer(&writer, outBytes, outLen, error, "AUDI");
 }
 
-bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
+bool prepare_audio_install(Runner *runner, const SemanticSnapshot *snapshot,
+                           void *context, CaptureInstancesError *error) {
+  if (error != NULL) {
+    error->code = CAPTURE_INSTANCES_ERROR_NONE;
+    error->message[0] = '\0';
+  }
+  if (runner == NULL || snapshot == NULL)
+    return audi_error(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+                      "prepare_audio_install invalid argument");
+  if (snapshot->audi == NULL)
+    return true; // Legacy artifacts carry no audio dependencies to stage.
+  const VssnapAudi *audi = snapshot->audi;
+  AudioInstallStaging *staging = (AudioInstallStaging *)context;
+  if (staging == NULL)
+    return audi_error(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+                      "AUDI install prevalidation requires staging storage");
+
+  // Decode-before-commit means every fallible audio dependency check happens
+  // here, never after memory commit: schema shape, backend capability, donor
+  // references, group decodability, and per-voice audio entry coverage.
+  const char *validation = vssnap_audi_validate_wire_shape(audi);
+  if (validation != NULL)
+    return capture_common_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "AUDI prevalidation failed: %s", validation);
+  AudioSystem *audio = runner->audioSystem;
+  if (!audi_capabilities_complete(audio))
+    return audi_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "AUDI restore requires complete exact-state audio capability hooks");
+  if (audio->fmodSystem != NULL)
+    return audi_error(error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+                      "AUDI restore hard-fails while fmodSystem is non-null");
+  if (audio->vtable->hasActiveStreams != NULL &&
+      audio->vtable->hasActiveStreams(audio))
+    return audi_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "AUDI stream table is hard-unsupported in the initial era");
+  const DataWin *donor = runner->dataWin;
+  const char *donorWhy = NULL;
+  if (!audi_validate_donor_state(donor, audi, &donorWhy))
+    return capture_common_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE, "%s", donorWhy);
+
+  // Stage every serialized loaded group that the live backend cannot already
+  // service. The skip-usable path is correctness-neutral (same donor files,
+  // deterministic parse) and avoids re-parsing hundreds of megabytes on warm
+  // restores. A group the backend cannot service is parsed detached here;
+  // failure is a pre-commit honest failure, never a post-commit surprise.
+  for (uint32_t group = 1; group < audi->groupCount && group < 64; group++) {
+    if ((audi->loadedAudioGroupMask & (UINT64_C(1) << group)) == 0)
+      continue;
+    if (audio->vtable->groupIsUsable(audio, (int32_t)group))
+      continue;
+    DataWin *parsed = audio->vtable->parseGroupDetached(audio, (int32_t)group);
+    if (parsed == NULL)
+      return capture_common_error(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "AUDI restore cannot decode required audiogroup %u: file missing, "
+          "unresolvable, or unparseable (see backend log)",
+          group);
+    if (staging->groups[group] != NULL)
+      DataWin_free(staging->groups[group]);
+    staging->groups[group] = parsed;
+    staging->stagedMask |= UINT64_C(1) << group;
+  }
+
+  // Every serialized voice must resolve its audio entry against the exact
+  // group object realization will use: the donor for group 0, a staged parse,
+  // or the already-usable backend object. This is also what catches the
+  // degenerate missing-file shell, whose empty audo cannot service entries.
+  for (uint32_t i = 0; i < audi->voiceCount; i++) {
+    const VssnapAudiVoice *voice = &audi->voices[i];
+    const Sound *sound = &donor->sond.sounds[voice->soundIndex];
+    int32_t groupIndex = sound->audioGroup;
+    const DataWin *groupObject = NULL;
+    if (groupIndex == 0) {
+      groupObject = donor;
+    } else {
+      if ((audi->loadedAudioGroupMask & (UINT64_C(1) << groupIndex)) == 0)
+        return capture_common_error(
+            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "AUDI voice instance %d references audiogroup %d absent from the "
+            "serialized loaded-group mask",
+            voice->instanceId, groupIndex);
+      if ((uint32_t)groupIndex < VSSNAP_AUDI_MAX_GROUPS &&
+          staging->groups[groupIndex] != NULL) {
+        groupObject = staging->groups[groupIndex];
+      } else if ((int32_t)groupIndex < (int32_t)arrlen(audio->audioGroups)) {
+        groupObject = audio->audioGroups[groupIndex];
+      }
+      if (groupObject == NULL)
+        return capture_common_error(
+            error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+            "AUDI voice instance %d references audiogroup %d with no staged "
+            "or usable group object",
+            voice->instanceId, groupIndex);
+    }
+    if (sound->audioFile < 0 ||
+        (uint32_t)sound->audioFile >= groupObject->audo.count)
+      return capture_common_error(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "AUDI voice instance %d requires audio entry %d missing from "
+          "audiogroup %d",
+          voice->instanceId, sound->audioFile, groupIndex);
+  }
+  return true;
+}
+
+bool quiesce_audio(Runner *runner, const SemanticSnapshot *snapshot,
                    void *context, CaptureInstancesError *error) {
   (void)context;
   if (error != NULL) {
     error->code = CAPTURE_INSTANCES_ERROR_NONE;
     error->message[0] = '\0';
   }
-  if (runner == NULL || snapshot == NULL || snapshot->audi == NULL)
+  if (runner == NULL || snapshot == NULL)
+    return audi_error(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
+                      "quiesce_audio invalid argument");
+  if (snapshot->audi == NULL)
+    return true; // Legacy artifacts carry no audio population to quiesce.
+  AudioSystem *audio = runner->audioSystem;
+  if (!audi_capabilities_complete(audio))
+    return audi_error(
+        error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+        "AUDI restore requires complete exact-state audio capability hooks");
+
+  // Spec step 1: suspend and stop every physical voice BEFORE memory commit.
+  // The backend stays suspended across the whole commit window; realization
+  // resumes it as spec step 9. Voices absent from AUDI must not survive a
+  // restore, and stopping them pre-commit is what keeps a commit failure
+  // honest about the continuation it replaces.
+  audio->vtable->suspend(audio);
+  AudioTrackPosition physical[VSSNAP_AUDI_MAX_VOICES];
+  int32_t physicalCount = audio->vtable->getTrackPositions(
+      audio, physical, VSSNAP_AUDI_MAX_VOICES);
+  for (int32_t i = 0; i < physicalCount && i < (int32_t)VSSNAP_AUDI_MAX_VOICES;
+       i++)
+    audio->vtable->stopSound(audio, physical[i].instanceId);
+  audio->vtable->stopAll(audio);
+  return true;
+}
+
+bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
+                   void *context, CaptureInstancesError *error) {
+  if (error != NULL) {
+    error->code = CAPTURE_INSTANCES_ERROR_NONE;
+    error->message[0] = '\0';
+  }
+  if (runner == NULL || snapshot == NULL)
     return audi_error(error, CAPTURE_INSTANCES_ERROR_INVALID_ARGUMENT,
                       "realize_audio invalid argument");
+  if (snapshot->audi == NULL)
+    return true; // Legacy artifacts carry no audio population to realize.
   const VssnapAudi *audi = snapshot->audi;
   const char *validation = vssnap_audi_validate_wire_shape(audi);
   if (validation != NULL)
@@ -297,10 +465,12 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
     return capture_common_error(
         error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE, "%s", donorWhy);
 
-  // Mutation begins only after decode, schema, capability, donor-reference,
-  // stream, and FMOD validation have all succeeded. Stop the physical backend
-  // before replacing its semantic population; voices absent from AUDI must not
-  // survive a restore.
+  AudioInstallStaging *staging = (AudioInstallStaging *)context;
+
+  // Defensive physical quiescence. In the correct install protocol
+  // quiesce_audio already suspended and stopped every physical voice before
+  // memory commit (spec step 1), making this pass a no-op; direct adapter use
+  // that skipped the quiesce hook still cannot leak voices absent from AUDI.
   audio->vtable->suspend(audio);
   AudioTrackPosition physical[VSSNAP_AUDI_MAX_VOICES];
   int32_t physicalCount = audio->vtable->getTrackPositions(
@@ -309,17 +479,45 @@ bool realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
     audio->vtable->stopSound(audio, physical[i].instanceId);
   audio->vtable->stopAll(audio);
 
+  // Spec step 2/3 boundary: install the prevalidated group objects atomically.
+  // Groups already usable in the backend were validated in place; every other
+  // serialized loaded group must come from prevalidation staging. A masked
+  // group with neither is exactly the known-missing dependency the
+  // decode-before-commit protocol exists to reject, so this fails honestly
+  // rather than warning and continuing with silently absent audio.
   for (uint32_t group = 1; group < audi->groupCount && group < 64; group++) {
     if ((audi->loadedAudioGroupMask & (UINT64_C(1) << group)) == 0)
       continue;
-    audio->vtable->groupLoad(audio, (int32_t)group);
-    if (!audio->vtable->groupIsLoaded(audio, (int32_t)group)) {
+    if (audio->vtable->groupIsUsable(audio, (int32_t)group))
+      continue;
+    DataWin *stagedObject =
+        staging != NULL && group < VSSNAP_AUDI_MAX_GROUPS
+            ? staging->groups[group]
+            : NULL;
+    if (stagedObject == NULL) {
       audio->vtable->resume(audio);
-      return audi_error(
+      return capture_common_error(
           error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
-          "AUDI restore could not materialize a serialized loaded group");
+          "AUDI restore requires audiogroup %u neither usable in the backend "
+          "nor staged by prevalidation",
+          group);
+    }
+    audio->vtable->installPreparedGroup(audio, (int32_t)group, stagedObject);
+    staging->groups[group] = NULL; // ownership transferred to the backend
+    staging->stagedMask &= ~(UINT64_C(1) << group);
+    if (!audio->vtable->groupIsUsable(audio, (int32_t)group)) {
+      audio->vtable->resume(audio);
+      return capture_common_error(
+          error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
+          "AUDI audiogroup %u install did not produce a usable group", group);
     }
   }
+
+  // Engine pause is operational state serialized through INST, not AUDI, but
+  // the restored runner->paused must reach the backend here: nothing else in
+  // the install path invokes the engine-pause propagation, and voice
+  // realization below must observe the restored pause before it starts voices.
+  audio->vtable->setEnginePaused(audio, runner->paused);
 
   int32_t requiredCounter = audi->nextInstanceCounter;
   for (uint32_t i = 0; i < audi->voiceCount; i++) {
