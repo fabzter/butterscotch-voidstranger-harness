@@ -1449,6 +1449,34 @@ static void semanticArmInputNeutralization(const VssnapInpt* inpt) {
     pendingSemanticInputNeutralization = true;
 }
 
+// Rebuild the deterministic oracle lane's virtual audio control table from
+// the semantic AUDI rows that were just restored. AUDI is the authoritative
+// serialization of voice state; the checkpoint time log is only the legacy
+// fallback for artifacts captured before AUDI existed.
+static void semanticRebuildVirtualAudioFromAudi(Runner* runner, const VssnapAudi* audi) {
+    if (runner == nullptr || audi == nullptr) return;
+    arrfree(runner->virtualAudioPositions);
+    runner->virtualAudioPositions = nullptr;
+    for (uint32_t voiceIndex = 0; voiceIndex < audi->voiceCount; voiceIndex++) {
+        const VssnapAudiVoice* voice = &audi->voices[voiceIndex];
+        AudioTrackPosition position = {
+            .instanceId = voice->instanceId,
+            .soundIndex = voice->soundIndex,
+            .positionSeconds = voice->positionSeconds,
+            .playing = voice->playing != 0,
+            .looping = voice->looping != 0,
+            .gain = voice->gain,
+            .pitch = voice->pitch,
+            .fadeStartGain = voice->fadeStartGain,
+            .fadeTargetGain = voice->fadeTargetGain,
+            .fadeTimeRemainingSeconds = voice->fadeTimeRemainingSeconds,
+            .fadeTotalTimeSeconds = voice->fadeTotalTimeSeconds,
+        };
+        arrput(runner->virtualAudioPositions, position);
+    }
+    runner->virtualAudioPositionsActive = true;
+}
+
 // Run the REAL engine capture path into the request-scoped staging object.
 // The artifact is produced by Runner_captureSemantic + vssnap_write_semantic
 // (whose temp+rename commit is atomic) so interactive snapshots never bypass
@@ -1845,11 +1873,15 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         }
 
         // Deterministic-continuation oracle lanes consume the runner's virtual
-        // audio table when synthesizing post-restore frames. The install clears
-        // it; re-seed from the checkpoint time log's terminal frame N-1 so the
-        // continuation base matches the uninterrupted lane. Guarded on N > 0:
-        // a paused frame_count==0 restore must not index frame -1.
-        if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording != nullptr &&
+        // audio table when synthesizing post-restore frames. When the restored
+        // artifact carries AUDI, that semantic table is authoritative and the
+        // control projection is rebuilt from its rows. The checkpoint time-log
+        // terminal frame N-1 remains only the legacy fallback for pre-AUDI
+        // artifacts. Guarded on N > 0: a paused frame_count==0 restore must not
+        // index frame -1.
+        if (oracleContinuation && snapshot->audi != nullptr) {
+            semanticRebuildVirtualAudioFromAudi(runner, snapshot->audi);
+        } else if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording != nullptr &&
                 globalTimeRecording->playbackFrames != nullptr &&
                 globalTimeRecording->playbackFrameCount >= runner->frameCount) {
             const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
@@ -3348,7 +3380,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 SemanticSnapshot_free(coldSnapshot);
                 exit(1);
             }
-            if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording->playbackFrames != nullptr &&
+            if (oracleContinuation && coldSnapshot->audi != nullptr) {
+                semanticRebuildVirtualAudioFromAudi(runner, coldSnapshot->audi);
+            } else if (oracleContinuation && runner->frameCount > 0 && globalTimeRecording->playbackFrames != nullptr &&
                 globalTimeRecording->playbackFrameCount >= runner->frameCount) {
                 const TimeFrame* terminalTimeFrame = &globalTimeRecording->playbackFrames[runner->frameCount - 1];
                 arrfree(runner->virtualAudioPositions);
