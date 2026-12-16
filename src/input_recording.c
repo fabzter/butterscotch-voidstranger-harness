@@ -929,6 +929,11 @@ InputRecording* InputRecording_createPlayer(const char* playbackFilePath, const 
 void InputRecording_free(InputRecording* recording) {
     if (recording == nullptr) return;
 
+    if (recording->hasSegmentAnchorFrame) {
+        InputFrame_destroy(&recording->segmentAnchorFrame);
+        recording->hasSegmentAnchorFrame = false;
+    }
+
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
             InputFrame_destroy(&recording->recordedFrames[i]);
@@ -1025,8 +1030,11 @@ void InputRecording_captureFrame(InputRecording* recording, Runner* runner) {
     // about to run. Restore handback callers deliberately invoke this only
     // after input neutralization and the first live pump have completed.
     size_t recordedCount = (size_t) arrlen(recording->recordedFrames);
-    const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1] : nullptr;
-    InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordedCount == 0);
+    const InputFrame* previousFrame = recordedCount > 0 ? &recording->recordedFrames[recordedCount - 1]
+        : recording->hasSegmentAnchorFrame ? &recording->segmentAnchorFrame
+        : nullptr;
+    bool recordingStart = recordedCount == 0 && !recording->hasSegmentAnchorFrame;
+    InputFrame inputFrame = InputFrame_capture(runner, recording->filterDebugKeys, recording->filterSaveStateKeys, previousFrame, recordingStart);
     arrput(recording->recordedFrames, inputFrame);
 }
 
@@ -1049,7 +1057,7 @@ bool InputRecording_save(InputRecording* recording) {
     repeat(frameCount, f) {
         // Frame number as string key
         char frameKey[16];
-        snprintf(frameKey, sizeof(frameKey), "%d", (int) f);
+        snprintf(frameKey, sizeof(frameKey), "%d", (int) (recording->recordingSegmentStartFrame + f));
         JsonWriter_key(&w, frameKey);
 
         InputFrame_writeJson(&recording->recordedFrames[f], &w);
@@ -1695,6 +1703,8 @@ bool TimeRecording_tryReadInitialRandomSeed(const char* playbackFilePath, uint32
 void TimeRecording_free(TimeRecording* recording) {
     if (recording == nullptr) return;
 
+    if (recording->hasSegmentAnchorFrame) TimeFrame_destroy(&recording->segmentAnchorFrame);
+    recording->hasSegmentAnchorFrame = false;
     if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
     if (recording->hasPlaybackInitFrame) TimeFrame_destroy(&recording->playbackInitFrame);
 
@@ -1801,8 +1811,9 @@ AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording
     // interactive handback boundary. Non-playback/test lanes retain the runner
     // fallback, clamped nonnegative.
     double deltaTimeUs = (double) runner->deltaTime;
-    if (recording != nullptr && recording->isPlayback && recording->playbackFrameCount > 0) {
-        deltaTimeUs = recording->playbackFrames[recording->playbackFrameCount - 1].deltaTimeUs;
+    const TimeFrame* terminalTimeFrame = TimeRecording_terminalContinuationFrame(recording);
+    if (terminalTimeFrame != nullptr) {
+        deltaTimeUs = terminalTimeFrame->deltaTimeUs;
     }
     if (!isfinite(deltaTimeUs) || deltaTimeUs < 0.0) deltaTimeUs = 0.0;
 
@@ -1818,13 +1829,14 @@ AudioTrackPosition* TimeRecording_copyHandbackAudioPositions(const TimeRecording
 }
 
 static void TimeRecording_applyDeterministicContinuation(TimeRecording* recording, Runner* runner) {
-    if (recording == nullptr || runner == nullptr || recording->playbackFrameCount <= 0) return;
+    if (recording == nullptr || runner == nullptr) return;
+    const TimeFrame* terminal = TimeRecording_terminalContinuationFrame(recording);
+    if (terminal == nullptr) return;
 
     // The oracle continuation has no recorded per-frame authority. Repeating
     // the terminal frame delta is the least-inventive deterministic policy:
     // canonical oracle logs are constant-rate, and interactive behavior is
     // unchanged because this path requires the explicit test-only CLI mode.
-    const TimeFrame* terminal = &recording->playbackFrames[recording->playbackFrameCount - 1];
     double deltaTimeUs = terminal->deltaTimeUs;
     TimeFrame frame = {0};
     frame.deltaTimeUs = deltaTimeUs;
@@ -1926,10 +1938,6 @@ bool TimeRecording_save(TimeRecording* recording) {
     }
 
     int32_t frameCount = (int32_t) arrlen(recording->recordedFrames);
-    if (frameCount <= 0) {
-        logWarn("Error: Refusing to write empty time recording to '%s'\n", recording->recordFilePath);
-        return false;
-    }
 
     JsonWriter w = JsonWriter_create();
     JsonWriter_beginObject(&w);
@@ -1947,7 +1955,7 @@ bool TimeRecording_save(TimeRecording* recording) {
 
     repeat(frameCount, f) {
         char frameKey[16];
-        snprintf(frameKey, sizeof(frameKey), "%d", (int) f);
+        snprintf(frameKey, sizeof(frameKey), "%d", (int) (recording->recordingSegmentStartFrame + f));
         JsonWriter_key(&w, frameKey);
         TimeFrame_writeJson(&recording->recordedFrames[f], &w);
     }
@@ -2018,6 +2026,595 @@ static InputFrame InputFrame_copy(const InputFrame* source) {
     return copy;
 }
 
+
+// ===[ Segmented checkpoint recording ownership ]===
+
+static char* readWholeRecordingFile(const char* path, const char* label) {
+    FILE* file = fopen(path, "rb");
+    if (file == nullptr) {
+        logError("Could not open %s file '%s'\n", label, path);
+        return nullptr;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        logError("Could not seek %s file '%s'\n", label, path);
+        fclose(file);
+        return nullptr;
+    }
+    long fileSize = ftell(file);
+    if (fileSize < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        logError("Could not measure %s file '%s'\n", label, path);
+        fclose(file);
+        return nullptr;
+    }
+    char* contents = (char*) safeMalloc((size_t) fileSize + 1);
+    size_t bytesRead = fread(contents, 1, (size_t) fileSize, file);
+    fclose(file);
+    if (bytesRead != (size_t) fileSize) {
+        logError("Could not read %s file '%s'\n", label, path);
+        free(contents);
+        return nullptr;
+    }
+    contents[fileSize] = '\0';
+    return contents;
+}
+
+static int compareSegmentFrameNumbers(const void* a, const void* b) {
+    int32_t frameA = *(const int32_t*) a;
+    int32_t frameB = *(const int32_t*) b;
+    return frameA < frameB ? -1 : frameA > frameB ? 1 : 0;
+}
+
+// Validate that one segment's canonical keys form exactly the contiguous
+// absolute range [start, checkpointFrameCount). A zero-length range is legal
+// only at the checkpoint boundary itself and carries no keys at all.
+static bool collectContiguousSegmentKeys(JsonValue* framesRoot, int32_t checkpointFrameCount,
+    const char* path, const char* label, int32_t* outStartFrame, int32_t* outFrameCount, int32_t** outFrameNumbers) {
+    if (outStartFrame != nullptr) *outStartFrame = checkpointFrameCount;
+    if (outFrameCount != nullptr) *outFrameCount = 0;
+    if (outFrameNumbers != nullptr) *outFrameNumbers = nullptr;
+    if (!JsonReader_isObject(framesRoot)) {
+        logError("Invalid frames object in %s file '%s'\n", label, path);
+        return false;
+    }
+
+    int objectLen = JsonReader_objectLength(framesRoot);
+    if (checkpointFrameCount == 0) {
+        if (objectLen != 0) {
+            logError("Invalid nonzero-length segment in %s file '%s' for frame-zero checkpoint\n", label, path);
+            return false;
+        }
+        return true;
+    }
+    if (objectLen <= 0 || objectLen > checkpointFrameCount) {
+        logError("Invalid segment length %d in %s file '%s' for checkpoint frame %d\n",
+            objectLen, label, path, (int) checkpointFrameCount);
+        return false;
+    }
+
+    int32_t* frameNumbers = (int32_t*) safeMalloc((size_t) objectLen * sizeof(int32_t));
+    repeat(objectLen, i) {
+        const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
+        if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNumbers[i])) {
+            logError("Invalid non-canonical frame key '%s' in %s file '%s'\n",
+                key != nullptr ? key : "(null)", label, path);
+            free(frameNumbers);
+            return false;
+        }
+    }
+    qsort(frameNumbers, (size_t) objectLen, sizeof(int32_t), compareSegmentFrameNumbers);
+    for (int i = 1; i < objectLen; i++) {
+        if (frameNumbers[i - 1] == frameNumbers[i]) {
+            logError("Duplicate frame key '%d' in %s file '%s'\n", (int) frameNumbers[i], label, path);
+            free(frameNumbers);
+            return false;
+        }
+    }
+
+    int32_t terminalFrame = frameNumbers[objectLen - 1];
+    if (terminalFrame != checkpointFrameCount - 1) {
+        logError("Segment in %s file '%s' ends at frame %d, not checkpoint terminal frame %d\n",
+            label, path, (int) terminalFrame, (int) checkpointFrameCount - 1);
+        free(frameNumbers);
+        return false;
+    }
+    int32_t startFrame = terminalFrame - objectLen + 1;
+    if (startFrame < 0) {
+        logError("Segment in %s file '%s' extends before frame zero\n", label, path);
+        free(frameNumbers);
+        return false;
+    }
+    repeat(objectLen, i) {
+        if (frameNumbers[i] != startFrame + (int32_t) i) {
+            logError("Sparse segment frame map in %s file '%s' near frame %d\n",
+                label, path, (int) frameNumbers[i]);
+            free(frameNumbers);
+            return false;
+        }
+    }
+
+    if (outStartFrame != nullptr) *outStartFrame = startFrame;
+    if (outFrameCount != nullptr) *outFrameCount = objectLen;
+    if (outFrameNumbers != nullptr) *outFrameNumbers = frameNumbers;
+    else free(frameNumbers);
+    return true;
+}
+
+// Segments are immutable cuts of one monolithic timeline. Connectivity state
+// entering the first frame is unknown to the artifact, so a connected first
+// frame may inherit metadata from the previous segment. Disconnect/reconnect
+// edges inside the segment still obey the exact rising-edge/no-redefinition
+// timeline contract.
+static bool validateInputSegmentGamepadTimeline(const InputFrame* frames, int32_t frameCount, const char* path) {
+    repeat(MAX_GAMEPADS, slotIndex) {
+        bool wasConnected = false;
+        bool hasIdentity = false;
+        repeat(frameCount, frameIndex) {
+            const InputFrame* frame = &frames[frameIndex];
+            if (!frame->hasGamepads) {
+                logError("Missing gamepad channel in segment frame %d in input recording file '%s'\n",
+                    (int) frameIndex, path);
+                return false;
+            }
+            bool connected = (frame->gamepadConnectedMask & ((uint32_t) 1u << slotIndex)) != 0;
+            const InputGamepadMetadata* metadata = findFrameMetadata(frame, (int32_t) slotIndex);
+            if (!connected) {
+                if (metadata != nullptr) {
+                    logError("Metadata for disconnected gamepad slot %d in segment frame %d in input recording file '%s'\n",
+                        (int) slotIndex, (int) frameIndex, path);
+                    return false;
+                }
+                hasIdentity = false;
+                wasConnected = false;
+                continue;
+            }
+
+            if (frameIndex == 0) {
+                // Either inherited identity or a rising edge exactly at the
+                // cut. Both are representable in the immutable byte stream;
+                // the stitcher re-establishes cross-segment context.
+                hasIdentity = true;
+            } else {
+                if (!wasConnected && metadata == nullptr) {
+                    logError("Missing connection metadata for gamepad slot %d in segment frame %d in input recording file '%s'\n",
+                        (int) slotIndex, (int) frameIndex, path);
+                    return false;
+                }
+                if (wasConnected && metadata != nullptr) {
+                    logError("Redefinition of immutable gamepad metadata for slot %d in segment frame %d in input recording file '%s'\n",
+                        (int) slotIndex, (int) frameIndex, path);
+                    return false;
+                }
+                if (metadata != nullptr) hasIdentity = true;
+                if (!hasIdentity) {
+                    logError("Missing inherited gamepad metadata for slot %d in segment frame %d in input recording file '%s'\n",
+                        (int) slotIndex, (int) frameIndex, path);
+                    return false;
+                }
+            }
+            wasConnected = true;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    InputFrame* frames;
+    int32_t frameCount;
+    int32_t startFrame;
+    bool hasMouse;
+    bool hasGamepads;
+} InputSegmentParseResult;
+
+static void InputSegmentParseResult_destroy(InputSegmentParseResult* result) {
+    if (result == nullptr) return;
+    if (result->frames != nullptr) {
+        repeat(result->frameCount, i) InputFrame_destroy(&result->frames[i]);
+        free(result->frames);
+    }
+    memset(result, 0, sizeof(*result));
+}
+
+static bool parseInputRecordingSegmentV2(const char* path, int32_t checkpointFrameCount, InputSegmentParseResult* out) {
+    if (out == nullptr) return false;
+    memset(out, 0, sizeof(*out));
+    char* contents = readWholeRecordingFile(path, "input recording");
+    if (contents == nullptr) return false;
+    JsonValue* root = JsonReader_parse(contents);
+    free(contents);
+    if (root == nullptr || !JsonReader_isObject(root)) {
+        logError("Invalid JSON in input recording file '%s'\n", path);
+        if (root != nullptr) JsonReader_free(root);
+        return false;
+    }
+
+    bool ok = false;
+    int32_t* frameNumbers = nullptr;
+    JsonValue* versionValue = JsonReader_getJsonValueByKey(root, "version");
+    JsonValue* framesRoot = JsonReader_getJsonValueByKey(root, "frames");
+    static const char* const containerKeys[] = {"version", "frames"};
+    if (!validateObjectKeys(root, containerKeys, 2, "input recording container") ||
+        !JsonReader_isNumber(versionValue) || JsonReader_getDouble(versionValue) != (double) INPUT_RECORDING_FORMAT_V2 ||
+        !JsonReader_isObject(framesRoot)) {
+        logError("Checkpoint input artifact '%s' is not a dense canonical v2 input segment\n", path);
+        goto done;
+    }
+    if (!collectContiguousSegmentKeys(framesRoot, checkpointFrameCount, path, "input recording",
+            &out->startFrame, &out->frameCount, &frameNumbers)) goto done;
+
+    if (out->frameCount > 0) {
+        out->frames = (InputFrame*) safeCalloc((size_t) out->frameCount, sizeof(InputFrame));
+        repeat(JsonReader_objectLength(framesRoot), i) {
+            const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
+            JsonValue* value = JsonReader_getJsonValueByIndex(framesRoot, (int) i);
+            int32_t frameNumber = 0;
+            if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNumber)) goto done;
+            int32_t index = frameNumber - out->startFrame;
+            if (index < 0 || index >= out->frameCount) goto done;
+            InputFrame frame = {0};
+            if (!InputFrame_parseJson(value, &frame, true)) {
+                logError("Invalid frame object for frame %d in input recording segment '%s'\n", (int) frameNumber, path);
+                InputFrame_destroy(&frame);
+                goto done;
+            }
+            out->frames[index] = frame;
+            if (frame.hasMouse) out->hasMouse = true;
+            if (frame.hasGamepads) out->hasGamepads = true;
+        }
+        if (!validateInputSegmentGamepadTimeline(out->frames, out->frameCount, path)) goto done;
+    }
+    ok = true;
+
+done:
+    free(frameNumbers);
+    JsonReader_free(root);
+    if (!ok) InputSegmentParseResult_destroy(out);
+    return ok;
+}
+
+typedef struct {
+    TimeFrame* frames;
+    int32_t frameCount;
+    int32_t startFrame;
+    TimeFrame initFrame;
+    bool hasInitFrame;
+    uint32_t initialRandomSeed;
+    bool hasInitialRandomSeed;
+} TimeSegmentParseResult;
+
+static void TimeSegmentParseResult_destroy(TimeSegmentParseResult* result) {
+    if (result == nullptr) return;
+    if (result->frames != nullptr) {
+        repeat(result->frameCount, i) TimeFrame_destroy(&result->frames[i]);
+        free(result->frames);
+    }
+    if (result->hasInitFrame) TimeFrame_destroy(&result->initFrame);
+    memset(result, 0, sizeof(*result));
+}
+
+static bool parseTimeRecordingSegmentV2(const char* path, int32_t checkpointFrameCount, TimeSegmentParseResult* out) {
+    if (out == nullptr) return false;
+    memset(out, 0, sizeof(*out));
+    char* contents = readWholeRecordingFile(path, "time recording");
+    if (contents == nullptr) return false;
+    JsonValue* root = JsonReader_parse(contents);
+    free(contents);
+    if (root == nullptr || !JsonReader_isObject(root)) {
+        logError("Invalid JSON in time recording file '%s'\n", path);
+        if (root != nullptr) JsonReader_free(root);
+        return false;
+    }
+
+    bool ok = false;
+    int32_t* frameNumbers = nullptr;
+    static const char* const containerKeys[] = {"version", "boot", "init", "frames"};
+    if (!timeValidateObjectKeys(root, containerKeys, 4, "time recording container")) goto done;
+    JsonValue* versionValue = timeRequiredField(root, "version", "time recording container");
+    if (versionValue == nullptr || !JsonReader_isNumber(versionValue) ||
+        JsonReader_getDouble(versionValue) != (double) TIME_RECORDING_FORMAT_V2) {
+        logError("Checkpoint time artifact '%s' is not a canonical v2 time segment\n", path);
+        goto done;
+    }
+
+    JsonValue* bootValue = JsonReader_getJsonValueByKey(root, "boot");
+    if (bootValue != nullptr) {
+        static const char* const bootKeys[] = {"initial_rng_seed"};
+        if (!JsonReader_isObject(bootValue) ||
+            !timeValidateObjectKeys(bootValue, bootKeys, 1, "time recording boot")) goto done;
+        int64_t initialSeed = 0;
+        if (!strictTimeIntegerField(bootValue, "initial_rng_seed", "time recording boot", 0, 4294967295LL, &initialSeed)) goto done;
+        out->initialRandomSeed = (uint32_t) initialSeed;
+        out->hasInitialRandomSeed = true;
+    }
+
+    JsonValue* initValue = timeRequiredField(root, "init", "time recording container");
+    if (initValue == nullptr || !TimeFrame_parseJson(initValue, &out->initFrame)) {
+        logError("Invalid init time object in time recording segment '%s'\n", path);
+        goto done;
+    }
+    out->hasInitFrame = true;
+
+    JsonValue* framesRoot = timeRequiredField(root, "frames", "time recording container");
+    if (framesRoot == nullptr || !JsonReader_isObject(framesRoot)) {
+        logError("Invalid frames object in time recording segment '%s'\n", path);
+        goto done;
+    }
+    if (!collectContiguousSegmentKeys(framesRoot, checkpointFrameCount, path, "time recording",
+            &out->startFrame, &out->frameCount, &frameNumbers)) goto done;
+
+    if (out->frameCount > 0) {
+        out->frames = (TimeFrame*) safeCalloc((size_t) out->frameCount, sizeof(TimeFrame));
+        repeat(JsonReader_objectLength(framesRoot), i) {
+            const char* key = JsonReader_getJsonKeyByIndex(framesRoot, (int) i);
+            JsonValue* value = JsonReader_getJsonValueByIndex(framesRoot, (int) i);
+            int32_t frameNumber = 0;
+            if (!parseCanonicalIntegerKey(key, INT32_MAX - 1, &frameNumber)) goto done;
+            int32_t index = frameNumber - out->startFrame;
+            if (index < 0 || index >= out->frameCount) goto done;
+            TimeFrame frame = {0};
+            if (!TimeFrame_parseJson(value, &frame)) {
+                logError("Invalid time object for frame %d in time recording segment '%s'\n", (int) frameNumber, path);
+                TimeFrame_destroy(&frame);
+                goto done;
+            }
+            out->frames[index] = frame;
+        }
+    }
+    ok = true;
+
+done:
+    free(frameNumbers);
+    JsonReader_free(root);
+    if (!ok) TimeSegmentParseResult_destroy(out);
+    return ok;
+}
+
+static void InputRecording_clearSegmentAnchor(InputRecording* recording) {
+    if (recording == nullptr) return;
+    if (recording->hasSegmentAnchorFrame) InputFrame_destroy(&recording->segmentAnchorFrame);
+    memset(&recording->segmentAnchorFrame, 0, sizeof(recording->segmentAnchorFrame));
+    recording->hasSegmentAnchorFrame = false;
+}
+
+static void TimeRecording_clearSegmentAnchor(TimeRecording* recording) {
+    if (recording == nullptr) return;
+    if (recording->hasSegmentAnchorFrame) TimeFrame_destroy(&recording->segmentAnchorFrame);
+    memset(&recording->segmentAnchorFrame, 0, sizeof(recording->segmentAnchorFrame));
+    recording->hasSegmentAnchorFrame = false;
+}
+
+bool InputRecording_beginNewSegment(InputRecording* recording, int32_t boundaryFrame) {
+    if (recording == nullptr || boundaryFrame < 0) return false;
+    int32_t frameCount = (int32_t) arrlen(recording->recordedFrames);
+    if ((int64_t) recording->recordingSegmentStartFrame + (int64_t) frameCount != (int64_t) boundaryFrame) {
+        logError("InputRecording_beginNewSegment: segment covers [%d,%d), not boundary %d\n",
+            (int) recording->recordingSegmentStartFrame,
+            (int) (recording->recordingSegmentStartFrame + frameCount),
+            (int) boundaryFrame);
+        return false;
+    }
+
+    InputFrame replacementAnchor = {0};
+    bool hasReplacementAnchor = false;
+    if (frameCount > 0) {
+        replacementAnchor = InputFrame_copy(&recording->recordedFrames[frameCount - 1]);
+        hasReplacementAnchor = true;
+    }
+
+    if (recording->recordedFrames != nullptr) {
+        repeat(frameCount, i) InputFrame_destroy(&recording->recordedFrames[i]);
+        arrfree(recording->recordedFrames);
+        recording->recordedFrames = nullptr;
+    }
+    if (hasReplacementAnchor) {
+        InputRecording_clearSegmentAnchor(recording);
+        recording->segmentAnchorFrame = replacementAnchor;
+        recording->hasSegmentAnchorFrame = true;
+    }
+    recording->recordingSegmentStartFrame = boundaryFrame;
+    return true;
+}
+
+bool TimeRecording_beginNewSegment(TimeRecording* recording, int32_t boundaryFrame) {
+    if (recording == nullptr || boundaryFrame < 0) return false;
+    int32_t frameCount = (int32_t) arrlen(recording->recordedFrames);
+    if ((int64_t) recording->recordingSegmentStartFrame + (int64_t) frameCount != (int64_t) boundaryFrame) {
+        logError("TimeRecording_beginNewSegment: segment covers [%d,%d), not boundary %d\n",
+            (int) recording->recordingSegmentStartFrame,
+            (int) (recording->recordingSegmentStartFrame + frameCount),
+            (int) boundaryFrame);
+        return false;
+    }
+
+    TimeFrame replacementAnchor = {0};
+    bool hasReplacementAnchor = false;
+    if (frameCount > 0) {
+        replacementAnchor = TimeFrame_copy(&recording->recordedFrames[frameCount - 1]);
+        hasReplacementAnchor = true;
+    }
+
+    if (recording->recordedFrames != nullptr) {
+        repeat(frameCount, i) TimeFrame_destroy(&recording->recordedFrames[i]);
+        arrfree(recording->recordedFrames);
+        recording->recordedFrames = nullptr;
+    }
+    if (hasReplacementAnchor) {
+        TimeRecording_clearSegmentAnchor(recording);
+        recording->segmentAnchorFrame = replacementAnchor;
+        recording->hasSegmentAnchorFrame = true;
+    }
+    recording->recordingSegmentStartFrame = boundaryFrame;
+    recording->frameEntropyPendingFinalize = false;
+    return true;
+}
+
+const TimeFrame* TimeRecording_terminalContinuationFrame(const TimeRecording* recording) {
+    if (recording == nullptr) return nullptr;
+    if (recording->playbackFrames != nullptr && recording->playbackFrameCount > 0) {
+        return &recording->playbackFrames[recording->playbackFrameCount - 1];
+    }
+    if (recording->hasSegmentAnchorFrame) return &recording->segmentAnchorFrame;
+    return nullptr;
+}
+
+bool InputRecording_reanchorAtCheckpoint(InputRecording* recording, const char* checkpointInputPath,
+    const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation) {
+    if (recording == nullptr || checkpointInputPath == nullptr || recordFilePath == nullptr) {
+        logError("InputRecording_reanchorAtCheckpoint: null argument\n");
+        return false;
+    }
+    if (restoredFrameCount < 0) {
+        logError("InputRecording_reanchorAtCheckpoint: negative frame count %d\n", (int) restoredFrameCount);
+        return false;
+    }
+    if (strcmp(recordFilePath, checkpointInputPath) == 0) {
+        logError("InputRecording_reanchorAtCheckpoint: live output path '%s' must differ from the checkpoint artifact path\n", recordFilePath);
+        return false;
+    }
+
+    InputSegmentParseResult parsed = {0};
+    if (!parseInputRecordingSegmentV2(checkpointInputPath, restoredFrameCount, &parsed)) return false;
+
+    InputFrame anchorCopy = {0};
+    bool hasAnchorCopy = false;
+    if (restoredFrameCount > 0) {
+        anchorCopy = InputFrame_copy(&parsed.frames[parsed.frameCount - 1]);
+        hasAnchorCopy = true;
+    }
+    bool playbackHasMouse = parsed.hasMouse;
+    bool playbackHasGamepads = parsed.hasGamepads;
+    int32_t segmentStartFrame = parsed.startFrame;
+    InputSegmentParseResult_destroy(&parsed);
+    (void) segmentStartFrame;
+
+    InputRecording_clearSegmentAnchor(recording);
+    if (recording->recordedFrames != nullptr) {
+        repeat(arrlen(recording->recordedFrames), i) InputFrame_destroy(&recording->recordedFrames[i]);
+        arrfree(recording->recordedFrames);
+        recording->recordedFrames = nullptr;
+    }
+    if (recording->playbackFrames != nullptr) {
+        repeat(recording->playbackFrameCount, i) InputFrame_destroy(&recording->playbackFrames[i]);
+        free(recording->playbackFrames);
+        recording->playbackFrames = nullptr;
+    }
+
+    recording->recordingSegmentStartFrame = restoredFrameCount;
+    if (hasAnchorCopy) {
+        recording->segmentAnchorFrame = anchorCopy;
+        recording->hasSegmentAnchorFrame = true;
+    }
+    recording->isRecording = true;
+    recording->recordFilePath = recordFilePath;
+    recording->lastAppliedPlaybackFrame = -1;
+    if (deterministicContinuation) {
+        recording->isPlayback = true;
+        recording->playbackEnded = true;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = restoredFrameCount;
+        recording->playbackHasMouse = playbackHasMouse;
+        recording->playbackHasGamepads = playbackHasGamepads;
+        recording->playbackFormatVersion = INPUT_RECORDING_FORMAT_V2;
+    } else {
+        recording->isPlayback = false;
+        recording->playbackEnded = false;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = 0;
+        recording->playbackHasMouse = false;
+        recording->playbackHasGamepads = false;
+        recording->playbackFormatVersion = 0;
+    }
+
+    logInfo("InputRecording: Reanchored checkpoint terminal frame from '%s'; live segment resumes at frame %d%s\n",
+        checkpointInputPath, (int) restoredFrameCount,
+        deterministicContinuation ? " (oracle continuation)" : "");
+    return true;
+}
+
+bool TimeRecording_reanchorAtCheckpoint(TimeRecording* recording, const char* checkpointTimePath,
+    const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation) {
+    if (recording == nullptr || checkpointTimePath == nullptr || recordFilePath == nullptr) {
+        logError("TimeRecording_reanchorAtCheckpoint: null argument\n");
+        return false;
+    }
+    if (restoredFrameCount < 0) {
+        logError("TimeRecording_reanchorAtCheckpoint: negative frame count %d\n", (int) restoredFrameCount);
+        return false;
+    }
+    if (strcmp(recordFilePath, checkpointTimePath) == 0) {
+        logError("TimeRecording_reanchorAtCheckpoint: live output path '%s' must differ from the checkpoint artifact path\n", recordFilePath);
+        return false;
+    }
+
+    TimeSegmentParseResult parsed = {0};
+    if (!parseTimeRecordingSegmentV2(checkpointTimePath, restoredFrameCount, &parsed)) return false;
+
+    TimeFrame anchorCopy = {0};
+    bool hasAnchorCopy = false;
+    if (restoredFrameCount > 0) {
+        anchorCopy = TimeFrame_copy(&parsed.frames[parsed.frameCount - 1]);
+        hasAnchorCopy = true;
+    }
+    TimeFrame recordedInitCopy = TimeFrame_copy(&parsed.initFrame);
+    TimeFrame playbackInitCopy = {0};
+    if (deterministicContinuation) playbackInitCopy = TimeFrame_copy(&parsed.initFrame);
+    uint32_t initialRandomSeed = parsed.initialRandomSeed;
+    bool hasInitialRandomSeed = parsed.hasInitialRandomSeed;
+    TimeSegmentParseResult_destroy(&parsed);
+
+    TimeRecording_clearSegmentAnchor(recording);
+    if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
+    memset(&recording->recordedInitFrame, 0, sizeof(recording->recordedInitFrame));
+    recording->hasRecordedInitFrame = false;
+    if (recording->hasPlaybackInitFrame) TimeFrame_destroy(&recording->playbackInitFrame);
+    memset(&recording->playbackInitFrame, 0, sizeof(recording->playbackInitFrame));
+    recording->hasPlaybackInitFrame = false;
+    if (recording->recordedFrames != nullptr) {
+        repeat(arrlen(recording->recordedFrames), i) TimeFrame_destroy(&recording->recordedFrames[i]);
+        arrfree(recording->recordedFrames);
+        recording->recordedFrames = nullptr;
+    }
+    if (recording->playbackFrames != nullptr) {
+        repeat(recording->playbackFrameCount, i) TimeFrame_destroy(&recording->playbackFrames[i]);
+        free(recording->playbackFrames);
+        recording->playbackFrames = nullptr;
+    }
+
+    recording->recordedInitFrame = recordedInitCopy;
+    recording->hasRecordedInitFrame = true;
+    recording->initialRandomSeed = initialRandomSeed;
+    recording->hasInitialRandomSeed = hasInitialRandomSeed;
+    recording->recordingSegmentStartFrame = restoredFrameCount;
+    if (hasAnchorCopy) {
+        recording->segmentAnchorFrame = anchorCopy;
+        recording->hasSegmentAnchorFrame = true;
+    }
+    recording->frameEntropyPendingFinalize = false;
+    recording->isRecording = true;
+    recording->recordFilePath = recordFilePath;
+
+    if (deterministicContinuation) {
+        recording->isPlayback = true;
+        recording->playbackEnded = true;
+        recording->deterministicContinuation = true;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = restoredFrameCount;
+        recording->playbackInitFrame = playbackInitCopy;
+        recording->hasPlaybackInitFrame = true;
+    } else {
+        recording->isPlayback = false;
+        recording->playbackEnded = false;
+        recording->deterministicContinuation = false;
+        recording->playbackFrames = nullptr;
+        recording->playbackFrameCount = 0;
+        recording->hasPlaybackInitFrame = false;
+    }
+
+    logInfo("TimeRecording: Reanchored checkpoint terminal frame from '%s'; live segment resumes at frame %d%s\n",
+        checkpointTimePath, (int) restoredFrameCount,
+        deterministicContinuation ? " (oracle continuation)" : "");
+    return true;
+}
+
 bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* checkpointInputPath, const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation) {
     if (recording == nullptr || checkpointInputPath == nullptr || recordFilePath == nullptr) {
         logError("InputRecording_reloadFromCheckpoint: null argument\n");
@@ -2075,6 +2672,7 @@ bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* 
 
     // Commit: destroy the old live content (any foreign branch lineage dies
     // here) and install the checkpoint lineage in one uninterrupted sequence.
+    InputRecording_clearSegmentAnchor(recording);
     if (recording->recordedFrames != nullptr) {
         repeat(arrlen(recording->recordedFrames), i) {
             InputFrame_destroy(&recording->recordedFrames[i]);
@@ -2089,6 +2687,7 @@ bool InputRecording_reloadFromCheckpoint(InputRecording* recording, const char* 
     }
 
     recording->recordedFrames = recordedCopy;
+    recording->recordingSegmentStartFrame = 0;
     recording->isRecording = true;
     recording->recordFilePath = recordFilePath;
     recording->lastAppliedPlaybackFrame = -1;
@@ -2173,6 +2772,7 @@ bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* ch
 
     // Commit: destroy the old live content and install the checkpoint
     // lineage in one uninterrupted sequence.
+    TimeRecording_clearSegmentAnchor(recording);
     if (recording->hasRecordedInitFrame) TimeFrame_destroy(&recording->recordedInitFrame);
     memset(&recording->recordedInitFrame, 0, sizeof(TimeFrame));
     recording->hasRecordedInitFrame = false;
@@ -2193,6 +2793,7 @@ bool TimeRecording_reloadFromCheckpoint(TimeRecording* recording, const char* ch
     }
 
     recording->recordedFrames = recordedCopy;
+    recording->recordingSegmentStartFrame = 0;
     recording->recordedInitFrame = recordedInitCopy;
     recording->hasRecordedInitFrame = true;
     recording->initialRandomSeed = initialRandomSeed;

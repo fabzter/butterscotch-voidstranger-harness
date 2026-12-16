@@ -81,8 +81,16 @@ typedef struct InputRecording {
     bool filterSaveStateKeys;
     const char* recordFilePath;
 
-    // Recording: stb_ds array of InputFrame (one per stepped frame)
+    // Recording: stb_ds array of InputFrame for the current immutable
+    // segment only. recordingSegmentStartFrame is the absolute frame number
+    // of recordedFrames[0]; the live array is deep-freed at accepted
+    // save-state boundaries instead of growing for the whole session.
     InputFrame* recordedFrames;
+    int32_t recordingSegmentStartFrame;
+    // Deep-owned terminal frame of the previous segment. It is metadata
+    // continuity provenance only, never a replayable prefix frame.
+    InputFrame segmentAnchorFrame;
+    bool hasSegmentAnchorFrame;
 
     // Playback: same structure, loaded from JSON
     InputFrame* playbackFrames;
@@ -129,6 +137,14 @@ bool InputRecording_readFrame(FILE* file, Runner* runner);
 
 // Write recorded frames to the JSON file (returns true on success)
 bool InputRecording_save(InputRecording* recording);
+
+// Segment-boundary ownership operations. beginNewSegment validates that the
+// live array exactly covers [segment start, boundary) before deep-freeing it;
+// reanchorAtCheckpoint installs no prefix, only the terminal checkpoint frame
+// as continuation anchor, and resumes recording at restoredFrameCount.
+bool InputRecording_beginNewSegment(InputRecording* recording, int32_t boundaryFrame);
+bool InputRecording_reanchorAtCheckpoint(InputRecording* recording, const char* checkpointInputPath,
+    const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation);
 
 // Null-safe check: returns true if recording is non-null and playback hasn't ended yet
 bool InputRecording_isPlaybackActive(InputRecording* recording);
@@ -189,7 +205,12 @@ typedef struct TimeRecording {
     // without it for compatibility but new corpus/branch artifacts carry it.
     uint32_t initialRandomSeed;
     bool hasInitialRandomSeed;
-    TimeFrame* recordedFrames; // stb_ds array
+    TimeFrame* recordedFrames; // stb_ds array, current segment only
+    int32_t recordingSegmentStartFrame;
+    // Deep-owned terminal frame of the previous segment. Oracle deterministic
+    // continuation uses it when the pinned O(N) playback array is absent.
+    TimeFrame segmentAnchorFrame;
+    bool hasSegmentAnchorFrame;
     bool frameEntropyPendingFinalize;
     TimeFrame* playbackFrames; // calloc'd dense array
     int32_t playbackFrameCount;
@@ -207,6 +228,10 @@ void TimeRecording_captureFrame(TimeRecording* recording, Runner* runner);
 void TimeRecording_processFrame(TimeRecording* recording, Runner* runner, int frameNumber);
 void TimeRecording_finishFrame(TimeRecording* recording, Runner* runner);
 bool TimeRecording_save(TimeRecording* recording);
+bool TimeRecording_beginNewSegment(TimeRecording* recording, int32_t boundaryFrame);
+bool TimeRecording_reanchorAtCheckpoint(TimeRecording* recording, const char* checkpointTimePath,
+    const char* recordFilePath, int32_t restoredFrameCount, bool deterministicContinuation);
+const TimeFrame* TimeRecording_terminalContinuationFrame(const TimeRecording* recording);
 bool TimeRecording_isPlaybackActive(TimeRecording* recording);
 
 // Copy the terminal virtual audio table for restore handback, advancing it by
