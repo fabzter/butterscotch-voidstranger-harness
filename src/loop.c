@@ -4249,7 +4249,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
             saveStateWritePostFrameArtifacts(runner, &args, saveStateGeneration);
             bool automaticAutosavePending = false;
-            if (args.testEnableAutosaveTrigger && shouldStep && !restoreFastForwardActive) {
+            bool autosaveTriggerActive = args.autosaveEnabled &&
+                args.saveStateDir != nullptr && args.saveStateProtocolVersion == 2;
+            if (autosaveTriggerActive && shouldStep && !restoreFastForwardActive) {
                 if (runner->deltaTime > 0) autosaveSteppedMicros += runner->deltaTime;
                 if (runner->currentRoomIndex != autosaveLastRoomIndex) {
                     automaticAutosavePending = true;

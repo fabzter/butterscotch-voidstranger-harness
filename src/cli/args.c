@@ -186,7 +186,11 @@ static void printUsage(const char *argv0) {
       "--spike-builtin-inventory)\n"
 #endif
       "    --save-state-dir <directory>           - Enable save-state "
-      "slots/control plane (F9 save, F10 load, F11 rewind)\n"
+      "slots/control plane (F9 snapshot, F10 load, F11 select)\n"
+      "    --enable-autosave                      - Enable automatic autosave "
+      "cadence (default; requires the v2 control plane when explicit)\n"
+      "    --disable-autosave                     - Disable automatic autosave "
+      "cadence for oracle and harness lanes\n"
       "    --restore-slot <slot>                  - Fast-forward the recorded "
       "input/time tail, then hand back realtime interactive control\n"
       "    --meta-visibility <mode>               - Restore lineage "
@@ -317,6 +321,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"semantic-seed-input-recording", required_argument, nullptr, 1035},
       {"semantic-seed-time-log", required_argument, nullptr, 1036},
       {"test-enable-autosave-trigger", no_argument, nullptr, 1037},
+      {"enable-autosave", no_argument, nullptr, 1042},
+      {"disable-autosave", no_argument, nullptr, 1043},
       {"semantic-cold-start-ready-file", required_argument, nullptr, 1038},
       {"bundle-include-file", required_argument, nullptr, 1039},
       {"test-save-state-memory-log", no_argument, nullptr, 1041},
@@ -356,6 +362,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
   args->exitAtFrame = -1;
   args->captureSemanticFrame = -1;
   args->saveStateProtocolVersion = 1;
+  args->autosaveEnabled = true;
+  args->autosaveExplicitlyEnabled = false;
   args->testFailSaveStateFlushOperation = nullptr;
 #if ENABLE_P1B_SPIKES
   args->spikeGraphDumpFrame = -1;
@@ -854,7 +862,18 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       args->semanticSeedTimeLogPath = optarg;
       break;
     case 1037:
-      args->testEnableAutosaveTrigger = true;
+      // Compatibility alias from the Phase 2 test-only integration. It now
+      // means exactly the same thing as --enable-autosave.
+      args->autosaveEnabled = true;
+      args->autosaveExplicitlyEnabled = true;
+      break;
+    case 1042:
+      args->autosaveEnabled = true;
+      args->autosaveExplicitlyEnabled = true;
+      break;
+    case 1043:
+      args->autosaveEnabled = false;
+      args->autosaveExplicitlyEnabled = false;
       break;
     case 1039: {
       if (optarg[0] == '\0') {
@@ -1208,10 +1227,11 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       exit(1);
     }
   }
-  if (args->testEnableAutosaveTrigger &&
+  if (args->autosaveExplicitlyEnabled &&
       !(args->saveStateDir != nullptr && args->saveStateProtocolVersion == 2)) {
-    logError("--test-enable-autosave-trigger requires the v2 save-state "
-             "control plane\n");
+    logError("--enable-autosave requires the v2 save-state control plane "
+             "(the legacy --test-enable-autosave-trigger alias has the same "
+             "requirement)\n");
     exit(1);
   }
 

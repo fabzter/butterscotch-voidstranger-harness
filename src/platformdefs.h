@@ -112,9 +112,13 @@ typedef struct {
   // atomically writes it only after install commit and checkpoint recording
   // reload have both succeeded.
   const char *semanticColdStartReadyFilePath;
-  // Test-only gate for the Phase 2 automatic autosave trigger. Production
-  // defaults keep the trigger off until the Phase 4 product enablement pass.
-  bool testEnableAutosaveTrigger;
+  // Production automatic autosave control. The product default is enabled;
+  // runtime activation is additionally constrained to the v2 save-state
+  // control plane because the trigger commits through that controller.
+  // autosaveExplicitlyEnabled records a final explicit enable override so
+  // argument validation can reject a requested trigger without v2 control.
+  bool autosaveEnabled;
+  bool autosaveExplicitlyEnabled;
 #ifdef ENABLE_VM_TRACING
   StringBooleanEntry *varReadsToBeTraced;
   StringBooleanEntry *varWritesToBeTraced;
