@@ -699,6 +699,65 @@ static bool testRepeatedGroupLoadIdempotence(void) {
   return true;
 }
 
+// inAudo delivery-mode probe: prepare's audioFile range check applies only to
+// AUDO-delivered sounds. A regular external-file sound legitimately carries an
+// audioFile value that is not an audo index at all, so an out-of-range value
+// must not false-fail prepare; the same value on an embedded (inAudo) sound
+// must keep failing honestly.
+static bool testExternalVoiceAudioFileRangeSkip(void) {
+  AudioRestoreFixture fixture;
+  CHECK(fixtureInit(&fixture), "external-skip fixture init failed");
+
+  int32_t voice = fixture.audio->vtable->playSound(fixture.audio, 0, 0, true);
+  CHECK(voice >= 100000, "external-skip voice failed to start");
+  fixture.audio->vtable->update(fixture.audio, 1.0f / 60.0f);
+  CaptureInstancesError error;
+  memset(&error, 0, sizeof(error));
+  uint8_t *captured = nullptr;
+  size_t capturedLen = 0;
+  CHECK(captureFixtureAudio(&fixture, &captured, &capturedLen, &error),
+        "external-skip capture failed: %s", error.message);
+  SemanticSnapshot snapshot;
+  CHECK(buildSemanticSnapshot(captured, capturedLen, &snapshot),
+        "external-skip artifact failed strict decode");
+  CHECK(snapshot.audi->voiceCount == 1, "external-skip voice count wrong");
+
+  uint32_t savedFlags = fixture.sounds[0].flags;
+  int32_t savedAudioFile = fixture.sounds[0].audioFile;
+
+  // Positive: regular external-file delivery (not AUDO) with an audioFile
+  // value far beyond the donor's audo.count of 1. Prepare must not apply the
+  // audo range check to a sound whose bytes never come from an audiogroup.
+  fixture.sounds[0].flags = AUDIO_ENTRY_FLAG_REGULAR;
+  fixture.sounds[0].audioFile = 999;
+  AudioInstallStaging staging;
+  AudioInstallStaging_init(&staging);
+  memset(&error, 0, sizeof(error));
+  CHECK(prepare_audio_install(&fixture.runner, &snapshot, &staging, &error),
+        "prepare false-failed a non-inAudo voice with out-of-range audioFile "
+        "(external-file delivery must skip the audo range check): %s",
+        error.message);
+  AudioInstallStaging_clear(&staging);
+
+  // Negative control: the very same out-of-range audioFile on the embedded
+  // (inAudo) delivery mode must still fail with the named diagnostic.
+  fixture.sounds[0].flags = savedFlags;
+  memset(&error, 0, sizeof(error));
+  AudioInstallStaging staging2;
+  AudioInstallStaging_init(&staging2);
+  CHECK(!prepare_audio_install(&fixture.runner, &snapshot, &staging2, &error),
+        "prepare accepted an inAudo voice with out-of-range audioFile");
+  CHECK(strstr(error.message, "audio entry 999") != nullptr,
+        "inAudo range failure lacks named diagnostic: %s", error.message);
+  AudioInstallStaging_clear(&staging2);
+
+  fixture.sounds[0].audioFile = savedAudioFile;
+  freeSemanticSnapshotShallow(&snapshot);
+  free(captured);
+  fixtureDestroy(&fixture);
+  return true;
+}
+
 int main(void) {
   static uint8_t group1Wav[WAV_BYTES];
   makeStereoPcmWav(group1Wav, -300);
@@ -720,6 +779,8 @@ int main(void) {
   if (!testSparseGroupInvalidPlay())
     return 1;
   if (!testRepeatedGroupLoadIdempotence())
+    return 1;
+  if (!testExternalVoiceAudioFileRangeSkip())
     return 1;
   printf("audio_restore: PASS\n");
   return 0;

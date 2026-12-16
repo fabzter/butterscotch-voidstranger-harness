@@ -385,8 +385,20 @@ bool prepare_audio_install(Runner *runner, const SemanticSnapshot *snapshot,
             "or usable group object",
             voice->instanceId, groupIndex);
     }
-    if (sound->audioFile < 0 ||
-        (uint32_t)sound->audioFile >= groupObject->audo.count)
+    // The audioFile range check is meaningful only for AUDO-delivered
+    // sounds. Mirrors ma_audio_system.c: inAudo covers everything that is
+    // not a regular external file, plus embedded/compressed entries. A
+    // non-inAudo voice resolves its bytes through resolveExternalPath at
+    // realization time, where audioFile is not an audo index at all; a
+    // legitimately out-of-range value must not false-fail the restore.
+    bool isRegular =
+        (sound->flags & AUDIO_ENTRY_FLAG_REGULAR) == AUDIO_ENTRY_FLAG_REGULAR;
+    bool isEmbedded = (sound->flags & AUDIO_ENTRY_FLAG_IS_EMBEDDED) != 0;
+    bool isCompressed = (sound->flags & AUDIO_ENTRY_FLAG_IS_COMPRESSED) != 0;
+    bool inAudo = !isRegular || isEmbedded || isCompressed;
+    if (inAudo &&
+        (sound->audioFile < 0 ||
+         (uint32_t)sound->audioFile >= groupObject->audo.count))
       return capture_common_error(
           error, CAPTURE_INSTANCES_ERROR_INCONSISTENT_STATE,
           "AUDI voice instance %d requires audio entry %d missing from "

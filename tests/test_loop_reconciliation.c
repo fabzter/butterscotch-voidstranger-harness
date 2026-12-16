@@ -1002,6 +1002,151 @@ static bool test_held_input_neutralization(void) {
   return true;
 }
 
+/* Scenario D: blackbox production audio wiring.
+ *
+ * Same control-plane lane as scenario A but launched with
+ * --headless-audio-null, i.e. the real MaAudioSystem miniaudio backend in
+ * null-device mode - the only blackbox lane where capture_audio_backend_capable
+ * is true. Proves loop.c's production wiring end-to-end:
+ *  - snapshot capture offers the AUDI adapter: slot artifacts carry the
+ *    audio feature bit and a real AUDI chunk (13th chunk), at both the
+ *    pre-restore (slotA) and the post-restore (slotB) capture points
+ *  - the v2 restore handshake prepares+installs the AUDI chunk against the
+ *    production media hooks without a fault: the engine exits 0 after the
+ *    load and the continuation captures again
+ * A revert of loop.c's AUDI offer (or of the install staging) fails this
+ * scenario; scenario A's plain --headless lane cannot see either regression
+ * because NoopAudioSystem is incapable by design.
+ */
+static bool test_audio_null_device_wiring(void) {
+  char rootTemplate[] = "/tmp/loop-recon-d-XXXXXX";
+  char *root = mkdtemp(rootTemplate);
+  CHECK(root != nullptr, "scenario D mkdtemp failed");
+  char saveStateDir[4096];
+  char controlDir[4096];
+  char slotsDir[4096];
+  char saveFolder[4096];
+  char liveInput[4096];
+  char liveTime[4096];
+  char runLog[4096];
+  snprintf(saveStateDir, sizeof(saveStateDir), "%s/savestate", root);
+  snprintf(controlDir, sizeof(controlDir), "%s/control", saveStateDir);
+  snprintf(slotsDir, sizeof(slotsDir), "%s/slots", saveStateDir);
+  snprintf(saveFolder, sizeof(saveFolder), "%s/savefolder", root);
+  snprintf(liveInput, sizeof(liveInput), "%s/live-input.json", root);
+  snprintf(liveTime, sizeof(liveTime), "%s/live-time.json", root);
+  snprintf(runLog, sizeof(runLog), "%s/engine.log", root);
+  mkdirs(controlDir);
+  mkdirs(saveFolder);
+
+  ControllerState controller;
+  CHECK(controller_start(&controller, controlDir, slotsDir),
+        "scenario D controller thread failed to start");
+
+  EngineArgs args = {0};
+  engine_arg(&args, LOOP_RECON_ENGINE_BIN);
+  engine_arg(&args, "data.win");
+  engine_arg(&args, "--playback-inputs");
+  engine_arg(&args, LOOP_RECON_INPUTS);
+  engine_arg(&args, "--record-inputs");
+  engine_arg(&args, liveInput);
+  engine_arg(&args, "--time-log");
+  engine_arg(&args, liveTime);
+  engine_arg(&args, "--headless-audio-null");
+  engine_arg(&args, "--seed");
+  engine_arg(&args, "1337");
+  engine_arg(&args, "--save-state-dir");
+  engine_arg(&args, saveStateDir);
+  engine_arg(&args, "--save-state-protocol");
+  engine_arg(&args, "v2");
+  engine_arg(&args, "--save-folder");
+  engine_arg(&args, saveFolder);
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "voidstranger_data.csv");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup1.dat");
+  engine_arg(&args, "--bundle-include-file");
+  engine_arg(&args, "audiogroup2.dat");
+  engine_arg(&args, "--test-save-state-control-request");
+  engine_arg(&args, "snapshot:slotA@100");
+  engine_arg(&args, "--test-save-state-control-request");
+  engine_arg(&args, "load:slotA@110");
+  engine_arg(&args, "--test-save-state-control-request");
+  engine_arg(&args, "snapshot:slotB@120");
+  engine_arg(&args, "--exit-at-frame");
+  engine_arg(&args, "125");
+  args.argv[args.argc] = nullptr;
+
+  int exitCode = spawn_engine(&args, runLog, 240000);
+  controller_stop(&controller);
+  CHECK(exitCode == 0,
+        "scenario D engine exit code %d: the v2 restore with an AUDI-bearing "
+        "artifact failed against the capable null-device backend (see %s)",
+        exitCode, runLog);
+  CHECK(!controller.failed, "scenario D controller flagged failure (see %s)",
+        runLog);
+
+  CHECK(controller_count_op(&controller, "snapshot", "slotA") == 1,
+        "scenario D snapshot slotA fired %d times",
+        controller_count_op(&controller, "snapshot", "slotA"));
+  CHECK(controller_count_op(&controller, "load", "slotA") == 1,
+        "scenario D load slotA fired %d times",
+        controller_count_op(&controller, "load", "slotA"));
+  CHECK(controller_count_op(&controller, "snapshot", "slotB") == 1,
+        "scenario D snapshot slotB fired %d times",
+        controller_count_op(&controller, "snapshot", "slotB"));
+
+  // Production capture wiring proof: BOTH the pre-restore capture and the
+  // post-restore continuation capture must carry the audio feature bit, a
+  // 13-chunk directory and a real AUDI chunk. A revert of loop.c's
+  // capture_audio_backend_capable offer drops all three silently - the
+  // restore handshake still succeeds with audio-less artifacts, so nothing
+  // else in the suite would notice.
+  const char *slots[2] = {"slotA", "slotB"};
+  for (int s = 0; s < 2; s++) {
+    char artifactPath[4096];
+    snprintf(artifactPath, sizeof(artifactPath), "%s/slots/%s/semantic.vssnap",
+             saveStateDir, slots[s]);
+    VssnapReader *reader = vssnap_reader_open(artifactPath);
+    CHECK(reader != nullptr,
+          "scenario D %s artifact failed container validation: %s", slots[s],
+          vssnap_last_diagnostic());
+    const VssnapMeta *meta = vssnap_reader_meta(reader);
+    CHECK((meta->semanticFeatureFlags & VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE) ==
+              VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE,
+          "scenario D %s artifact semantic feature flags 0x%llx lack "
+          "AUDIO_STATE - production capture wiring did not offer the AUDI "
+          "adapter on the capable backend",
+          slots[s], (unsigned long long)meta->semanticFeatureFlags);
+    CHECK(vssnap_reader_chunk_count(reader) == 13,
+          "scenario D %s artifact chunk count %u != 13 (AUDI missing from "
+          "the production artifact)",
+          slots[s], vssnap_reader_chunk_count(reader));
+    VssnapChunkInfo audiInfo;
+    CHECK(vssnap_reader_chunk_info(reader, "AUDI", &audiInfo),
+          "scenario D %s artifact carries no AUDI chunk", slots[s]);
+    CHECK(audiInfo.uncompressedSize > 0,
+          "scenario D %s AUDI chunk is empty", slots[s]);
+    vssnap_reader_close(reader);
+  }
+
+  // Production install wiring proof: the load at frame 110 restored slotA's
+  // AUDI-bearing artifact and the run continued deterministically to frame
+  // 125; the META captureFrame of the post-restore capture is the proof.
+  char slotBArtifact[4096];
+  snprintf(slotBArtifact, sizeof(slotBArtifact),
+           "%s/slots/slotB/semantic.vssnap", saveStateDir);
+  VssnapReader *reader = vssnap_reader_open(slotBArtifact);
+  CHECK(reader != nullptr, "scenario D slotB artifact reopen failed");
+  const VssnapMeta *meta = vssnap_reader_meta(reader);
+  CHECK(meta->captureFrame == 120,
+        "scenario D slotB META captureFrame %llu != 120 (post-restore "
+        "continuation wrong)",
+        (unsigned long long)meta->captureFrame);
+  vssnap_reader_close(reader);
+  return true;
+}
+
 #else
 static bool test_cross_branch_rewind(void) {
   fprintf(stderr,
@@ -1013,6 +1158,13 @@ static bool test_held_input_neutralization(void) {
           "skip - loop reconciliation blackbox requires POSIX fork/exec\n");
   return true;
 }
+/* Scenario D stub: see the posix branch. */
+static bool test_audio_null_device_wiring(void) {
+  fprintf(stderr,
+          "skip - loop reconciliation blackbox requires POSIX fork/exec\n");
+  return true;
+}
+
 #endif
 
 int main(void) {
@@ -1022,6 +1174,7 @@ int main(void) {
   } tests[] = {
       {"cross_branch_rewind", test_cross_branch_rewind},
       {"held_input_neutralization", test_held_input_neutralization},
+      {"audio_null_device_wiring", test_audio_null_device_wiring},
   };
   int failures = 0;
   for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
