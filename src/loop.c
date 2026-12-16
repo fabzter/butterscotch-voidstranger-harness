@@ -40,6 +40,7 @@
 #include "snapshot/capture_semantic.h"
 #include "snapshot/capture_render.h"
 #include "snapshot/capture_surfaces.h"
+#include "snapshot/capture_audio.h"
 #include "snapshot/sha256.h"
 #include "snapshot/install.h"
 #include "snapshot/teardown.h"
@@ -1195,6 +1196,14 @@ static bool saveStateWriteDigsAndSurfaceArtifacts(Runner* runner, const CommandL
         VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS | VSSNAP_SEMANTIC_FEATURE_RENDER_STATE;
     captureRequest.surfaceCallback = capture_surfaces;
     captureRequest.renderCallback = capture_render;
+    // AUDI is offered only on backends carrying the complete exact-state hook
+    // set: incapable lanes (noop headless) keep the pre-AUDI artifact shape so
+    // regression oracle lanes stay byte-comparable, while capable lanes
+    // (miniaudio, interactive or null-device) capture exact audio state.
+    if (capture_audio_backend_capable(runner->audioSystem)) {
+        captureRequest.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE;
+        captureRequest.audioCallback = capture_audio;
+    }
     captureRequest.error = &captureError;
     SemanticSnapshot* snapshot = Runner_captureSemantic(runner, &captureRequest);
     if (snapshot == nullptr) {
@@ -1461,6 +1470,13 @@ static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLin
         VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS | VSSNAP_SEMANTIC_FEATURE_RENDER_STATE;
     captureRequest.surfaceCallback = capture_surfaces;
     captureRequest.renderCallback = capture_render;
+    // AUDI capture is backend-conditional exactly like the DIGS sidecar lane:
+    // capable backends record exact audio state, incapable ones keep the
+    // pre-AUDI v2 artifact shape rather than hard-failing every capture.
+    if (capture_audio_backend_capable(runner->audioSystem)) {
+        captureRequest.semanticFeatureFlags |= VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE;
+        captureRequest.audioCallback = capture_audio;
+    }
     captureRequest.error = &captureError;
     SemanticSnapshot* semanticSnapshot = Runner_captureSemantic(runner, &captureRequest);
     if (semanticSnapshot == nullptr) {
@@ -1659,6 +1675,19 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     InstallPlan installPlan = {0};
     installPlan.installSurfaces = install_surfaces;
     installPlan.installRenderState = install_render_state;
+    // Audio install is unconditional-if-present like the surface/render hooks:
+    // the layer-3 adapters no-op for legacy artifacts without AUDI, and for
+    // AUDI artifacts the trio enforces the spec ordering (pre-commit staging,
+    // pre-commit quiesce, post-commit realize). One staging object services
+    // the whole prepare -> commit window and is cleared on every exit path.
+    installPlan.prepareAudio = prepare_audio_install;
+    installPlan.quiesceAudio = quiesce_audio;
+    installPlan.realizeAudio = realize_audio;
+    AudioInstallStaging audioInstallStaging;
+    AudioInstallStaging_init(&audioInstallStaging);
+    installPlan.prepareAudioContext = &audioInstallStaging;
+    installPlan.quiesceAudioContext = &audioInstallStaging;
+    installPlan.realizeAudioContext = &audioInstallStaging;
     if (snapshot != nullptr) {
         CaptureInstancesError prepareError = {0};
         prepared = Runner_prepareSemanticInstall(runner, snapshot, &installPlan, &prepareError);
@@ -1684,6 +1713,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             stageName != nullptr ? stageName : "unknown", failureDetail);
         saveStateWriteV2ControlFile(controlDir, "restore_decoded.error", requestId, "load", failureDetail, stageName);
         if (snapshot != nullptr) SemanticSnapshot_free(snapshot);
+        AudioInstallStaging_clear(&audioInstallStaging);
         // The controller deletes the staged dir and answers response.error;
         // either terminal response (or a controller-loss timeout) resumes the
         // untouched live continuation.
@@ -1721,6 +1751,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         logWarn("SaveState: v2 load aborted before the sandbox swap; resuming unchanged\n");
         PreparedSemanticSnapshot_free(prepared);
         SemanticSnapshot_free(snapshot);
+        AudioInstallStaging_clear(&audioInstallStaging);
         uint64_t waitEnd = nowNanos();
         if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
             runner->audioSystem->vtable->resume != nullptr) {
@@ -1747,6 +1778,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // D8 post-teardown case and can never resume this continuation.
     Runner_teardownSemanticWorld(runner, nullptr);
     InstallResult installResult = Runner_commitSemanticInstall(runner, prepared, &installPlan);
+    // Realize consumed the staged group parses it installed; anything left
+    // (failure paths, groups that turned out usable) is released here exactly
+    // once per prepare -> commit window.
+    AudioInstallStaging_clear(&audioInstallStaging);
     if (installResult.code == INSTALL_RESULT_OK) {
         // Recorder reload reconciliation (R7): the live recordings are
         // replaced by the checkpoint's exact 0..N-1 prefix (plus the init
@@ -3268,6 +3303,14 @@ int loop(CommandLineArgs args, const char *argv0) {
             InstallPlan coldInstallPlan = {0};
             coldInstallPlan.installSurfaces = install_surfaces;
             coldInstallPlan.installRenderState = install_render_state;
+            coldInstallPlan.prepareAudio = prepare_audio_install;
+            coldInstallPlan.quiesceAudio = quiesce_audio;
+            coldInstallPlan.realizeAudio = realize_audio;
+            AudioInstallStaging coldAudioStaging;
+            AudioInstallStaging_init(&coldAudioStaging);
+            coldInstallPlan.prepareAudioContext = &coldAudioStaging;
+            coldInstallPlan.quiesceAudioContext = &coldAudioStaging;
+            coldInstallPlan.realizeAudioContext = &coldAudioStaging;
             CaptureInstancesError prepareError = {0};
             struct PreparedSemanticSnapshot* coldPrepared = Runner_prepareSemanticInstall(
                 runner, coldSnapshot, &coldInstallPlan, &prepareError);
@@ -3278,6 +3321,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
             Runner_teardownSemanticWorld(runner, nullptr);
             InstallResult coldInstallResult = Runner_commitSemanticInstall(runner, coldPrepared, &coldInstallPlan);
+            AudioInstallStaging_clear(&coldAudioStaging);
             if (coldInstallResult.code != INSTALL_RESULT_OK) {
                 logError("Semantic cold start install commit failed: %s\n", coldInstallResult.message);
                 SemanticSnapshot_free(coldSnapshot);
