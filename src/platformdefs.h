@@ -230,6 +230,11 @@ typedef struct {
   // input/time recording flush failed before request.json exists. Null means
   // off. Meaningful only with --save-state-protocol v2.
   const char *testFailSaveStateFlushOperation;
+  // Test-only cap for the pre-publication flush fault above. Zero means the
+  // fault stays persistent; a positive value disarms it after that many
+  // injected failures. Valid only together with
+  // testFailSaveStateFlushOperation.
+  int32_t testFailSaveStateFlushMaxFailures;
   // Test-only save-state memory evidence. At every accepted v2 capture
   // boundary the engine logs input/time live segment lengths before/after the
   // segment cut plus process RSS. False means off.

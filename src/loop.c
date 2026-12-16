@@ -584,6 +584,11 @@ static bool saveStateTimingEnabled(void) {
 }
 
 static int saveStateRequestSequence = 0;
+// Test-only countdown for the bounded injected recording-flush fault. Zero in
+// CommandLineArgs.testFailSaveStateFlushMaxFailures means uncapped/persistent;
+// otherwise the first injected fault initializes this countdown from the cap
+// and each exact injected-failure site decrements it until the fault disarms.
+static int32_t saveStateInjectedFlushFailuresRemaining = -1;
 
 static char* saveStateJoinPath(const char* directory, const char* leaf) {
     size_t length = strlen(directory) + strlen(leaf) + 2;
@@ -1632,8 +1637,13 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     uint64_t captureNanos = 0;
     uint64_t publishNanos = 0;
     uint64_t captureCutNanos = 0;
-    bool injectedFlushFailure = args->testFailSaveStateFlushOperation != nullptr &&
+    bool injectionConfigured = args->testFailSaveStateFlushOperation != nullptr &&
         strcmp(args->testFailSaveStateFlushOperation, operationName) == 0;
+    if (injectionConfigured && saveStateInjectedFlushFailuresRemaining < 0) {
+        saveStateInjectedFlushFailuresRemaining = args->testFailSaveStateFlushMaxFailures;
+    }
+    bool injectedFlushFailure = injectionConfigured &&
+        (args->testFailSaveStateFlushMaxFailures == 0 || saveStateInjectedFlushFailuresRemaining > 0);
     if (!isSelect && !saveStateValidateRecordingSegmentInvariant(recordingFrameCount)) {
         logError("SaveState: v2 %s operation aborted before request publication by recording segment invariant failure\n",
             operationName);
@@ -1641,6 +1651,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     }
     if (!isSelect && (injectedFlushFailure || !saveStateFlushRecordings())) {
         if (injectedFlushFailure) {
+            if (args->testFailSaveStateFlushMaxFailures > 0) saveStateInjectedFlushFailuresRemaining--;
             logError("SaveState: v2 %s operation aborted before request publication by injected recording-flush fault\n",
                 operationName);
         } else {
@@ -3662,6 +3673,13 @@ int loop(CommandLineArgs args, const char *argv0) {
         opQueue = (SaveStatePendingOp*) safeMalloc(sizeof(SaveStatePendingOp) * (size_t) (4 + (testControlRequestCount > 0 ? testControlRequestCount : 1)));
         bool captureSemanticFired = false;
         int64_t autosaveSteppedMicros = 0;
+        // The retry budget counts retry authorizations still available to the
+        // current trigger. Each failed automatic autosave consumes one when it
+        // re-arms; when a failure arrives with none left the trigger is abandoned.
+        int64_t autosaveRetrySteppedMicros = 0;
+        int32_t autosaveRetryBudget = 0;
+        int32_t autosaveRetryAttempt = 0;
+        bool autosaveRetryPending = false;
         int32_t autosaveLastRoomIndex = runner->currentRoomIndex;
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
@@ -4329,18 +4347,35 @@ int loop(CommandLineArgs args, const char *argv0) {
             bool autosaveTriggerActive = args.autosaveEnabled &&
                 args.saveStateDir != nullptr && args.saveStateProtocolVersion == 2;
             if (autosaveTriggerActive && shouldStep && !restoreFastForwardActive) {
-                if (runner->deltaTime > 0) autosaveSteppedMicros += runner->deltaTime;
+                if (runner->deltaTime > 0) {
+                    autosaveSteppedMicros += runner->deltaTime;
+                    if (autosaveRetryPending) autosaveRetrySteppedMicros += runner->deltaTime;
+                }
                 if (runner->currentRoomIndex != autosaveLastRoomIndex) {
                     automaticAutosavePending = true;
                     autosaveLastRoomIndex = runner->currentRoomIndex;
                     autosaveSteppedMicros = 0;
+                    autosaveRetryBudget = 3;
+                    autosaveRetryAttempt = 0;
+                    autosaveRetryPending = false;
+                    autosaveRetrySteppedMicros = 0;
                     logInfo("SaveState: automatic autosave trigger fired on room transition to %d at frame %d\n",
                         runner->currentRoomIndex, runner->frameCount);
                 } else if (autosaveSteppedMicros >= 60000000LL) {
                     automaticAutosavePending = true;
                     autosaveSteppedMicros = 0;
+                    autosaveRetryBudget = 3;
+                    autosaveRetryAttempt = 0;
+                    autosaveRetryPending = false;
+                    autosaveRetrySteppedMicros = 0;
                     logInfo("SaveState: automatic autosave trigger fired after 60 seconds of stepped play at frame %d\n",
                         runner->frameCount);
+                } else if (autosaveRetryPending && autosaveRetrySteppedMicros >= 5000000LL) {
+                    automaticAutosavePending = true;
+                    autosaveRetryPending = false;
+                    autosaveRetrySteppedMicros = 0;
+                    logInfo("SaveState: automatic autosave retry attempt %d of 3 fired after 5 seconds of stepped play at frame %d\n",
+                        autosaveRetryAttempt, runner->frameCount);
                 }
             }
             if (args.captureSemanticPath != nullptr && runner->frameCount == args.captureSemanticFrame
@@ -4473,6 +4508,29 @@ int loop(CommandLineArgs args, const char *argv0) {
                                 (int) op->testControlIndex, inputFrameCount);
                         }
                     }
+                    if (!isTestControlOp && op->operation == SAVE_STATE_OPERATION_AUTOSAVE) {
+                        if (outcome == SAVE_STATE_V2_ACCEPTED) {
+                            autosaveRetryBudget = 0;
+                            autosaveRetryAttempt = 0;
+                            autosaveRetryPending = false;
+                            autosaveRetrySteppedMicros = 0;
+                        } else if (outcome == SAVE_STATE_V2_NOT_STARTED || outcome == SAVE_STATE_V2_CONTINUE) {
+                            if (autosaveRetryBudget > 0) {
+                                autosaveRetryBudget--;
+                                autosaveRetryAttempt++;
+                                autosaveRetryPending = true;
+                                autosaveRetrySteppedMicros = 0;
+                                logInfo("SaveState: automatic autosave failed to commit at frame %d; retry attempt %d of 3 re-armed for 5 seconds of stepped play\n",
+                                    runner->frameCount, autosaveRetryAttempt);
+                            } else {
+                                autosaveRetryAttempt = 0;
+                                autosaveRetryPending = false;
+                                autosaveRetrySteppedMicros = 0;
+                                logWarn("SaveState: automatic autosave trigger abandoned at frame %d after 3 retry attempts failed to commit; cadence resumes from the next room transition or 60 seconds of stepped play\n",
+                                    runner->frameCount);
+                            }
+                        }
+                    }
                 } else {
                     keepRunning = saveStateHandlePendingOperation(
                         runner, &args, op->operation, inputFrameCount,
@@ -4495,6 +4553,10 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // below is the only consumed[] mutation a commit performs.
                     inputFrameCount = runner->frameCount;
                     autosaveSteppedMicros = 0;
+                    autosaveRetryBudget = 0;
+                    autosaveRetryAttempt = 0;
+                    autosaveRetryPending = false;
+                    autosaveRetrySteppedMicros = 0;
                     autosaveLastRoomIndex = runner->currentRoomIndex;
                     // The semantic commit is also a live-control handback:
                     // mark the recording frame the continuation resumes at so

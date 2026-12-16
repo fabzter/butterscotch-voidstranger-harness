@@ -191,6 +191,11 @@ static void printUsage(const char *argv0) {
       "cadence (default; requires the v2 control plane when explicit)\n"
       "    --disable-autosave                     - Disable automatic autosave "
       "cadence for oracle and harness lanes\n"
+      "    --test-fail-save-state-flush-operation <op> - Test-only persistent "
+      "pre-publication recording-flush fault for snapshot|load|autosave\n"
+      "    --test-fail-save-state-flush-max-failures <N> - Test-only disarm "
+      "the injected flush fault after N failures (requires "
+      "--test-fail-save-state-flush-operation)\n"
       "    --restore-slot <slot>                  - Fast-forward the recorded "
       "input/time tail, then hand back realtime interactive control\n"
       "    --meta-visibility <mode>               - Restore lineage "
@@ -314,6 +319,8 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       {"test-fail-semantic-install-stage", required_argument, nullptr, 1029},
       {"test-fail-save-state-flush-operation", required_argument, nullptr,
        1030},
+      {"test-fail-save-state-flush-max-failures", required_argument, nullptr,
+       1044},
       {"restore-semantic-snapshot", required_argument, nullptr, 1031},
       {"dump-post-frame-json", required_argument, nullptr, 1032},
       {"dump-post-frame-json-file", required_argument, nullptr, 1033},
@@ -365,6 +372,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
   args->autosaveEnabled = true;
   args->autosaveExplicitlyEnabled = false;
   args->testFailSaveStateFlushOperation = nullptr;
+  args->testFailSaveStateFlushMaxFailures = 0;
 #if ENABLE_P1B_SPIKES
   args->spikeGraphDumpFrame = -1;
 #endif
@@ -827,6 +835,18 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       }
       args->testFailSaveStateFlushOperation = optarg;
       break;
+    case 1044: {
+      char *endPtr;
+      long failures = strtol(optarg, &endPtr, 10);
+      if (*endPtr != '\0' || failures < 1 || failures > INT32_MAX) {
+        logError("Invalid --test-fail-save-state-flush-max-failures value "
+                 "'%s' (expected 1..%d)\n",
+                 optarg, INT32_MAX);
+        exit(1);
+      }
+      args->testFailSaveStateFlushMaxFailures = (int32_t)failures;
+      break;
+    }
     case 1031:
       args->restoreSemanticSnapshotPath = optarg;
       break;
@@ -1351,6 +1371,12 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
       args->saveStateDir == nullptr) {
     logError(
         "--test-fail-save-state-flush-operation requires --save-state-dir\n");
+    exit(1);
+  }
+  if (args->testFailSaveStateFlushMaxFailures > 0 &&
+      args->testFailSaveStateFlushOperation == nullptr) {
+    logError("--test-fail-save-state-flush-max-failures requires "
+             "--test-fail-save-state-flush-operation\n");
     exit(1);
   }
 
