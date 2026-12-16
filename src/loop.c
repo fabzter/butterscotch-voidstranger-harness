@@ -576,6 +576,13 @@ typedef enum {
 
 #define SAVE_STATE_CONTROL_TIMEOUT_MS 30000
 
+// D3 latency evidence is opt-in so production control-plane operation logs
+// stay unchanged unless the measurement harness explicitly asks for it.
+static bool saveStateTimingEnabled(void) {
+    const char* value = getenv("VS_SAVE_STATE_TIMING");
+    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
 static int saveStateRequestSequence = 0;
 
 static char* saveStateJoinPath(const char* directory, const char* leaf) {
@@ -1620,6 +1627,11 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     bool isLoad = operation == SAVE_STATE_OPERATION_LOAD;
 
     uint64_t waitStart = nowNanos();
+    uint64_t prepublishStart = nowNanos();
+    uint64_t prepublishNanos = 0;
+    uint64_t captureNanos = 0;
+    uint64_t publishNanos = 0;
+    uint64_t captureCutNanos = 0;
     bool injectedFlushFailure = args->testFailSaveStateFlushOperation != nullptr &&
         strcmp(args->testFailSaveStateFlushOperation, operationName) == 0;
     if (!isSelect && !saveStateValidateRecordingSegmentInvariant(recordingFrameCount)) {
@@ -1637,6 +1649,8 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         }
         return SAVE_STATE_V2_NOT_STARTED;
     }
+
+    prepublishNanos = nowNanos() - prepublishStart;
 
     char* controlDir = saveStateJoinPath(args->saveStateDir, "control");
     saveStateRemoveControlFile(controlDir, "response.ok");
@@ -1662,7 +1676,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         stagingPath = (char*) safeMalloc(stagingLength);
         snprintf(stagingPath, stagingLength, "%s/%s.vssnap.tmp", stagingDir, requestId);
         free(stagingDir);
-        if (!saveStateCaptureSemanticIntoStaging(runner, args, stagingPath)) {
+        uint64_t captureStart = nowNanos();
+        bool captureSucceeded = saveStateCaptureSemanticIntoStaging(runner, args, stagingPath);
+        captureNanos = nowNanos() - captureStart;
+        if (!captureSucceeded) {
             remove(stagingPath);
             free(stagingPath);
             free(controlDir);
@@ -1670,7 +1687,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         }
     }
 
-    if (!saveStateWriteRequestV2(args, operationName, requestId, slotId, recordingFrameCount, runner, stagingPath)) {
+    uint64_t publishStart = nowNanos();
+    bool requestPublished = saveStateWriteRequestV2(args, operationName, requestId, slotId, recordingFrameCount, runner, stagingPath);
+    publishNanos = nowNanos() - publishStart;
+    if (!requestPublished) {
         if (stagingPath != nullptr) {
             remove(stagingPath);
             free(stagingPath);
@@ -1690,9 +1710,11 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     bool resumeAudio = !isSelect;
 
     if (!isLoad) {
+        uint64_t responseWaitStart = nowNanos();
         SaveStateResponseResult result = saveStateWaitForResponse(runner, controlDir,
             SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, operationName, 2);
         uint64_t waitEnd = nowNanos();
+        uint64_t responseWaitNanos = waitEnd - responseWaitStart;
         if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
             runner->audioSystem->vtable->resume != nullptr) {
             runner->audioSystem->vtable->resume(runner->audioSystem);
@@ -1703,7 +1725,13 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
 
         if (result == SAVE_STATE_RESPONSE_OK) {
             outcome = SAVE_STATE_V2_ACCEPTED;
-            if (isCaptureOp && !saveStateCutRecordingsAtAcceptedBoundary(args, operationName, recordingFrameCount)) {
+            bool cutSucceeded = true;
+            if (isCaptureOp) {
+                uint64_t cutStart = nowNanos();
+                cutSucceeded = saveStateCutRecordingsAtAcceptedBoundary(args, operationName, recordingFrameCount);
+                captureCutNanos = nowNanos() - cutStart;
+            }
+            if (isCaptureOp && !cutSucceeded) {
                 // The invariant was validated before publication, so failure
                 // here denotes an engine ownership bug rather than controller
                 // behavior. The checkpoint is already durable; keep the
@@ -1721,6 +1749,22 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             saveStateSuppressShutdownWrites = true;
             outcome = SAVE_STATE_V2_CLOSED;
         }
+        if (isCaptureOp && saveStateTimingEnabled()) {
+            uint64_t captureEnd = nowNanos();
+            uint64_t wallNanos = captureEnd - waitStart;
+            uint64_t engineActiveNanos = wallNanos >= responseWaitNanos ? wallNanos - responseWaitNanos : 0;
+            logInfo("SaveStateTiming: {\"kind\":\"capture\",\"operation\":\"%s\",\"frame\":%d,"
+                "\"wall_ns\":%llu,\"controller_wait_ns\":%llu,\"engine_active_ns\":%llu,"
+                "\"prepublish_ns\":%llu,\"capture_ns\":%llu,\"publish_ns\":%llu,\"cut_ns\":%llu}\n",
+                operationName, (int) runner->frameCount,
+                (unsigned long long) wallNanos,
+                (unsigned long long) responseWaitNanos,
+                (unsigned long long) engineActiveNanos,
+                (unsigned long long) prepublishNanos,
+                (unsigned long long) captureNanos,
+                (unsigned long long) publishNanos,
+                (unsigned long long) captureCutNanos);
+        }
         free(controlDir);
         return outcome;
     }
@@ -1729,8 +1773,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // Step 2: the controller archives the live tip, stages the target sandbox
     // in a sibling generation dir, and answers with restore_plan.json.
     char* planContents = nullptr;
+    uint64_t planWaitStart = nowNanos();
     SaveStateV2FileWait planWait = saveStateWaitV2ControlFile(runner, controlDir,
         "restore_plan.json", requestId, "load", SAVE_STATE_CONTROL_TIMEOUT_MS, &planContents);
+    uint64_t planWaitNanos = nowNanos() - planWaitStart;
     if (planWait != SAVE_STATE_V2_FILE_FOUND) {
         uint64_t waitEnd = nowNanos();
         if (resumeAudio && runner->audioSystem != nullptr && runner->audioSystem->vtable != nullptr &&
@@ -1771,6 +1817,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
 
     // Step 3: detached decode + full prevalidate/prepare. The live runner is
     // not mutated by either stage, so any failure here resumes untouched.
+    uint64_t decodePrepareStart = nowNanos();
     const char* stageName = nullptr;
     char failureDetail[512];
     failureDetail[0] = '\0';
@@ -1831,6 +1878,8 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         }
     }
 
+    uint64_t decodePrepareNanos = nowNanos() - decodePrepareStart;
+
     if (prepared == nullptr) {
         logWarn("SaveState: v2 load pre-commit failure at stage %s: %s\n",
             stageName != nullptr ? stageName : "unknown", failureDetail);
@@ -1868,8 +1917,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // Step 4: the controller atomically exchanges the sandbox and keeps the
     // pre-restore handle. The live runner is still untouched here, so an
     // abort or timeout resumes the existing continuation.
+    uint64_t swapWaitStart = nowNanos();
     SaveStateV2FileWait swapWait = saveStateWaitV2ControlFile(runner, controlDir,
         "sandbox_swapped.ok", requestId, "load", SAVE_STATE_CONTROL_TIMEOUT_MS, nullptr);
+    uint64_t swapWaitNanos = nowNanos() - swapWaitStart;
     if (swapWait != SAVE_STATE_V2_FILE_FOUND) {
         logWarn("SaveState: v2 load aborted before the sandbox swap; resuming unchanged\n");
         PreparedSemanticSnapshot_free(prepared);
@@ -1899,6 +1950,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     // Step 5: ordered teardown, then the pure ownership-transfer commit. After
     // teardown the live semantic world is gone: a commit failure here is the
     // D8 post-teardown case and can never resume this continuation.
+    uint64_t commitStart = nowNanos();
     Runner_teardownSemanticWorld(runner, nullptr);
     InstallResult installResult = Runner_commitSemanticInstall(runner, prepared, &installPlan);
     // Realize consumed the staged group parses it installed; anything left
@@ -2013,8 +2065,10 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         // a terminal error here cannot un-install the world, so the engine
         // resumes either way. A close consumed by this wait is still a real
         // close request even though the completed restore remains committed.
+        uint64_t finalWaitStart = nowNanos();
         SaveStateResponseResult finalResult = saveStateWaitForResponse(runner, controlDir,
             SAVE_STATE_CONTROL_TIMEOUT_MS, requestId, "load", 2);
+        uint64_t finalWaitNanos = nowNanos() - finalWaitStart;
         bool closeAfterCommit = finalResult == SAVE_STATE_RESPONSE_CLOSED;
         if (closeAfterCommit) {
             logInfo("SaveState: window closed after v2 load commit; shutting down without rollback writes\n");
@@ -2053,6 +2107,29 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
         SemanticInstall_rebaseVirtualTimeRelease(runner, nowRealtimeNanos(), waitEnd);
         if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
         if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        uint64_t restoreEnd = nowNanos();
+        if (saveStateTimingEnabled()) {
+            uint64_t wallNanos = restoreEnd - waitStart;
+            uint64_t controllerWaitNanos = planWaitNanos + swapWaitNanos + finalWaitNanos;
+            uint64_t engineActiveNanos = wallNanos >= controllerWaitNanos ? wallNanos - controllerWaitNanos : 0;
+            uint64_t commitSpanNanos = restoreEnd - commitStart;
+            uint64_t commitNanos = commitSpanNanos >= finalWaitNanos ? commitSpanNanos - finalWaitNanos : 0;
+            logInfo("SaveStateTiming: {\"kind\":\"restore\",\"operation\":\"%s\",\"frame\":%d,"
+                "\"wall_ns\":%llu,\"controller_wait_ns\":%llu,\"engine_active_ns\":%llu,"
+                "\"prepublish_ns\":%llu,\"publish_ns\":%llu,\"decode_prepare_ns\":%llu,\"commit_ns\":%llu,"
+                "\"plan_wait_ns\":%llu,\"swap_wait_ns\":%llu,\"final_wait_ns\":%llu}\n",
+                operationName, (int) runner->frameCount,
+                (unsigned long long) wallNanos,
+                (unsigned long long) controllerWaitNanos,
+                (unsigned long long) engineActiveNanos,
+                (unsigned long long) prepublishNanos,
+                (unsigned long long) publishNanos,
+                (unsigned long long) decodePrepareNanos,
+                (unsigned long long) commitNanos,
+                (unsigned long long) planWaitNanos,
+                (unsigned long long) swapWaitNanos,
+                (unsigned long long) finalWaitNanos);
+        }
         free(semanticObjectPath);
         free(planSlotId);
         free(checkpointId);
