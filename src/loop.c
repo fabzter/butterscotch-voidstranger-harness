@@ -4486,9 +4486,10 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // Frame-count continuity across the commit: the snapshot
                     // restored runner->frameCount to the checkpoint's capture
                     // frame N, and the control plane's input frame numbering
-                    // resumes from exactly that truth. The recording reload
-                    // installed the 0..N-1 prefix, so the next stepped frame
-                    // records at index N. Rewinding inputFrameCount across a
+                    // resumes from exactly that truth. The recording re-anchor
+                    // retained only the terminal frame N-1 as the segment
+                    // anchor and opened a fresh segment at N, so the next
+                    // stepped frame records at index N. Rewinding inputFrameCount across a
                     // load boundary must not re-fire the load: consumed[] is
                     // deliberately NOT cleared here - the truncation pass
                     // below is the only consumed[] mutation a commit performs.

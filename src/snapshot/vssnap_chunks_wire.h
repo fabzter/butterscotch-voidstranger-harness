@@ -617,9 +617,10 @@ typedef struct {
 } VssnapRndr;
 
 /* semanticFeatureFlags feature bits. Bit 0: SURF chunk present. Bit 1: SURF
- * carries mode-1 pixels (requires bit 0). Bit 2: RNDR chunk present. All
- * other bits are unassigned provenance noise and stay accepted; validation
- * is coherence-only, never unknown-bit rejection. */
+ * carries mode-1 pixels (requires bit 0). Bit 2: RNDR chunk present. Bit 3:
+ * AUDI chunk present. All other bits are unassigned provenance noise and
+ * stay accepted; validation is coherence-only, never unknown-bit
+ * rejection. */
 #define VSSNAP_SEMANTIC_FEATURE_SURFACE_METADATA UINT64_C(0x0000000000000001)
 #define VSSNAP_SEMANTIC_FEATURE_SURFACE_PIXELS UINT64_C(0x0000000000000002)
 #define VSSNAP_SEMANTIC_FEATURE_RENDER_STATE UINT64_C(0x0000000000000004)

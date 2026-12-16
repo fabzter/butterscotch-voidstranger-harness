@@ -93,8 +93,9 @@ typedef struct InputRecording {
     bool hasSegmentAnchorFrame;
     int64_t leakCheckOutstandingFrames;
     // Leak-check instrumentation: count of live frame instances owned by the
-    // recordedFrames array - incremented at capture arrput, decremented by
-    // the per-frame deep-free loops. In a correct implementation this exactly
+    // recordedFrames array - incremented at capture arrput and at reload-time
+    // recordedCopy adoption, decremented inside the atomic destroyOwnedFrame
+    // wrappers at every ownership-site destruction. In a correct implementation this exactly
     // tracks arrlen(recordedFrames) at all times; a cut that drops the array
     // without deep-freeing leaves it elevated, exposing the leak in the
     // memory-evidence boundary lines.

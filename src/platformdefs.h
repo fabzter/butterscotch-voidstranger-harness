@@ -104,13 +104,15 @@ typedef struct {
   const char *dumpPostFrameDigsFilePattern;
   // P1b Phase 2 cold-start semantic install. The snapshot is installed after
   // Runner_create instead of Runner_initFirstRoom; the explicit seed artifacts
-  // reload the checkpoint recording prefix without any recorder coupling.
+  // carry the checkpoint's terminal recording segment (not the full monolithic
+  // prefix) and the recorder re-anchors onto it: generation continues at the
+  // checkpoint frame with only the terminal frame retained as anchor.
   const char *restoreSemanticSnapshotPath;
   const char *semanticSeedInputRecordingPath;
   const char *semanticSeedTimeLogPath;
   // Optional controller evidence file for semantic cold start. The engine
   // atomically writes it only after install commit and checkpoint recording
-  // reload have both succeeded.
+  // re-anchor have both succeeded.
   const char *semanticColdStartReadyFilePath;
   // Production automatic autosave control. The product default is enabled;
   // runtime activation is additionally constrained to the v2 save-state
