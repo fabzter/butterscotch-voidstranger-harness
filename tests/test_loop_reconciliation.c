@@ -878,6 +878,7 @@ static bool test_cross_branch_rewind(void) {
   engine_arg(&args, saveStateDir);
   engine_arg(&args, "--save-state-protocol");
   engine_arg(&args, "v2");
+  engine_arg(&args, "--disable-autosave");
   engine_arg(&args, "--save-folder");
   engine_arg(&args, saveFolder);
   // Donor-faithful positive inventory: every shipped read-only Included File
@@ -1121,6 +1122,7 @@ static bool test_held_input_neutralization(void) {
   engine_arg(&args, saveStateDir);
   engine_arg(&args, "--save-state-protocol");
   engine_arg(&args, "v2");
+  engine_arg(&args, "--disable-autosave");
   engine_arg(&args, "--save-folder");
   engine_arg(&args, saveFolder);
   // Donor-faithful positive inventory: every shipped read-only Included File
@@ -1292,6 +1294,7 @@ static bool test_audio_null_device_wiring(void) {
   engine_arg(&args, saveStateDir);
   engine_arg(&args, "--save-state-protocol");
   engine_arg(&args, "v2");
+  engine_arg(&args, "--disable-autosave");
   engine_arg(&args, "--save-folder");
   engine_arg(&args, saveFolder);
   engine_arg(&args, "--bundle-include-file");
