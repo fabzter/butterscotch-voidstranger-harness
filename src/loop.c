@@ -4553,10 +4553,6 @@ int loop(CommandLineArgs args, const char *argv0) {
                         runner, &args, op->operation, inputFrameCount,
                         &lastFrameStartTime, &lastFrameTime);
                 }
-                if (!keepRunning) {
-                    shouldWindowClose = true;
-                    break;
-                }
                 if (committed) {
                     // Frame-count continuity across the commit: the snapshot
                     // restored runner->frameCount to the checkpoint's capture
@@ -4605,6 +4601,15 @@ int loop(CommandLineArgs args, const char *argv0) {
                         logInfo("SaveState: test-control op %d truncated by committed restore at input frame %d\n",
                             (int) truncatedOp->testControlIndex, inputFrameCount);
                     }
+                    // A restore that committed and closed in the same drain must
+                    // still run the full commit handling above: the truncation
+                    // diagnostic is ratified never-silent, and the close only
+                    // decides whether the process continues afterwards.
+                    if (!keepRunning) shouldWindowClose = true;
+                    break;
+                }
+                if (!keepRunning) {
+                    shouldWindowClose = true;
                     break;
                 }
             }
