@@ -889,6 +889,61 @@ int main(void) {
     freeRunner(&source);
     freeRunner(&dest);
 
+    // ---- Boot-segment gamepad metadata validation probes ----
+    // A connected first frame may inherit device identity across a nonzero
+    // segment cut, but the boot segment (startFrame 0) has no predecessor:
+    // a connected first frame there is a true rising edge and must carry
+    // connection metadata exactly like the monolithic rule requires.
+    {
+        const char* bootPoisonPath = "test_seg_boot_poison.json";
+        const char* shiftedPath = "test_seg_shifted_poison.json";
+        const char* liveProbePath = "test_seg_live_probe.json";
+
+        InputRecording* bootWriter = InputRecording_createRecorder(bootPoisonPath);
+        repeat(2, i) {
+            (void) i;
+            InputFrame frame = {0};
+            frame.hasMouse = true;
+            frame.hasGamepads = true;
+            frame.gamepadConnectedMask = 1;
+            arrput(bootWriter->recordedFrames, frame);
+            bootWriter->leakCheckOutstandingFrames += 1;
+        }
+        CHECK_TRUE(InputRecording_save(bootWriter), "boot poison segment save succeeds");
+        InputRecording_free(bootWriter);
+
+        InputRecording* bootTarget = InputRecording_createRecorder(liveProbePath);
+        CHECK_TRUE(!InputRecording_reanchorAtCheckpoint(bootTarget, bootPoisonPath, liveProbePath, 2, false),
+            "boot segment with connected metadata-less first frame is rejected");
+        InputRecording_free(bootTarget);
+
+        // The same content shifted to a nonzero start may legitimately inherit
+        // identity across the cut, so the segment must validate - proving the
+        // rejection above is the boot rule and not a blanket metadata demand.
+        InputRecording* shiftWriter = InputRecording_createRecorder(shiftedPath);
+        shiftWriter->recordingSegmentStartFrame = 5;
+        repeat(2, i) {
+            (void) i;
+            InputFrame frame = {0};
+            frame.hasMouse = true;
+            frame.hasGamepads = true;
+            frame.gamepadConnectedMask = 1;
+            arrput(shiftWriter->recordedFrames, frame);
+            shiftWriter->leakCheckOutstandingFrames += 1;
+        }
+        CHECK_TRUE(InputRecording_save(shiftWriter), "shifted segment save succeeds");
+        InputRecording_free(shiftWriter);
+
+        InputRecording* shiftTarget = InputRecording_createRecorder(liveProbePath);
+        CHECK_TRUE(InputRecording_reanchorAtCheckpoint(shiftTarget, shiftedPath, liveProbePath, 7, false),
+            "nonzero-start segment may inherit identity across the cut");
+        InputRecording_free(shiftTarget);
+
+        remove(bootPoisonPath);
+        remove(shiftedPath);
+        remove(liveProbePath);
+    }
+
     if (failures != 0) {
         fprintf(stderr, "input_recording round-trip: %d failure(s)\n", failures);
         return 1;
