@@ -1689,6 +1689,152 @@ static bool graft_deep_chain(Runner *runner) {
   return true;
 }
 
+// ===[ AUDI composed-install ordering probe ]===
+// Drives the REAL Runner_prepareSemanticInstall/Runner_commitSemanticInstall
+// handshake with an AUDI-bearing artifact and proves the spec step-1 ordering
+// install.c enforces: the quiesce hook must fire after teardown but BEFORE
+// the memory transfer (observing the live continuation's memory), while the
+// realize hook must fire after it (observing the restored memory). The frame
+// counter is the sentinel: mutated live before the handshake, restored to the
+// snapshot's 7 by the transfer.
+
+static bool probe_capture_audio_bytes(Runner *runner, void *context,
+                                      uint8_t **outBytes, size_t *outLen,
+                                      CaptureInstancesError *error) {
+  (void)runner;
+  (void)context;
+  (void)error;
+  VssnapAudiGroupGain gains[1] = {{1.0f, 1.0f, 1.0f, 0.0f, 0.0f}};
+  VssnapAudi audi = {0};
+  audi.voiceCount = 0;
+  audi.groupCount = 1;
+  audi.loadedAudioGroupMask = 1;
+  audi.nextInstanceCounter = 100000;
+  audi.lastMusicInstance = -1;
+  for (int i = 0; i < 4; i++)
+    audi.listenerGains[i] = 1.0f;
+  audi.requestedMasterGain = 1.0f;
+  audi.groupGains = gains;
+  VssnapWireWriter writer;
+  vssnap_wire_writer_init(&writer);
+  if (!vssnap_audi_encode_wire(&audi, &writer)) {
+    vssnap_wire_writer_free(&writer);
+    return false;
+  }
+  *outBytes = writer.bytes;
+  *outLen = writer.len;
+  return true;
+}
+
+typedef struct {
+  int order;
+  int prepareOrder;
+  int quiesceOrder;
+  int realizeOrder;
+  long long prepareFrame;
+  long long quiesceFrame;
+  long long realizeFrame;
+} AudioOrderProbe;
+
+static bool probe_prepare_audio(Runner *runner, const SemanticSnapshot *snapshot,
+                                void *context, CaptureInstancesError *error) {
+  (void)snapshot;
+  (void)error;
+  AudioOrderProbe *probe = (AudioOrderProbe *)context;
+  probe->prepareOrder = ++probe->order;
+  probe->prepareFrame = (long long)runner->frameCount;
+  return true;
+}
+
+static bool probe_quiesce_audio(Runner *runner, const SemanticSnapshot *snapshot,
+                                void *context, CaptureInstancesError *error) {
+  (void)snapshot;
+  (void)error;
+  AudioOrderProbe *probe = (AudioOrderProbe *)context;
+  probe->quiesceOrder = ++probe->order;
+  probe->quiesceFrame = (long long)runner->frameCount;
+  return true;
+}
+
+static bool probe_realize_audio(Runner *runner, const SemanticSnapshot *snapshot,
+                                void *context, CaptureInstancesError *error) {
+  (void)snapshot;
+  (void)error;
+  AudioOrderProbe *probe = (AudioOrderProbe *)context;
+  probe->realizeOrder = ++probe->order;
+  probe->realizeFrame = (long long)runner->frameCount;
+  return true;
+}
+
+static bool run_audio_install_ordering_probe(InstallFixture *f) {
+  CaptureInstancesError captureError = {0};
+  CaptureRequest request = {0};
+  request.captureLane = "test";
+  request.artifactProvenance = "test_install_teardown audio ordering";
+  request.engineCommit = "local";
+  request.semanticFeatureFlags = VSSNAP_SEMANTIC_FEATURE_AUDIO_STATE;
+  request.audioCallback = probe_capture_audio_bytes;
+  request.error = &captureError;
+  SemanticSnapshot *audioSnapshot =
+      Runner_captureSemantic(&f->runner, &request);
+  CHECK(audioSnapshot != nullptr && audioSnapshot->audi != nullptr,
+        "AUDI-bearing capture failed: %s",
+        captureError.message[0] != '\0' ? captureError.message
+                                         : capture_semantic_last_error());
+
+  // An AUDI artifact with a plan missing the pre-commit hooks must be
+  // rejected with a named diagnostic before anything mutates.
+  AudioOrderProbe probe = {0};
+  InstallPlan incomplete = {0};
+  incomplete.realizeAudio = probe_realize_audio;
+  incomplete.realizeAudioContext = &probe;
+  CaptureInstancesError error = {0};
+  struct PreparedSemanticSnapshot *rejected =
+      Runner_prepareSemanticInstall(&f->runner, audioSnapshot, &incomplete, &error);
+  CHECK(rejected == nullptr,
+        "prepare accepted an AUDI plan missing prepareAudio/quiesceAudio");
+  CHECK(strstr(error.message, "prepareAudio/quiesceAudio") != nullptr,
+        "missing-hook rejection lacks named diagnostic: %s", error.message);
+
+  InstallPlan plan = {0};
+  plan.prepareAudio = probe_prepare_audio;
+  plan.prepareAudioContext = &probe;
+  plan.quiesceAudio = probe_quiesce_audio;
+  plan.quiesceAudioContext = &probe;
+  plan.realizeAudio = probe_realize_audio;
+  plan.realizeAudioContext = &probe;
+
+  // Diverge the live continuation from the snapshot: the snapshot restored
+  // frameCount 7, so 700 unambiguously marks pre-commit live memory.
+  f->runner.frameCount = 700;
+
+  memset(&error, 0, sizeof(error));
+  struct PreparedSemanticSnapshot *prepared =
+      Runner_prepareSemanticInstall(&f->runner, audioSnapshot, &plan, &error);
+  CHECK(prepared != nullptr, "AUDI ordering prepare failed: %s", error.message);
+  CHECK(probe.prepareOrder == 1 && probe.quiesceOrder == 0 &&
+            probe.realizeOrder == 0,
+        "audio prepare hook ordering wrong: prepare=%d quiesce=%d realize=%d",
+        probe.prepareOrder, probe.quiesceOrder, probe.realizeOrder);
+
+  Runner_teardownSemanticWorld(&f->runner, nullptr);
+  InstallResult result = Runner_commitSemanticInstall(&f->runner, prepared, &plan);
+  CHECK(result.code == INSTALL_RESULT_OK, "AUDI ordering commit failed: %s",
+        result.message);
+  CHECK(probe.quiesceOrder == 2 && probe.realizeOrder == 3,
+        "commit hook ordering wrong: prepare=%d quiesce=%d realize=%d",
+        probe.prepareOrder, probe.quiesceOrder, probe.realizeOrder);
+  CHECK(probe.quiesceFrame == 700,
+        "quiesce observed frame %lld, want 700 (pre-commit live memory): spec "
+        "step 1 requires physical quiescence BEFORE the memory transfer",
+        probe.quiesceFrame);
+  CHECK(probe.realizeFrame == 7,
+        "realize observed frame %lld, want 7 (post-commit restored memory)",
+        probe.realizeFrame);
+  SemanticSnapshot_free(audioSnapshot);
+  return true;
+}
+
 int main(void) {
   InstallFixture fixture;
   if (!fixture_init(&fixture))
@@ -1707,6 +1853,14 @@ int main(void) {
                                              : capture_semantic_last_error());
 
   if (!run_negative_preflight_matrix(&fixture, snapshot)) {
+    SemanticSnapshot_free(snapshot);
+    return 1;
+  }
+
+  // The AUDI ordering probe recaptures the pristine world with the audio
+  // feature bit; it must run before the graft loop makes the live world
+  // non-capturable (deep chains exceed the graph encoder depth cap).
+  if (!run_audio_install_ordering_probe(&fixture)) {
     SemanticSnapshot_free(snapshot);
     return 1;
   }
