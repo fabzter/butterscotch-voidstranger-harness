@@ -1615,6 +1615,17 @@ static bool saveStateCaptureSemanticIntoStaging(Runner* runner, const CommandLin
     return true;
 }
 
+// Control-plane work is outside the game even when the operation fails before
+// request publication. Exclude the whole engine-meta operation from both the
+// game-visible clocks and the host frame-time anchors exactly like the
+// post-publication capture outcome path does.
+static void saveStateRebaseAfterMetaOperation(Runner* runner, uint64_t waitStart, uint64_t waitEnd,
+    uint64_t* lastFrameStartTime, uint64_t* lastFrameTime) {
+    Runner_noteMetaPause(runner, waitEnd - waitStart);
+    if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
+    if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+}
+
 // Dispatch one v2 control-plane operation. select is the lightweight metadata
 // path: no recording flush and no audio suspend/resume, so cycling slots never
 // causes dropouts. snapshot/autosave run the real engine capture into the
@@ -1647,6 +1658,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
     if (!isSelect && !saveStateValidateRecordingSegmentInvariant(recordingFrameCount)) {
         logError("SaveState: v2 %s operation aborted before request publication by recording segment invariant failure\n",
             operationName);
+        saveStateRebaseAfterMetaOperation(runner, waitStart, nowNanos(), lastFrameStartTime, lastFrameTime);
         return SAVE_STATE_V2_NOT_STARTED;
     }
     if (!isSelect && (injectedFlushFailure || !saveStateFlushRecordings())) {
@@ -1658,6 +1670,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             logError("SaveState: v2 %s operation aborted before request publication because the recording flush failed\n",
                 operationName);
         }
+        saveStateRebaseAfterMetaOperation(runner, waitStart, nowNanos(), lastFrameStartTime, lastFrameTime);
         return SAVE_STATE_V2_NOT_STARTED;
     }
 
@@ -1694,6 +1707,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             remove(stagingPath);
             free(stagingPath);
             free(controlDir);
+            saveStateRebaseAfterMetaOperation(runner, waitStart, nowNanos(), lastFrameStartTime, lastFrameTime);
             return SAVE_STATE_V2_NOT_STARTED;
         }
     }
@@ -1707,6 +1721,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             free(stagingPath);
         }
         free(controlDir);
+        saveStateRebaseAfterMetaOperation(runner, waitStart, nowNanos(), lastFrameStartTime, lastFrameTime);
         return SAVE_STATE_V2_NOT_STARTED;
     }
     free(stagingPath);
@@ -1730,9 +1745,7 @@ static SaveStateV2Outcome saveStateHandleV2Operation(Runner* runner, const Comma
             runner->audioSystem->vtable->resume != nullptr) {
             runner->audioSystem->vtable->resume(runner->audioSystem);
         }
-        Runner_noteMetaPause(runner, waitEnd - waitStart);
-        if (lastFrameStartTime != nullptr) *lastFrameStartTime = waitEnd;
-        if (lastFrameTime != nullptr) *lastFrameTime = waitEnd;
+        saveStateRebaseAfterMetaOperation(runner, waitStart, waitEnd, lastFrameStartTime, lastFrameTime);
 
         if (result == SAVE_STATE_RESPONSE_OK) {
             outcome = SAVE_STATE_V2_ACCEPTED;
@@ -3667,9 +3680,9 @@ int loop(CommandLineArgs args, const char *argv0) {
             }
         }
         // The per-iteration op queue replaces the scalar pendingSaveStateOperation
-        // handoff: playback-boundary, handback, and hotkey ops plus every
-        // test-control op sharing one boundary all fire in pinned precedence
-        // order instead of overwriting each other in one scalar slot.
+        // handoff: playback-boundary, handback, hotkey, and automatic-autosave
+        // ops plus every test-control op sharing one boundary all fire in pinned
+        // precedence order instead of overwriting each other in one scalar slot.
         opQueue = (SaveStatePendingOp*) safeMalloc(sizeof(SaveStatePendingOp) * (size_t) (4 + (testControlRequestCount > 0 ? testControlRequestCount : 1)));
         bool captureSemanticFired = false;
         int64_t autosaveSteppedMicros = 0;
@@ -4351,19 +4364,19 @@ int loop(CommandLineArgs args, const char *argv0) {
                     autosaveSteppedMicros += runner->deltaTime;
                     if (autosaveRetryPending) autosaveRetrySteppedMicros += runner->deltaTime;
                 }
+                // Bare trigger detection never resets the cadence clock: only
+                // autosave acceptance, restore commit, or abandonment may do so.
                 if (runner->currentRoomIndex != autosaveLastRoomIndex) {
                     automaticAutosavePending = true;
                     autosaveLastRoomIndex = runner->currentRoomIndex;
-                    autosaveSteppedMicros = 0;
                     autosaveRetryBudget = 3;
                     autosaveRetryAttempt = 0;
                     autosaveRetryPending = false;
                     autosaveRetrySteppedMicros = 0;
                     logInfo("SaveState: automatic autosave trigger fired on room transition to %d at frame %d\n",
                         runner->currentRoomIndex, runner->frameCount);
-                } else if (autosaveSteppedMicros >= 60000000LL) {
+                } else if (!autosaveRetryPending && autosaveSteppedMicros >= 60000000LL) {
                     automaticAutosavePending = true;
-                    autosaveSteppedMicros = 0;
                     autosaveRetryBudget = 3;
                     autosaveRetryAttempt = 0;
                     autosaveRetryPending = false;
@@ -4406,8 +4419,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 captureSemanticFired = true;
             }
             // Assemble the per-iteration op queue in pinned precedence order:
-            // playback-boundary -> handback -> hotkey -> test-control. Engine
-            // lifecycle transitions complete before external control requests,
+            // playback-boundary -> handback -> hotkey -> automatic-autosave ->
+            // test-control. Engine lifecycle transitions complete before external
+            // control requests,
             // and every op observed at a shared boundary fires exactly once
             // (test-control ops via their consumed[] one-shot flag). A
             // committing v2 load supersedes the boundary and truncates the
@@ -4511,6 +4525,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                     }
                     if (!isTestControlOp && op->operation == SAVE_STATE_OPERATION_AUTOSAVE) {
                         if (outcome == SAVE_STATE_V2_ACCEPTED) {
+                            autosaveSteppedMicros = 0;
                             autosaveRetryBudget = 0;
                             autosaveRetryAttempt = 0;
                             autosaveRetryPending = false;
@@ -4524,6 +4539,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                                 logInfo("SaveState: automatic autosave failed to commit at frame %d; retry attempt %d of 3 re-armed for 5 seconds of stepped play\n",
                                     runner->frameCount, autosaveRetryAttempt);
                             } else {
+                                autosaveSteppedMicros = 0;
                                 autosaveRetryAttempt = 0;
                                 autosaveRetryPending = false;
                                 autosaveRetrySteppedMicros = 0;
@@ -4577,7 +4593,13 @@ int loop(CommandLineArgs args, const char *argv0) {
                     // the restored continuation.
                     for (int32_t truncatedIndex = opIndex + 1; truncatedIndex < opQueueCount; truncatedIndex++) {
                         SaveStatePendingOp* truncatedOp = &opQueue[truncatedIndex];
-                        if (truncatedOp->testControlIndex < 0) continue;
+                        if (truncatedOp->testControlIndex < 0) {
+                            if (truncatedOp->operation == SAVE_STATE_OPERATION_AUTOSAVE) {
+                                logInfo("SaveState: automatic autosave truncated by committed restore at input frame %d\n",
+                                    inputFrameCount);
+                            }
+                            continue;
+                        }
                         testControlConsumed[truncatedOp->testControlIndex] = true;
                         testControlRetryBlocked[truncatedOp->testControlIndex] = false;
                         logInfo("SaveState: test-control op %d truncated by committed restore at input frame %d\n",
