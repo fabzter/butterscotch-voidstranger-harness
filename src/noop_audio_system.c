@@ -111,6 +111,7 @@ static AudioSystemVtable noopVtable;
 
 NoopAudioSystem* NoopAudioSystem_create(void) {
     NoopAudioSystem* audio = (NoopAudioSystem *)safeCalloc(1, sizeof(NoopAudioSystem));
+    noopVtable.audioIncapable = true,
     noopVtable.init = noopInit,
     noopVtable.destroy = noopDestroy,
     noopVtable.update = noopUpdate,

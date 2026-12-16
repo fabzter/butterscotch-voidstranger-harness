@@ -1221,6 +1221,7 @@ if(PLATFORM STREQUAL "cli")
         src/snapshot/capture_audio.c
         src/snapshot/install_fault.c
         src/audio/miniaudio/ma_audio_system.c
+        src/noop_audio_system.c
         src/log.c
         src/stb_ds.c
     )

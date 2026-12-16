@@ -7,6 +7,7 @@
 #include "data_win.h"
 #include "log.h"
 #include "ma_audio_system.h"
+#include "noop_audio_system.h"
 #include "runner.h"
 #include "snapshot/capture_audio.h"
 #include "snapshot/vssnap_chunks_wire.h"
@@ -758,6 +759,68 @@ static bool testExternalVoiceAudioFileRangeSkip(void) {
   return true;
 }
 
+static int32_t testPlaySoundWithInstanceId(AudioSystem *audio, int32_t soundIndex,
+                                           int32_t priority, bool loop,
+                                           int32_t instanceId) {
+  (void)audio;
+  (void)soundIndex;
+  (void)priority;
+  (void)loop;
+  return instanceId;
+}
+
+// Focused seam for the controller-ratified hookless-handback classification:
+// capable backends without playSoundWithInstanceId must emit the named warning
+// when voices exist, while genuinely audio-incapable noop lanes remain silent.
+static bool testHandbackHooklessWarning(void) {
+  const char *warningName =
+      "Restore: handback explicit-id voice realization unavailable";
+  AudioSystemVtable vtable;
+  AudioSystem audio;
+  memset(&vtable, 0, sizeof(vtable));
+  memset(&audio, 0, sizeof(audio));
+  audio.vtable = &vtable;
+
+  logCaptureReset();
+  AudioSystem_warnHandbackExplicitIdRealizationUnavailable(&audio, 2);
+  CHECK(strstr(g_logCapture, warningName) != nullptr,
+        "capable-hookless handback omitted named warning; log: %s", g_logCapture);
+  CHECK(strstr(g_logCapture, "missing playSoundWithInstanceId") != nullptr,
+        "capable-hookless warning omits missing hook name; log: %s", g_logCapture);
+  CHECK(strstr(g_logCapture, "2 virtual audio voices") != nullptr,
+        "capable-hookless warning omits voice count; log: %s", g_logCapture);
+
+  logCaptureReset();
+  vtable.playSoundWithInstanceId = testPlaySoundWithInstanceId;
+  AudioSystem_warnHandbackExplicitIdRealizationUnavailable(&audio, 2);
+  CHECK(g_logCapture[0] == '\0',
+        "hook-capable handback emitted spurious warning: %s", g_logCapture);
+
+  logCaptureReset();
+  vtable.playSoundWithInstanceId = nullptr;
+  AudioSystem_warnHandbackExplicitIdRealizationUnavailable(&audio, 0);
+  CHECK(g_logCapture[0] == '\0',
+        "empty handback table emitted spurious warning: %s", g_logCapture);
+
+  logCaptureReset();
+  vtable.audioIncapable = true;
+  AudioSystem_warnHandbackExplicitIdRealizationUnavailable(&audio, 2);
+  CHECK(g_logCapture[0] == '\0',
+        "audio-incapable handback emitted forbidden warning: %s", g_logCapture);
+
+  NoopAudioSystem *noop = NoopAudioSystem_create();
+  CHECK(noop != nullptr && noop->base.vtable != nullptr,
+        "noop backend construction failed");
+  CHECK(noop->base.vtable->audioIncapable,
+        "noop backend is not marked genuinely audio-incapable");
+  logCaptureReset();
+  AudioSystem_warnHandbackExplicitIdRealizationUnavailable(&noop->base, 2);
+  CHECK(g_logCapture[0] == '\0',
+        "real noop handback emitted forbidden warning: %s", g_logCapture);
+  noop->base.vtable->destroy(&noop->base);
+  return true;
+}
+
 int main(void) {
   static uint8_t group1Wav[WAV_BYTES];
   makeStereoPcmWav(group1Wav, -300);
@@ -781,6 +844,8 @@ int main(void) {
   if (!testRepeatedGroupLoadIdempotence())
     return 1;
   if (!testExternalVoiceAudioFileRangeSkip())
+    return 1;
+  if (!testHandbackHooklessWarning())
     return 1;
   printf("audio_restore: PASS\n");
   return 0;

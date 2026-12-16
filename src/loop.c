@@ -2373,6 +2373,7 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
         // deliberately harmless insurance for launch-time/backend edge cases:
         // an accumulated pre-restore voice must not erupt over handback.
         audioVtable->stopAll(runner->audioSystem);
+        AudioSystem_warnHandbackExplicitIdRealizationUnavailable(runner->audioSystem, handbackAudioPositionCount);
         if (audioVtable->playSoundWithInstanceId != nullptr && handbackAudioPositions != nullptr) {
             repeat(handbackAudioPositionCount, positionIndex) {
                 const AudioTrackPosition* position = &handbackAudioPositions[positionIndex];

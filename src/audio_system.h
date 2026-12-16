@@ -8,6 +8,7 @@
 #include <math.h>
 #include "data_win.h"
 #include "file_system.h"
+#include "log.h"
 #include "utils.h"
 
 // Native-runner handle spaces shared by the desktop audio backends.
@@ -92,6 +93,11 @@ static inline uint32_t AudioTrackPosition_fadeRemainingMilliseconds(const AudioT
 }
 
 typedef struct {
+    // True only for deliberately audio-incapable noop backends whose audio API
+    // is a silent sink. Capable backends leave this false even when optional
+    // exact-restore hooks are absent, letting restore handback distinguish a
+    // vacuous incapable lane from a capable-but-hookless backend.
+    bool audioIncapable;
     void (*init)(AudioSystem* audio, DataWin* dataWin, FileSystem* fileSystem);
     void (*destroy)(AudioSystem* audio);
     void (*update)(AudioSystem* audio, float deltaTime);
@@ -205,6 +211,20 @@ static inline void AudioTrackPosition_applyHandbackGain(AudioSystem* audio, int3
         audio->vtable->setSoundGain(audio, instanceId, position->fadeTargetGain,
             AudioTrackPosition_fadeRemainingMilliseconds(position));
     }
+}
+
+// Emit the explicit, searchable handback warning required when a backend can
+// play audio but cannot materialize voices at their original GML-visible
+// instance ids. Genuinely audio-incapable noop lanes are the ratified vacuous
+// exception and therefore stay silent; so do hook-capable backends and empty
+// handback tables.
+static inline void AudioSystem_warnHandbackExplicitIdRealizationUnavailable(
+    const AudioSystem* audio, size_t voiceCount) {
+    if (voiceCount == 0 || audio == nullptr || audio->vtable == nullptr ||
+        audio->vtable->playSoundWithInstanceId != nullptr || audio->vtable->audioIncapable) return;
+    logWarn("Restore: handback explicit-id voice realization unavailable "
+        "(missing playSoundWithInstanceId); continuing without physical realization "
+        "for %zu virtual audio voices\n", voiceCount);
 }
 
 static inline int32_t AudioSystem_soundGroup(const AudioSystem* audio, int32_t soundIndex) {
