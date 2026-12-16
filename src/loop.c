@@ -2405,9 +2405,11 @@ static bool restoreCompleteHandback(Runner* runner, const CommandLineArgs* args,
                     if (!position->playing && audioVtable->pauseSound != nullptr) {
                         audioVtable->pauseSound(runner->audioSystem, position->instanceId);
                     }
-                } else if (realized < 0) {
-                    logWarn("Restore: could not realize active voice instance %d (sound %d) at handback\n",
-                        position->instanceId, position->soundIndex);
+                } else {
+                    logError("Restore: could not realize active voice instance %d (sound %d) at handback "
+                        "(backend returned %d); handback cannot continue honestly\n",
+                        position->instanceId, position->soundIndex, realized);
+                    return false;
                 }
             }
         }
