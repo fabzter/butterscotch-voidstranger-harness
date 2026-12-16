@@ -212,10 +212,12 @@ typedef struct {
   // files — is gated on this field so the v1 lane is byte-identical.
   int32_t saveStateProtocolVersion;
   // Test-only fault injection for the semantic install handshake. One of
-  // "decode", "preflight", "staging", "post-teardown"; the first three fail
-  // the pre-commit prepare pipeline at the named stage boundary and the last
-  // fails Runner_commitSemanticInstall at entry, immediately after teardown.
-  // Null means off. Meaningful only with --save-state-protocol v2.
+  // "decode", "preflight", "staging", "post-teardown", "surface-alloc", or
+  // "audio-realize"; the first three fail the pre-commit prepare pipeline at
+  // the named stage boundary, "post-teardown" fails Runner_commitSemanticInstall
+  // at entry immediately after teardown, and the last two fail their named
+  // post-validation realization allocation step. Null means off. Meaningful
+  // only with --save-state-protocol v2.
   const char *testFailSemanticInstallStage;
   // Test-only pre-publication flush fault. One of "snapshot", "load", or
   // "autosave"; the matching v2 operation behaves exactly as if its local

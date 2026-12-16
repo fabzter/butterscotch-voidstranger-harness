@@ -804,6 +804,7 @@ void parseCommandLineArgs(CommandLineArgs *args, int argc, char *argv[]) {
             "(expected decode|preflight|staging|post-teardown|surface-alloc|"
             "audio-realize)\n",
             optarg);
+        exit(1);
       }
       args->testFailSemanticInstallStage = optarg;
       break;
