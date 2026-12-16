@@ -926,7 +926,12 @@ static float maGetTrackPosition(AudioSystem* audio, int32_t soundOrInstance) {
 static void maSeekInstance(SoundInstance* inst, float positionSeconds) {
     ma_uint32 sampleRate;
     if (ma_sound_get_data_format(&inst->maSound, nullptr, nullptr, &sampleRate, nullptr, 0) != MA_SUCCESS || sampleRate == 0) return;
-    double frame = (double) positionSeconds * sampleRate;
+    // Round to the nearest frame rather than truncating: positions read back
+    // from the engine are exact frames/sampleRate rationals, and the float32
+    // round trip through seconds can land a hair below the original frame
+    // (0.04f * 48000 == 1919.9999...). Truncation would restore every such
+    // voice one frame early, so semantic restore could never be byte-exact.
+    double frame = (double) positionSeconds * sampleRate + 0.5;
     if (frame < (double) UINT64_MAX) ma_sound_seek_to_pcm_frame(&inst->maSound, (ma_uint64) frame);
 }
 

@@ -5,11 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "audio_system.h"
 #include "snapshot/capture_semantic.h"
 #include "snapshot/vssnap_chunks_wire.h"
 struct Runner;
 struct DataWin;
-typedef struct AudioSystem AudioSystem;
 
 /* Restore-time staging for prevalidated audio group parses. Layer-3
  * prepare_audio_install fills this with detached group parses (decode-before-
